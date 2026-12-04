@@ -1,0 +1,11 @@
+fn absolute(value: i32) -> i32 {
+    if value < 0 {
+        -value
+    } else {
+        value
+    }
+}
+
+fn main() -> i32 {
+    absolute(-42)
+}

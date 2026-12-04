@@ -1,0 +1,29 @@
+#stdlib::io;
+
+fn main(){
+    $a = 0;
+    $b = a;
+
+    io::print(a);
+    io::print(b);
+    io::print("");
+    
+    b += 1;
+    io::print(a);
+    io::print(b);
+    io::print("");
+
+    $c = b;
+    &c += 1;
+    io::print(a);
+    io::print(b);
+    io::print(c);
+    io::print("");
+
+    &a += 1;
+    c += 1;
+    io::print(a);
+    io::print(b);
+    io::print(c);
+    io::print("");
+}

@@ -1,0 +1,17 @@
+#stdlib::io;
+
+fn modify($i32[] values) -> i32[] {
+    values[0] += 100;
+    values
+}
+
+$a = [1, 2, 3];
+$b = a;
+$c = modify(b);
+
+b[1] += 200;
+c[2] += 300;
+
+* $v:a { io::print(v); }
+* $v:b { io::print(v); }
+* $v:c { io::print(v); }

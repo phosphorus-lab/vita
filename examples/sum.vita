@@ -1,0 +1,12 @@
+fn sum(data: &[i32]) -> i32 {
+    let mut total: i32 = 0;
+    for index in 0..data.len() {
+        total += data[index];
+    }
+    total
+}
+
+fn main() -> i32 {
+    let data: [i32; 4] = [10, 20, 30, 40];
+    sum(&data)
+}

@@ -1,0 +1,22 @@
+#stdlib::io;
+
+fn calibrate($i32[] samples, $usize index, $i32 offset) -> Result<i32[], str> {
+    index < samples.len() ? {
+        samples[index] += offset;
+        Result::Ok(samples)
+    }! {
+        Result::Err("sample index outside the station's readings")
+    }
+}
+
+$raw = [10, 20, 30];
+calibrate(raw, 1, 5) => {
+    Result::Ok($corrected) => {
+        $sum = 0;
+        * $reading:corrected { sum += reading; }
+        io::print(raw[1]);
+        io::print(corrected[1]);
+        io::print(sum);
+    },
+    Result::Err($reason) => io::print(reason),
+};

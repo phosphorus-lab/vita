@@ -1,0 +1,48 @@
+struct File {
+    id: i64,
+}
+
+impl Drop for File {
+    fn drop(self) {
+        print(self.id);
+    }
+}
+
+fn check(id: i64) -> Result<i64, u8> {
+    if id < 0 {
+        return Err(1);
+    }
+    Ok(id)
+}
+
+fn copy(from: i64, to: i64) -> Result<i64, u8> {
+    let first = File { id: check(from)? };
+    let second = File { id: check(to)? };
+    Ok(first.id + second.id)
+}
+
+fn consume(file: File) -> i64 {
+    file.id * 10
+}
+
+fn main() -> i64 {
+    let a = File { id: 100 };
+    let total = consume(a);
+    match copy(1, 2) {
+        Ok(v) => print(v),
+        Err(e) => print(e),
+    }
+    match copy(3, -1) {
+        Ok(v) => print(v),
+        Err(e) => print(e),
+    }
+    let mut b = File { id: 7 };
+    b = File { id: 8 };
+    for i in 0..2 {
+        let scoped = File { id: 50 };
+        if i == 1 {
+            break;
+        }
+    }
+    total
+}

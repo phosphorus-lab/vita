@@ -1,0 +1,21 @@
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn add(a: Point, b: Point) -> Point {
+    Point { x: a.x + b.x, y: a.y + b.y }
+}
+
+fn main() -> i64 {
+    let mut p = Point { x: 1, y: 2 };
+    let q = p;
+    p.x += 10;
+    p.y = 5;
+    let r = add(p, q);
+    print(q.x);
+    if r.x > 0 {
+        print(r.y);
+    }
+    r.x * 100 + r.y
+}

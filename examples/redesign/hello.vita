@@ -1,0 +1,7 @@
+
+
+#stdlib::io;
+
+fn main() {
+    io::print("สวัสดี Vita");
+}

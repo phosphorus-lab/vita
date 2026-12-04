@@ -1,0 +1,103 @@
+#stdlib::io;
+
+fn transfer(
+    $i32[] accounts,
+    $usize source,
+    $usize target,
+    $i32 amount
+) -> Result<i32[], str> {
+    source < accounts.len() ? {
+        target < accounts.len() ? {
+            amount > 0 ? {
+                accounts[source] >= amount ? {
+                    accounts[source] -= amount;
+                    accounts[target] += amount;
+                    Result::Ok(accounts)
+                }! {
+                    Result::Err("Insufficient balance")
+                }
+            }! {
+                Result::Err("Invalid amount")
+            }
+        }! {
+            Result::Err("Invalid target")
+        }
+    }! {
+        Result::Err("Invalid source")
+    }
+}
+
+fn settle(
+    $i32[] accounts,
+    $i32 first,
+    $i32 second
+) -> Result<i32[], str> {
+    transfer(accounts, 0, 1, first) => {
+        Result::Ok($staged) => {
+            transfer(staged, 1, 2, second)
+        },
+        Result::Err($reason) => {
+            Result::Err(reason)
+        },
+    }
+}
+
+fn audit($i32[] accounts) {
+    $total = 0;
+
+    * $balance:accounts {
+        io::print(balance);
+        total += balance;
+    }
+
+    io::print("Total:");
+    io::print(total);
+    io::print("");
+}
+
+fn increment($counter) {
+    &counter += 1;
+}
+
+fn main() {
+    $accounts = [100, 60, 40];
+    $success = 0;
+    $failed = 0;
+
+    io::print("Initial state:");
+    audit(accounts);
+
+    settle(accounts, 30, 100) => {
+        Result::Ok($updated) => {
+            accounts = updated;
+            increment(success);
+        },
+        Result::Err($reason) => {
+            io::print(reason);
+            increment(failed);
+        },
+    };
+
+    io::print("After failed transaction:");
+    audit(accounts);
+
+    settle(accounts, 30, 50) => {
+        Result::Ok($updated) => {
+            accounts = updated;
+            increment(success);
+        },
+        Result::Err($reason) => {
+            io::print(reason);
+            increment(failed);
+        },
+    };
+
+    io::print("After successful transaction:");
+    audit(accounts);
+
+    io::print("Successful transactions:");
+    io::print(success);
+
+    io::print("Failed transactions:");
+    io::print(failed);
+}

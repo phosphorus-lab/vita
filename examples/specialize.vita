@@ -1,0 +1,21 @@
+// Guarded specialization demo: `scale` is almost always called with factor 1.
+fn scale(data: &[i64], factor: i64) -> i64 {
+    let mut total: i64 = 0;
+    for index in 0..data.len() {
+        total += data[index] * factor;
+    }
+    total
+}
+
+fn main() -> i64 {
+    let data: [i64; 4] = [1, 2, 3, 4];
+    let mut sum: i64 = 0;
+    for round in 0..20 {
+        if round == 7 {
+            sum += scale(&data, 3);
+        } else {
+            sum += scale(&data, 1);
+        }
+    }
+    sum
+}
