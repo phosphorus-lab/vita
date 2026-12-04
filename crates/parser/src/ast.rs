@@ -1,0 +1,215 @@
+/// Half-open UTF-8 byte range in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub items: Vec<Item>,
+    pub body: Block,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Function(Function),
+    Struct {
+        name: String,
+        generics: Vec<String>,
+        fields: Vec<Param>,
+    },
+    Enum {
+        name: String,
+        generics: Vec<String>,
+        variants: Vec<Variant>,
+    },
+    Impl {
+        target: Type,
+        generics: Vec<String>,
+        methods: Vec<Function>,
+    },
+    Import {
+        paths: Vec<Vec<String>>,
+    },
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub public: bool,
+    pub name: String,
+    pub generics: Vec<String>,
+    pub params: Vec<Param>,
+    pub return_type: Option<Type>,
+    pub body: Block,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub name_span: Option<Span>,
+    pub ty: Option<Type>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variant {
+    pub name: String,
+    pub payload: Option<Type>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum Type {
+    Named {
+        path: Vec<String>,
+        args: Vec<Type>,
+    },
+    Array {
+        element: Box<Type>,
+        len: Option<usize>,
+    },
+    Unit,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub statements: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Bind {
+        name: String,
+        name_span: Span,
+        ty: Option<Type>,
+        value: Expr,
+    },
+    Assign {
+        target: Expr,
+        op: AssignOp,
+        value: Expr,
+    },
+    Expr(Expr),
+    If {
+        branches: Vec<(Expr, Block)>,
+        fallback: Option<Block>,
+    },
+    Loop {
+        header: LoopHeader,
+        body: Block,
+    },
+    Break,
+    Continue,
+    Return(Option<Expr>),
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopHeader {
+    Always,
+    While(Expr),
+    Each {
+        name: String,
+        name_span: Span,
+        iterable: Expr,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Set,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Literal(Literal),
+    Name(Vec<String>),
+    Array(Vec<Expr>),
+    Block(Block),
+    Share(Box<Expr>),
+    Unary {
+        op: UnaryOp,
+        value: Box<Expr>,
+    },
+    Binary {
+        left: Box<Expr>,
+        op: BinaryOp,
+        right: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Field {
+        receiver: Option<Box<Expr>>,
+        name: String,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Slice {
+        base: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
+    If {
+        condition: Box<Expr>,
+        yes: Block,
+        no: Block,
+    },
+    Match {
+        value: Box<Expr>,
+        cases: Vec<Case>,
+    },
+    Record {
+        fields: Vec<(String, Expr)>,
+    },
+    Lambda {
+        params: Vec<Param>,
+        body: Box<Expr>,
+    },
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Integer(String),
+    Float(String),
+    Bool(bool),
+    Char(char),
+    String(String),
+    Unit,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Case {
+    pub pattern: Pattern,
+    pub body: Expr,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Wildcard,
+    Literal(Literal),
+    Variant {
+        path: Vec<String>,
+        payload: Option<String>,
+        payload_span: Option<Span>,
+    },
+}
