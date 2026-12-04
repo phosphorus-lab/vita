@@ -128,6 +128,22 @@ pub enum Type {
 }
 
 impl Type {
+    /// Whether an owning map can reach a nominal back edge in its type graph.
+    pub fn contains_recursive_map(&self) -> bool {
+        match self {
+            Self::CellNominal(_) => true,
+            Self::CellArray(element, _) => element.contains_recursive_map(),
+            Self::CellRecord { fields, .. } => {
+                fields.iter().any(|(_, ty)| ty.contains_recursive_map())
+            }
+            Self::CellEnum { variants, .. } => variants
+                .iter()
+                .filter_map(|(_, payload)| payload.as_ref())
+                .any(Self::contains_recursive_map),
+            _ => false,
+        }
+    }
+
     pub fn array_dimensions(&self) -> impl Iterator<Item = Option<usize>> {
         let mut ty = self;
         std::iter::from_fn(move || {
@@ -308,6 +324,7 @@ pub enum Statement {
         local: usize,
         path: Vec<CellProjection>,
         value: Expression,
+        shared_row: bool,
         dynamic_shape_depth: usize,
         span: Span,
     },

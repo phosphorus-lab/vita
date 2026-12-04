@@ -4,12 +4,19 @@ use crate::ir::{
     Statement, Type,
 };
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, BufRead};
 use std::rc::Rc;
 
 type Cell = Rc<RefCell<Value>>;
-type CellMap = Rc<CellMapStorage>;
+// The outer allocation identifies a map. Its immutable entries can be saved across evaluation.
+type CellMap = Rc<RefCell<Rc<CellMapStorage>>>;
+type PathSnapshot = Vec<(usize, Rc<CellMapStorage>)>;
+
+fn cell_map(storage: CellMapStorage) -> CellMap {
+    Rc::new(RefCell::new(Rc::new(storage)))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CellMapStorage {
@@ -31,27 +38,6 @@ impl std::ops::Deref for CellMapStorage {
     }
 }
 
-impl CellMapStorage {
-    fn dimensions(&self) -> impl Iterator<Item = usize> {
-        let mut current = Some(self);
-        let mut trailing = [].iter();
-        std::iter::from_fn(move || {
-            let Some(map) = current.take() else {
-                return trailing.next().copied();
-            };
-            match map {
-                Self::EmptyArray { inner_lengths } => trailing = inner_lengths.iter(),
-                Self::Entries(entries) => {
-                    if let Some(Value::CellMap(child, _)) = entries.first() {
-                        current = Some(child.as_ref());
-                    }
-                }
-            }
-            Some(map.len())
-        })
-    }
-}
-
 // Drain uniquely owned child maps without tying the call stack to aggregate depth.
 impl Drop for CellMapStorage {
     fn drop(&mut self) {
@@ -63,8 +49,9 @@ impl Drop for CellMapStorage {
         loop {
             for value in entries.drain(..) {
                 if let Value::CellMap(child, _) = value
-                    && let Some(mut child) = Rc::into_inner(child)
-                    && let Self::Entries(child_entries) = &mut child
+                    && let Some(child) = Rc::into_inner(child)
+                    && let Some(mut storage) = Rc::into_inner(child.into_inner())
+                    && let Self::Entries(child_entries) = &mut storage
                 {
                     pending.push(std::mem::take(child_entries));
                 }
@@ -473,6 +460,7 @@ impl Interpreter<'_, '_> {
                     };
                     let index_value = self.expression(index, locals)?.integer() as usize;
                     let position = cell_map_index(&array, index_value, index.span)?;
+                    let snapshot = (!*shared && !granted).then(|| array.borrow().clone());
                     let Value::Cell(cell, _) = position else {
                         unreachable!("checked scalar array element")
                     };
@@ -493,7 +481,15 @@ impl Interpreter<'_, '_> {
                         *cell.borrow_mut() = result;
                     } else {
                         locals[*local] = None;
-                        detach_path(&mut array, &[index_value], result);
+                        drop(cell);
+                        detach_path(
+                            &mut array,
+                            [(
+                                index_value,
+                                snapshot.expect("ordinary array write snapshot"),
+                            )],
+                            result,
+                        );
                         locals[*local] = Some(Value::CellMap(array, false));
                     }
                 }
@@ -502,13 +498,19 @@ impl Interpreter<'_, '_> {
                     path,
                     value,
                     dynamic_shape_depth,
+                    shared_row,
                     span,
                 } => {
                     let Some(Value::CellMap(mut root, granted)) = locals[*local].clone() else {
                         unreachable!("checked rebind target")
                     };
-                    let (indices, selected) = self.project_path(&root, path, locals)?;
-                    if granted && !matches!(selected, Value::Cell(..)) {
+                    let shared_row = *shared_row
+                        || (granted
+                            && matches!(path.last(), Some(CellProjection::Index(_)))
+                            && matches!(value.ty, Type::CellArray(..)));
+                    let (selected, snapshot) =
+                        self.project_path(&root, path, locals, !granted && !shared_row)?;
+                    if granted && !shared_row && !matches!(selected, Value::Cell(..)) {
                         return Err(RuntimeError::Failure {
                             kind: FailureKind::SharedAggregateRebind,
                             span: *span,
@@ -516,9 +518,21 @@ impl Interpreter<'_, '_> {
                     }
                     let replacement = self.expression(value, locals)?;
                     if *dynamic_shape_depth != 0 {
-                        check_array_shape(selected, &replacement, *dynamic_shape_depth, *span)?;
+                        check_array_shape(&selected, &replacement, *dynamic_shape_depth, *span)?;
                     }
-                    if granted {
+                    if shared_row {
+                        let (Value::CellMap(destination, _), Value::CellMap(source, _)) =
+                            (selected, replacement)
+                        else {
+                            unreachable!("checked shared row rebind")
+                        };
+                        rebind_shared_row(
+                            &destination,
+                            &source,
+                            value.ty.contains_recursive_map(),
+                            *span,
+                        )?;
+                    } else if granted {
                         let (Value::Cell(destination, _), Value::Cell(source, _)) =
                             (selected, replacement)
                         else {
@@ -528,7 +542,8 @@ impl Interpreter<'_, '_> {
                         *destination.borrow_mut() = data;
                     } else {
                         locals[*local] = None;
-                        *mutable_leaf(&mut root, &indices) = replacement;
+                        drop(selected);
+                        *mutable_leaf(&mut root, snapshot) = replacement;
                         locals[*local] = Some(Value::CellMap(root, false));
                     }
                 }
@@ -543,7 +558,8 @@ impl Interpreter<'_, '_> {
                     let Some(Value::CellMap(mut map, granted)) = locals[*local].clone() else {
                         unreachable!("checked field update target")
                     };
-                    let (indices, selected) = self.project_path(&map, path, locals)?;
+                    let (selected, snapshot) =
+                        self.project_path(&map, path, locals, !*shared && !granted)?;
                     let Value::Cell(cell, _) = selected else {
                         unreachable!("checked leaf projection")
                     };
@@ -564,7 +580,8 @@ impl Interpreter<'_, '_> {
                         *cell.borrow_mut() = result;
                     } else {
                         locals[*local] = None;
-                        detach_path(&mut map, &indices, result);
+                        drop(cell);
+                        detach_path(&mut map, snapshot, result);
                         locals[*local] = Some(Value::CellMap(map, false));
                     }
                 }
@@ -642,6 +659,7 @@ impl Interpreter<'_, '_> {
                     let (variant, payload) = match self.expression(value, locals)? {
                         Value::Variant(variant, payload) => (variant, payload),
                         Value::CellMap(entries, _) => {
+                            let entries = entries.borrow();
                             let Value::Cell(tag, _) = &entries[0] else {
                                 unreachable!("checked enum discriminator")
                             };
@@ -743,25 +761,32 @@ impl Interpreter<'_, '_> {
         Ok(flow)
     }
 
-    fn project_path<'a>(
+    fn project_path(
         &mut self,
-        root: &'a CellMap,
+        root: &CellMap,
         path: &[CellProjection],
         locals: &mut [Option<Value>],
-    ) -> Result<(Vec<usize>, &'a Value), RuntimeError> {
-        let mut map = root;
-        let mut indices = Vec::with_capacity(path.len());
+        save_path: bool,
+    ) -> Result<(Value, PathSnapshot), RuntimeError> {
+        let mut map = root.clone();
+        let mut snapshot = if save_path {
+            Vec::with_capacity(path.len())
+        } else {
+            Vec::new()
+        };
         for (position, part) in path.iter().enumerate() {
             let (index, selected) = match part {
-                CellProjection::Field(index) => (*index, &map[*index]),
+                CellProjection::Field(index) => (*index, map.borrow()[*index].clone()),
                 CellProjection::Index(index) => {
                     let offset = self.expression(index, locals)?.integer() as usize;
-                    (offset, cell_map_index(map, offset, index.span)?)
+                    (offset, cell_map_index(&map, offset, index.span)?)
                 }
             };
-            indices.push(index);
+            if save_path {
+                snapshot.push((index, map.borrow().clone()));
+            }
             if position + 1 == path.len() {
-                return Ok((indices, selected));
+                return Ok((selected, snapshot));
             }
             let Value::CellMap(inner, _) = selected else {
                 unreachable!("checked intermediate projection")
@@ -824,7 +849,7 @@ impl Interpreter<'_, '_> {
                     Err(message) => (1, Value::Text(Rc::from(message))),
                 };
                 Value::CellMap(
-                    Rc::new(CellMapStorage::Entries(vec![
+                    cell_map(CellMapStorage::Entries(vec![
                         Value::Cell(Rc::new(RefCell::new(Value::Integer(tag))), false),
                         Value::Cell(Rc::new(RefCell::new(payload)), false),
                     ])),
@@ -891,13 +916,13 @@ impl Interpreter<'_, '_> {
                 } else {
                     CellMapStorage::Entries(cells)
                 };
-                Value::CellMap(Rc::new(storage), false)
+                Value::CellMap(cell_map(storage), false)
             }
             ExpressionKind::CellRecordField { receiver, field } => {
                 let Value::CellMap(record, _) = self.expression(receiver, locals)? else {
                     unreachable!("checked field receiver")
                 };
-                record[*field].clone()
+                record.borrow()[*field].clone()
             }
             ExpressionKind::CheckArrayLength {
                 array,
@@ -908,7 +933,7 @@ impl Interpreter<'_, '_> {
                 let Value::CellMap(map, _) = &value else {
                     unreachable!("checked array length operand")
                 };
-                if map.dimensions().nth(*axis) != Some(*length) {
+                if dimensions(map.clone()).nth(*axis) != Some(*length) {
                     return Err(RuntimeError::Failure {
                         kind: FailureKind::ArrayLength,
                         span,
@@ -920,14 +945,14 @@ impl Interpreter<'_, '_> {
                 let Value::CellMap(array, _) = self.expression(array, locals)? else {
                     unreachable!("checked array length operand")
                 };
-                Value::Integer(array.len() as i128)
+                Value::Integer(array.borrow().len() as i128)
             }
             ExpressionKind::CellArrayIndex { array, index } => {
                 let Value::CellMap(array, _) = self.expression(array, locals)? else {
                     unreachable!("checked array index operand")
                 };
                 let i = self.expression(index, locals)?.integer() as usize;
-                cell_map_index(&array, i, index.span)?.clone()
+                cell_map_index(&array, i, index.span)?
             }
             ExpressionKind::CellArraySlice { array, start, end } => {
                 let Value::CellMap(array, _) = self.expression(array, locals)? else {
@@ -935,14 +960,14 @@ impl Interpreter<'_, '_> {
                 };
                 let first = self.expression(start, locals)?.integer() as usize;
                 let last = self.expression(end, locals)?.integer() as usize;
-                let slice = array.get(first..last).ok_or(RuntimeError::Failure {
+                let entries = array.borrow();
+                let slice = entries.get(first..last).ok_or(RuntimeError::Failure {
                     kind: FailureKind::Bounds,
                     span,
                 })?;
                 let storage = if slice.is_empty() {
                     CellMapStorage::EmptyArray {
-                        inner_lengths: array
-                            .dimensions()
+                        inner_lengths: dimensions(array.clone())
                             .take(expression.ty.array_dimensions().count())
                             .skip(1)
                             .collect(),
@@ -950,7 +975,7 @@ impl Interpreter<'_, '_> {
                 } else {
                     CellMapStorage::Entries(slice.to_vec())
                 };
-                Value::CellMap(Rc::new(storage), false)
+                Value::CellMap(cell_map(storage), false)
             }
             ExpressionKind::BlockValue { block, value } => {
                 self.block_value(block, value, locals)?
@@ -1101,13 +1126,14 @@ impl Interpreter<'_, '_> {
                         let Some(Value::CellMap(root, granted)) = locals[*local].clone() else {
                             unreachable!("checked place receiver")
                         };
-                        let (indices, selected) = if path.is_empty() {
+                        let (snapshot, selected) = if path.is_empty() {
                             (Vec::new(), Value::CellMap(root.clone(), granted))
                         } else {
-                            let (indices, selected) = self.project_path(&root, path, locals)?;
-                            (indices, selected.clone().with_grant(granted))
+                            let (selected, snapshot) =
+                                self.project_path(&root, path, locals, true)?;
+                            (snapshot, selected.with_grant(granted))
                         };
-                        (selected, Some((*local, root, granted, indices)))
+                        (selected, Some((*local, root, granted, snapshot)))
                     }
                     CellReceiver::Value(value) => (self.expression(value, locals)?, None),
                 };
@@ -1123,14 +1149,14 @@ impl Interpreter<'_, '_> {
                 let Some(Value::CellMap(updated, _)) = receiver else {
                     unreachable!("checked method result receiver")
                 };
-                if let Some((local, mut root, granted, indices)) = destination
+                if let Some((local, mut root, granted, snapshot)) = destination
                     && !Rc::ptr_eq(&original, &updated)
                 {
                     locals[local] = None;
-                    if indices.is_empty() {
+                    if snapshot.is_empty() {
                         locals[local] = Some(Value::CellMap(updated, granted));
                     } else {
-                        *mutable_leaf(&mut root, &indices) = Value::CellMap(updated, false);
+                        *mutable_leaf(&mut root, snapshot) = Value::CellMap(updated, false);
                         locals[local] = Some(Value::CellMap(root, granted));
                     }
                 }
@@ -1230,28 +1256,102 @@ fn read_character(input: &mut dyn BufRead) -> Result<char, &'static str> {
     unreachable!("a complete UTF-8 sequence was accepted or rejected")
 }
 
-fn cell_map_index(map: &[Value], index: usize, span: Span) -> Result<&Value, RuntimeError> {
-    map.get(index).ok_or(RuntimeError::Failure {
-        kind: FailureKind::Bounds,
-        span,
+fn cell_map_index(map: &CellMap, index: usize, span: Span) -> Result<Value, RuntimeError> {
+    map.borrow()
+        .get(index)
+        .cloned()
+        .ok_or(RuntimeError::Failure {
+            kind: FailureKind::Bounds,
+            span,
+        })
+}
+
+fn mutable_leaf(
+    mut map: &mut CellMap,
+    snapshot: impl IntoIterator<Item = (usize, Rc<CellMapStorage>)>,
+) -> &mut Value {
+    let mut path = snapshot.into_iter().peekable();
+    while let Some((index, saved)) = path.next() {
+        if Rc::ptr_eq(&map.borrow(), &saved) {
+            drop(saved);
+        } else {
+            // Restore the entries used to select this index. The aliased map
+            // retains any shared replacement made during RHS evaluation.
+            *map = Rc::new(RefCell::new(saved));
+        }
+        let storage = Rc::make_mut(map).get_mut();
+        let CellMapStorage::Entries(entries) = Rc::make_mut(storage) else {
+            unreachable!("checked write to empty array")
+        };
+        let selected = &mut entries[index];
+        if path.peek().is_none() {
+            return selected;
+        }
+        let Value::CellMap(nested, _) = selected else {
+            unreachable!("checked intermediate projection")
+        };
+        map = nested;
+    }
+    unreachable!("checked update path is nonempty")
+}
+
+fn dimensions(root: CellMap) -> impl Iterator<Item = usize> {
+    let mut current = Some(root);
+    let mut inner_lengths = Box::<[usize]>::default().into_iter();
+    std::iter::from_fn(move || {
+        let Some(map) = current.take() else {
+            return inner_lengths.next();
+        };
+        let storage = map.borrow();
+        let length = storage.len();
+        current = match &**storage {
+            CellMapStorage::EmptyArray {
+                inner_lengths: lengths,
+            } => {
+                inner_lengths = lengths.clone().into_iter();
+                None
+            }
+            CellMapStorage::Entries(entries) => match entries.first() {
+                Some(Value::CellMap(child, _)) => Some(child.clone()),
+                _ => None,
+            },
+        };
+        Some(length)
     })
 }
 
-fn mutable_leaf<'a>(map: &'a mut CellMap, indices: &[usize]) -> &'a mut Value {
-    let (index, remaining) = indices
-        .split_first()
-        .expect("checked update path is nonempty");
-    let CellMapStorage::Entries(entries) = Rc::make_mut(map) else {
-        unreachable!("checked write to empty array")
-    };
-    let selected = &mut entries[*index];
-    if remaining.is_empty() {
-        return selected;
+fn rebind_shared_row(
+    destination: &CellMap,
+    source: &CellMap,
+    check_cycle: bool,
+    span: Span,
+) -> Result<(), RuntimeError> {
+    if Rc::ptr_eq(destination, source) {
+        return Ok(());
     }
-    let Value::CellMap(nested, _) = selected else {
-        unreachable!("checked intermediate projection")
-    };
-    mutable_leaf(nested, remaining)
+
+    if check_cycle {
+        let mut visited = HashSet::new();
+        let mut pending = vec![source.clone()];
+        while let Some(map) = pending.pop() {
+            if Rc::ptr_eq(destination, &map) {
+                return Err(RuntimeError::Failure {
+                    kind: FailureKind::CyclicRowRebind,
+                    span,
+                });
+            }
+            if visited.insert(Rc::as_ptr(&map)) {
+                pending.extend(map.borrow().iter().filter_map(|value| match value {
+                    Value::CellMap(child, _) => Some(child.clone()),
+                    _ => None,
+                }));
+            }
+        }
+    }
+
+    let replacement = source.borrow().clone();
+    destination.replace(replacement);
+    Ok(())
 }
 
 // The operands are rectangular, so one branch determines their dimensions.
@@ -1264,7 +1364,10 @@ fn check_array_shape(
     let (Value::CellMap(a, _), Value::CellMap(b, _)) = (left, right) else {
         unreachable!("checked array shape operands")
     };
-    if a.dimensions().take(depth).ne(b.dimensions().take(depth)) {
+    if dimensions(a.clone())
+        .take(depth)
+        .ne(dimensions(b.clone()).take(depth))
+    {
         return Err(RuntimeError::Failure {
             kind: FailureKind::ArrayLength,
             span,
@@ -1273,8 +1376,12 @@ fn check_array_shape(
     Ok(())
 }
 
-fn detach_path(map: &mut CellMap, indices: &[usize], result: Value) {
-    let Value::Cell(cell, _) = mutable_leaf(map, indices) else {
+fn detach_path(
+    map: &mut CellMap,
+    snapshot: impl IntoIterator<Item = (usize, Rc<CellMapStorage>)>,
+    result: Value,
+) {
+    let Value::Cell(cell, _) = mutable_leaf(map, snapshot) else {
         unreachable!("checked update path")
     };
     if Rc::strong_count(cell) == 1 {

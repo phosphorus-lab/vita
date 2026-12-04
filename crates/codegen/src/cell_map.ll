@@ -352,6 +352,12 @@ entry:
   %pending = alloca ptr
   store ptr null, ptr %pending
   call void @__vita_map_schedule_release(ptr %map, ptr %pending)
+  call void @__vita_drain_array_releases(ptr %pending)
+  ret void
+}
+
+define internal void @__vita_drain_array_releases(ptr %pending) {
+entry:
   br label %drain
 drain:
   %head = load ptr, ptr %pending
@@ -366,6 +372,28 @@ destroy:
   call void @__vita_node_release(ptr %root, ptr %pending)
   call void @free(ptr %head)
   br label %drain
+done:
+  ret void
+}
+
+; The checker and runtime have already established that all axes match.
+; Only the map root changes. Slices and escaped element cells retain their owners.
+define internal void @__vita_array_replace_contents(ptr %dest, ptr %source) {
+entry:
+  %dest.slot = getelementptr inbounds %vita.map, ptr %dest, i32 0, i32 2
+  %source.slot = getelementptr inbounds %vita.map, ptr %source, i32 0, i32 2
+  %old = load ptr, ptr %dest.slot
+  %new = load ptr, ptr %source.slot
+  %same = icmp eq ptr %old, %new
+  br i1 %same, label %done, label %replace
+replace:
+  call void @__vita_cell_retain(ptr %new)
+  store ptr %new, ptr %dest.slot
+  %pending = alloca ptr
+  store ptr null, ptr %pending
+  call void @__vita_node_release(ptr %old, ptr %pending)
+  call void @__vita_drain_array_releases(ptr %pending)
+  br label %done
 done:
   ret void
 }

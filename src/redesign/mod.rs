@@ -890,12 +890,16 @@ impl<'a, 'b> Checker<'a, 'b> {
         let operation = compound(op);
         if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
             let (local, path, ty) = self.place(target)?;
-            if operation.is_none() && !shared {
+            let shared_row = shared
+                && matches!(target.kind, ExprKind::Index { .. })
+                && matches!(ty, Type::CellArray(..));
+            if operation.is_none() && (!shared || shared_row) {
                 let value = cell(self.expr(value, Some(&source_type(&ty)))?, false);
                 return Ok(Statement::CellPathRebind {
                     local,
                     path,
                     value,
+                    shared_row,
                     dynamic_shape_depth: ty.dynamic_shape_depth(),
                     span,
                 });

@@ -40,6 +40,7 @@ pub enum FailureKind {
     Bounds,
     ArrayLength,
     SharedAggregateRebind,
+    CyclicRowRebind,
 }
 
 impl FailureKind {
@@ -52,6 +53,7 @@ impl FailureKind {
             Self::SharedAggregateRebind => {
                 "a shared receiver cannot rebind an aggregate field or element"
             }
+            Self::CyclicRowRebind => "shared row assignment would create an ownership cycle",
         }
     }
 

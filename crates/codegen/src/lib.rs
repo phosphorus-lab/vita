@@ -232,6 +232,9 @@ pub fn emit_for(program: &Program, freestanding: bool) -> String {
         output.push_str(CELL_ARRAY_RUNTIME);
         output.push_str(PACKED_ARRAY_RUNTIME);
     }
+    if globals.row_cycle_check {
+        output.push_str(include_str!("row_cycle.ll"));
+    }
     if globals.print_i128 || globals.text_scalar || globals.print_char || globals.print_f128 {
         output.push_str(scalars::stdout_runtime(freestanding));
     }
@@ -279,6 +282,60 @@ fn is_cell_map(ty: &Type) -> bool {
             | Type::CellEnum { .. }
             | Type::CellNominal(_)
     )
+}
+
+fn may_replace_row(expression: &Expression) -> bool {
+    use ExpressionKind::*;
+    match &expression.kind {
+        Call { .. } | CellMethodCall { .. } | BlockValue { .. } | IfValue { .. } => true,
+        CellNew(value)
+        | CellRead(value)
+        | CellArrayLength(value)
+        | Length(value)
+        | CheckedNegate(value)
+        | Not(value)
+        | Try(value, _)
+        | ReleaseCells { value, .. }
+        | CellAccess { cell: value, .. }
+        | CellRecordField {
+            receiver: value, ..
+        }
+        | Field { base: value, .. }
+        | CheckArrayLength { array: value, .. } => may_replace_row(value),
+        CellArrayNew(values)
+        | CellRecordNew(values)
+        | Array(values)
+        | Construct(values)
+        | Variant { values, .. } => values.iter().any(may_replace_row),
+        CellArrayIndex {
+            array: left,
+            index: right,
+        }
+        | IndexChecked {
+            slice: left,
+            index: right,
+        }
+        | IndexProven {
+            slice: left,
+            index: right,
+        }
+        | CheckedBinary { left, right, .. }
+        | Compare { left, right, .. }
+        | Logical { left, right, .. } => may_replace_row(left) || may_replace_row(right),
+        CellArraySlice { array, start, end } => {
+            may_replace_row(array) || may_replace_row(start) || may_replace_row(end)
+        }
+        Integer(_)
+        | Text(_)
+        | ReadInput { .. }
+        | Boolean(_)
+        | Unit
+        | Local(_)
+        | Move(_)
+        | SharedSlice(_)
+        | MutableSlice(_)
+        | IncrementProven(_) => false,
+    }
 }
 
 fn contains_text(ty: &Type) -> bool {
@@ -354,6 +411,7 @@ struct Globals {
     freestanding: bool,
     cells: bool,
     cell_arrays: bool,
+    row_cycle_check: bool,
 }
 
 impl Globals {
@@ -401,6 +459,12 @@ impl Globals {
 enum PathProjection<'a> {
     Field(usize),
     Index(&'a Expression),
+}
+
+struct ProjectedPath {
+    parent: String,
+    offsets: Vec<String>,
+    snapshots: Vec<String>,
 }
 
 fn path_projection(projection: &CellProjection) -> PathProjection<'_> {
@@ -831,10 +895,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         &mut self,
         pointer: &str,
         path: impl IntoIterator<Item = PathProjection<'a>>,
-    ) -> (String, Vec<String>) {
-        let (parent, offsets) = self.path_coordinates(pointer, path);
-        let index = offsets.last().expect("checked nonempty path");
-        (self.array_cell(&parent, index), offsets)
+    ) -> (String, ProjectedPath) {
+        let projected = self.path_coordinates(pointer, path, true);
+        let index = projected.offsets.last().expect("checked nonempty path");
+        let selected = self.array_cell(&projected.parent, index);
+        self.line(format!("call void @__vita_cell_retain(ptr {selected})"));
+        self.release_path_parent(&projected);
+        (selected, projected)
     }
 
     fn array_cell(&mut self, pointer: &str, index: &str) -> String {
@@ -851,15 +918,23 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         self.guard(&valid, FailureKind::ArrayLength, span);
     }
 
-    // A retained root keeps its mapping stable while indices and RHS effects
-    // execute. Resolve the final coordinate without materializing a packed cell.
+    // The caller owns the root. Pin each projected parent while later indices
+    // execute because an alias may replace the mapping that owns it.
     fn path_coordinates<'a>(
         &mut self,
         pointer: &str,
         path: impl IntoIterator<Item = PathProjection<'a>>,
-    ) -> (String, Vec<String>) {
+        snapshot: bool,
+    ) -> ProjectedPath {
         let mut parent = pointer.to_string();
         let mut offsets = Vec::new();
+        let mut snapshots = Vec::new();
+        let path: Vec<_> = path.into_iter().collect();
+        let snapshot = snapshot
+            || path.iter().skip(1).any(|projection| match projection {
+                PathProjection::Index(index) => may_replace_row(index),
+                PathProjection::Field(_) => false,
+            });
         let mut path = path.into_iter().peekable();
         while let Some(projection) = path.next() {
             let index = match projection {
@@ -870,12 +945,77 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     at
                 }
             };
+            if snapshot {
+                let length = self.value(format!("call i64 @__vita_array_length(ptr {parent})"));
+                snapshots.push(self.value(format!(
+                    "call ptr @__vita_array_slice(ptr {parent}, i64 0, i64 {length}, i64 0)"
+                )));
+            }
             if path.peek().is_some() {
-                parent = self.array_cell(&parent, &index);
+                let child = self.array_cell(&parent, &index);
+                if snapshot {
+                    self.line(format!("call void @__vita_cell_retain(ptr {child})"));
+                    if !offsets.is_empty() {
+                        self.line(format!("call void @__vita_array_release(ptr {parent})"));
+                    }
+                }
+                parent = child;
             }
             offsets.push(index);
         }
-        (parent, offsets)
+        ProjectedPath {
+            parent,
+            offsets,
+            snapshots,
+        }
+    }
+
+    fn release_path_parent(&mut self, projected: &ProjectedPath) {
+        if projected.snapshots.len() > 1 {
+            let parent = &projected.parent;
+            self.line(format!("call void @__vita_array_release(ptr {parent})"));
+        }
+    }
+
+    fn release_path_snapshots(&mut self, projected: &ProjectedPath) {
+        for snapshot in projected.snapshots.iter().rev() {
+            self.line(format!("call void @__vita_array_release(ptr {snapshot})"));
+        }
+    }
+
+    fn pin_path_cell(&mut self, parent: &str, index: &str) -> String {
+        let cell = self.array_cell(parent, index);
+        self.line(format!("call void @__vita_cell_retain(ptr {cell})"));
+        cell
+    }
+
+    fn detach_projected_path(
+        &mut self,
+        root: &str,
+        projected: &ProjectedPath,
+        replace: &mut impl FnMut(&mut Self, &str) -> String,
+    ) -> String {
+        if projected.snapshots.is_empty() {
+            self.detach_path(root, &projected.offsets, replace)
+        } else {
+            self.line(format!("call void @__vita_array_release(ptr {root})"));
+            let mut replacement = None;
+            for (map, index) in projected.snapshots.iter().zip(&projected.offsets).rev() {
+                let slot = self.value(format!(
+                    "call ptr @__vita_map_unique_at(ptr {map}, i64 {index})"
+                ));
+                let child = self.value(format!("load ptr, ptr {slot}"));
+                let changed = if let Some(replacement) = replacement {
+                    self.line(format!("call void @__vita_array_release(ptr {child})"));
+                    replacement
+                } else {
+                    replace(self, &child)
+                };
+                self.line(format!("store ptr {changed}, ptr {slot}"));
+                replacement = Some(map.clone());
+            }
+            replacement.expect("checked nonempty path")
+        }
     }
 
     fn update_path<'a>(
@@ -889,8 +1029,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     ) {
         let array = self.load_owned_cell(local);
         let pointer = self.cell_pointer(&array);
-        let (parent, offsets) = self.path_coordinates(&pointer, path);
-        let index = offsets.last().expect("checked nonempty path");
+        let rhs_effect = may_replace_row(value);
+        let projected = self.path_coordinates(&pointer, path, rhs_effect && !shared);
+        let parent = &projected.parent;
+        let index = projected.offsets.last().expect("checked nonempty path");
         let scalar = value.ty.scalar().unwrap();
         let left = compound.map(|_| {
             if scalar == PACKED_I32 {
@@ -898,10 +1040,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     "call i32 @__vita_array_read_i32(ptr {parent}, i64 {index})"
                 ))
             } else {
-                let cell = self.array_cell(&parent, index);
+                let cell = self.array_cell(parent, index);
                 self.read_cell_data(&cell, scalar.bits())
             }
         });
+        let selected = rhs_effect.then(|| self.pin_path_cell(parent, index));
         let right = self.expression(value);
         let result = match compound {
             Some(operation) => self.arithmetic(operation, &left.unwrap(), &right, scalar, span),
@@ -914,22 +1057,34 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             &array,
             shared,
             |emitter| {
-                let cell = emitter.array_cell(&parent, index);
+                let cell = selected
+                    .clone()
+                    .unwrap_or_else(|| emitter.array_cell(parent, index));
                 emitter.write_cell_data(&cell, &data);
+                if selected.is_some() {
+                    emitter.release_reference(&cell, &Type::Cell(scalar));
+                }
+                emitter.release_path_snapshots(&projected);
+                emitter.release_path_parent(&projected);
                 emitter.release_reference(&pointer, &layout);
             },
             |emitter| {
-                let updated = emitter.detach_path(&pointer, &offsets, &mut |emitter, child| {
-                    if scalar == PACKED_I32 {
-                        emitter.value(format!(
-                            "call ptr @__vita_cell_update_i32_path(ptr {child}, i128 {data})"
-                        ))
-                    } else {
-                        emitter.value(format!(
-                            "call ptr @__vita_cell_update(ptr {child}, i1 false, i128 {data})"
-                        ))
-                    }
-                });
+                if let Some(selected) = &selected {
+                    emitter.release_reference(selected, &Type::Cell(scalar));
+                }
+                emitter.release_path_parent(&projected);
+                let updated =
+                    emitter.detach_projected_path(&pointer, &projected, &mut |emitter, child| {
+                        if scalar == PACKED_I32 {
+                            emitter.value(format!(
+                                "call ptr @__vita_cell_update_i32_path(ptr {child}, i128 {data})"
+                            ))
+                        } else {
+                            emitter.value(format!(
+                                "call ptr @__vita_cell_update(ptr {child}, i1 false, i128 {data})"
+                            ))
+                        }
+                    });
                 emitter.store_cell(local, &updated);
             },
         );
@@ -1082,46 +1237,88 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     path,
                     value,
                     dynamic_shape_depth,
+                    shared_row,
                     span,
                 } => {
                     let root = self.load_owned_cell(*local);
-                    let pointer = self.cell_pointer(&root);
-                    let (parent, offsets) =
-                        self.path_coordinates(&pointer, path.iter().map(path_projection));
-                    let index = offsets.last().expect("checked nonempty rebind path");
-                    if is_cell_map(&value.ty) {
-                        let granted = self.value(format!("extractvalue {{ ptr, i1 }} {root}, 1"));
+                    let (pointer, granted) = self.cell_pointer_and_grant(&root);
+                    let indexed_row = matches!(path.last(), Some(CellProjection::Index(_)))
+                        && matches!(value.ty, Type::CellArray(..));
+                    let rhs_effect = may_replace_row(value);
+                    let projected = self.path_coordinates(
+                        &pointer,
+                        path.iter().map(path_projection),
+                        rhs_effect && !shared_row,
+                    );
+                    let parent = &projected.parent;
+                    let index = projected
+                        .offsets
+                        .last()
+                        .expect("checked nonempty rebind path");
+                    if is_cell_map(&value.ty) && !indexed_row {
                         let valid = self.value(format!("xor i1 {granted}, true"));
                         self.guard(&valid, FailureKind::SharedAggregateRebind, *span);
                     }
+                    let selected = (indexed_row
+                        || *dynamic_shape_depth != 0
+                        || (rhs_effect && matches!(value.ty, Type::Cell(_))))
+                    .then(|| self.pin_path_cell(parent, index));
                     let replacement = self.expression(value);
                     let new = self.cell_pointer(&replacement);
                     if *dynamic_shape_depth != 0 {
-                        let old = self.array_cell(&parent, index);
-                        self.check_array_shape(&old, &new, *dynamic_shape_depth, *span);
+                        let old = selected.as_ref().expect("captured array for shape check");
+                        self.check_array_shape(old, &new, *dynamic_shape_depth, *span);
                     }
                     let store_replacement = |emitter: &mut Self| {
-                        let updated =
-                            emitter.detach_path(&pointer, &offsets, &mut |emitter, child| {
+                        if let Some(selected) = &selected {
+                            emitter.release_reference(selected, &value.ty);
+                        }
+                        emitter.release_path_parent(&projected);
+                        let updated = emitter.detach_projected_path(
+                            &pointer,
+                            &projected,
+                            &mut |emitter, child| {
                                 emitter.release_reference(child, &value.ty);
                                 new.clone()
-                            });
+                            },
+                        );
                         emitter.store_cell(*local, &updated);
                     };
-                    if let Type::Cell(scalar) = value.ty {
+                    if indexed_row || matches!(value.ty, Type::Cell(_)) {
                         self.commit_update(
                             *local,
                             &root,
-                            false,
+                            *shared_row,
                             |emitter| {
-                                let data = emitter.read_cell_data(&new, scalar.bits());
-                                if scalar == Scalar::Str {
-                                    emitter.retain_text(&data);
+                                let old = selected
+                                    .clone()
+                                    .unwrap_or_else(|| emitter.array_cell(parent, index));
+                                if let Type::Cell(scalar) = value.ty {
+                                    let data = emitter.read_cell_data(&new, scalar.bits());
+                                    if scalar == Scalar::Str {
+                                        emitter.retain_text(&data);
+                                    }
+                                    let data = emitter.widen_cell_data(data, scalar.bits());
+                                    emitter.write_cell_data(&old, &data);
+                                } else {
+                                    if value.ty.contains_recursive_map() {
+                                        emitter.globals.row_cycle_check = true;
+                                        let cyclic = emitter.value(format!(
+                                            "call i1 @__vita_array_contains_map(ptr {new}, ptr {old})"
+                                        ));
+                                        let valid = emitter.value(format!("xor i1 {cyclic}, true"));
+                                        emitter.guard(&valid, FailureKind::CyclicRowRebind, *span);
+                                    }
+                                    emitter.line(format!(
+                                        "call void @__vita_array_replace_contents(ptr {old}, ptr {new})"
+                                    ));
                                 }
-                                let data = emitter.widen_cell_data(data, scalar.bits());
-                                let old = emitter.array_cell(&parent, index);
-                                emitter.write_cell_data(&old, &data);
+                                if selected.is_some() {
+                                    emitter.release_reference(&old, &value.ty);
+                                }
                                 emitter.release_reference(&new, &value.ty);
+                                emitter.release_path_snapshots(&projected);
+                                emitter.release_path_parent(&projected);
                                 emitter.release_reference(
                                     &pointer,
                                     &emitter.function.locals[*local].ty,
@@ -2028,16 +2225,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                         let root = self.load_owned_cell(*local);
                         let root = self.cell_pointer_and_grant(&root);
                         if path.is_empty() {
-                            (
-                                root.0.clone(),
-                                root.1.clone(),
-                                Some((*local, root.0, Vec::new())),
-                            )
+                            (root.0.clone(), root.1.clone(), Some((*local, root.0, None)))
                         } else {
-                            let (selected, offsets) =
+                            let (selected, projected) =
                                 self.project_path(&root.0, path.iter().map(path_projection));
-                            self.line(format!("call void @__vita_cell_retain(ptr {selected})"));
-                            (selected, root.1, Some((*local, root.0, offsets)))
+                            (selected, root.1, Some((*local, root.0, Some(projected))))
                         }
                     }
                     CellReceiver::Value(value) => {
@@ -2067,7 +2259,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     (result, returned)
                 };
                 let changed = self.cell_pointer(&returned);
-                if let Some((local, root, offsets)) = target {
+                if let Some((local, root, projected)) = target {
                     let root_type = &self.function.locals[local].ty;
                     let different = self.value(format!("icmp ne ptr {original}, {changed}"));
                     let writeback = self.fresh_label();
@@ -2076,19 +2268,21 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     self.conditional(&different, &writeback, &forget);
                     self.label(&writeback);
                     self.release_slot(local);
-                    if offsets.is_empty() {
-                        self.store_cell_with_grant(local, &changed, &grant);
-                    } else {
-                        let updated = self.detach_path(&root, &offsets, &mut |emitter, child| {
-                            emitter.release_reference(child, receiver_type);
-                            changed.clone()
-                        });
+                    if let Some(projected) = &projected {
+                        let updated =
+                            self.detach_projected_path(&root, projected, &mut |emitter, child| {
+                                emitter.release_reference(child, receiver_type);
+                                changed.clone()
+                            });
                         self.store_cell_with_grant(local, &updated, &grant);
+                    } else {
+                        self.store_cell_with_grant(local, &changed, &grant);
                     }
                     self.branch(&done);
                     self.label(&forget);
                     self.release_reference(&changed, receiver_type);
-                    if !offsets.is_empty() {
+                    if let Some(projected) = &projected {
+                        self.release_path_snapshots(projected);
                         self.release_reference(&root, root_type);
                     }
                     self.branch(&done);
