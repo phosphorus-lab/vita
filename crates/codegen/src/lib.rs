@@ -274,13 +274,17 @@ fn is_owned_cell(ty: &Type) -> bool {
 fn is_cell_map(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::CellArray(..) | Type::CellRecord { .. } | Type::CellEnum { .. }
+        Type::CellArray(..)
+            | Type::CellRecord { .. }
+            | Type::CellEnum { .. }
+            | Type::CellNominal(_)
     )
 }
 
 fn contains_text(ty: &Type) -> bool {
     match ty {
         Type::Scalar(Scalar::Str) | Type::Cell(Scalar::Str) => true,
+        Type::CellNominal(_) => true,
         Type::CellArray(element, _) => contains_text(element),
         Type::CellRecord { fields, .. } => fields.iter().any(|(_, ty)| contains_text(ty)),
         Type::CellEnum { variants, .. } => variants
@@ -309,9 +313,11 @@ fn abi_result(function: &Function) -> String {
 
 fn ty(ty: &Type) -> String {
     match ty {
-        Type::Cell(_) | Type::CellArray(..) | Type::CellRecord { .. } | Type::CellEnum { .. } => {
-            "{ ptr, i1 }".to_string()
-        }
+        Type::Cell(_)
+        | Type::CellArray(..)
+        | Type::CellRecord { .. }
+        | Type::CellEnum { .. }
+        | Type::CellNominal(_) => "{ ptr, i1 }".to_string(),
         Type::Scalar(scalar) => format!("i{}", scalar.bits()),
         Type::Array(scalar, length) => format!("[{length} x i{}]", scalar.bits()),
         Type::Slice(..) => "{ ptr, i64 }".to_string(),
@@ -1075,6 +1081,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     local,
                     path,
                     value,
+                    dynamic_shape_depth,
                     span,
                 } => {
                     let root = self.load_owned_cell(*local);
@@ -1089,16 +1096,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     }
                     let replacement = self.expression(value);
                     let new = self.cell_pointer(&replacement);
-                    if matches!(path.last(), Some(CellProjection::Index(_))) {
-                        let mut target = &self.function.locals[*local].ty;
-                        for projection in path {
-                            target = projection.projected_type(target);
-                        }
-                        let depth = target.dynamic_shape_depth();
-                        if depth != 0 {
-                            let old = self.array_cell(&parent, index);
-                            self.check_array_shape(&old, &new, depth, *span);
-                        }
+                    if *dynamic_shape_depth != 0 {
+                        let old = self.array_cell(&parent, index);
+                        self.check_array_shape(&old, &new, *dynamic_shape_depth, *span);
                     }
                     let store_replacement = |emitter: &mut Self| {
                         let updated =
@@ -1228,7 +1228,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 }
                 Statement::Match { value, arms } => {
                     let aggregate = self.expression(value);
-                    let map = matches!(value.ty, Type::CellEnum { .. });
+                    let map = matches!(value.ty, Type::CellEnum { .. } | Type::CellNominal(_));
                     let (layout, slots, offsets, tag_type, tag) = if map {
                         let pointer = self.cell_pointer(&aggregate);
                         let tag_slot =

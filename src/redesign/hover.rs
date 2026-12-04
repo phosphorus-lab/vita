@@ -81,7 +81,9 @@ fn source_type_name(ty: &Type) -> String {
             name
         }
         Type::CellRecord { name, .. } if name.starts_with("#closure") => "closure".into(),
-        Type::CellRecord { name, .. } | Type::CellEnum { name, .. } => nominal_name(name),
+        Type::CellRecord { name, .. } | Type::CellEnum { name, .. } | Type::CellNominal(name) => {
+            nominal_name(name)
+        }
         _ => ty.to_string(),
     }
 }

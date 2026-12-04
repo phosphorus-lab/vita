@@ -79,6 +79,21 @@ fn closure_escapes_its_defining_function() {
 }
 
 #[test]
+fn generic_enums_distinguish_closure_environment_types() {
+    assert_output(
+        r#"
+        fn make($value) { || value }
+        fn wrap<T>($T value) -> Result<T, str> { Result::Ok(value) }
+        $one = wrap(make(5));
+        $two = wrap(make("hello"));
+        one => { Result::Ok($cb) => print(cb()), Result::Err($msg) => print(msg) };
+        two => { Result::Ok($cb) => print(cb()), Result::Err($msg) => print(msg) };
+        "#,
+        "5\nhello\n",
+    );
+}
+
+#[test]
 fn ordinary_writes_detach_the_closure_environment() {
     assert_output(
         "$seed = 1; $next = || { seed += 1; seed }; $other = next; print(next()); print(other()); print(next()); seed",

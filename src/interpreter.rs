@@ -52,6 +52,31 @@ impl CellMapStorage {
     }
 }
 
+// Drain uniquely owned child maps without tying the call stack to aggregate depth.
+impl Drop for CellMapStorage {
+    fn drop(&mut self) {
+        let Self::Entries(entries) = self else {
+            return;
+        };
+        let mut entries = std::mem::take(entries);
+        let mut pending = Vec::new();
+        loop {
+            for value in entries.drain(..) {
+                if let Value::CellMap(child, _) = value
+                    && let Some(mut child) = Rc::into_inner(child)
+                    && let Self::Entries(child_entries) = &mut child
+                {
+                    pending.push(std::mem::take(child_entries));
+                }
+            }
+            let Some(children) = pending.pop() else {
+                break;
+            };
+            entries = children;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Integer(i128),
@@ -476,6 +501,7 @@ impl Interpreter<'_, '_> {
                     local,
                     path,
                     value,
+                    dynamic_shape_depth,
                     span,
                 } => {
                     let Some(Value::CellMap(mut root, granted)) = locals[*local].clone() else {
@@ -489,19 +515,8 @@ impl Interpreter<'_, '_> {
                         });
                     }
                     let replacement = self.expression(value, locals)?;
-                    if matches!(selected, Value::CellMap(..))
-                        && matches!(path.last(), Some(CellProjection::Index(_)))
-                    {
-                        let mut target = &self.program.functions[self.current].locals[*local].ty;
-                        for projection in path {
-                            target = projection.projected_type(target);
-                        }
-                        check_array_shape(
-                            selected,
-                            &replacement,
-                            target.dynamic_shape_depth(),
-                            *span,
-                        )?;
+                    if *dynamic_shape_depth != 0 {
+                        check_array_shape(selected, &replacement, *dynamic_shape_depth, *span)?;
                     }
                     if granted {
                         let (Value::Cell(destination, _), Value::Cell(source, _)) =

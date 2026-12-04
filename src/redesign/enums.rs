@@ -2,10 +2,14 @@ use super::{
     Checker, Tail, annotation, array_type, block_value, cell, empty_block, expression, integer,
     number, origin, read, require_type, return_abi, source_type, unconstrained, unit,
 };
-use super::{records::Records, scalars};
+use super::{
+    records::{Records, check_layout_growth, validation_arguments},
+    scalars,
+};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{self, Binary, Expression, ExpressionKind as IrExpr, Scalar, Statement, Type};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 use vita_parser::ast::{self, Case, Expr, ExprKind, Item, Literal, Pattern};
 
 pub(super) struct EnumDefinitions(HashMap<String, EnumDefinition>);
@@ -86,16 +90,13 @@ impl EnumDefinitions {
     }
 
     pub(super) fn validate(&self, records: &Records) -> Result<(), Diagnostic> {
-        let mut names: Vec<_> = self
-            .0
-            .iter()
-            .filter(|(_, definition)| definition.parameters.is_empty())
-            .map(|(name, _)| name)
-            .collect();
+        let mut names: Vec<_> = self.0.keys().collect();
         names.sort_unstable();
         let span = origin();
         for name in names {
-            self.instantiate(records, name, &self.0[name], &[], &mut Vec::new(), span)?;
+            let definition = &self.0[name];
+            let arguments = validation_arguments(name, &definition.parameters);
+            self.instantiate(records, name, definition, &arguments, &mut Vec::new(), span)?;
         }
         Ok(())
     }
@@ -154,26 +155,18 @@ impl EnumDefinitions {
                 ),
             ));
         }
-        if active.len() >= 64 {
-            return Err(Diagnostic::new(
-                span,
-                "enum type depth exceeds the compiler limit",
-            ));
-        }
-        if active.iter().any(|name| name == base) {
-            return Err(Diagnostic::new(
-                span,
-                format!("recursive enum payload in {base} is not implemented"),
-            ));
-        }
         let name = instance_name(base, arguments);
+        if let Some(ty) = records.existing_layout(&name, active) {
+            return Ok(ty);
+        }
+        check_layout_growth(base, &name, active, span)?;
         let parameters = definition
             .parameters
             .iter()
             .cloned()
             .zip(arguments.iter().cloned())
             .collect();
-        active.push(base.into());
+        active.push(name.clone());
         let variants = definition
             .variants
             .iter()
@@ -196,24 +189,31 @@ impl EnumDefinitions {
             })
             .collect::<Result<Vec<_>, _>>();
         active.pop();
-        Ok(Type::CellEnum {
-            name,
-            variants: variants?,
-        })
+        let ty = variants.map(|variants| Type::CellEnum {
+            name: name.clone(),
+            variants,
+        });
+        records.finish_layout(name, arguments, ty, active, span)
     }
 }
 
-pub(super) fn instance_name(base: &str, arguments: &[Type]) -> String {
-    if arguments.is_empty() {
-        base.into()
-    } else {
-        let arguments = arguments
-            .iter()
-            .map(Type::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{base}<{arguments}>")
+pub(super) fn instance_name<'a>(
+    base: &str,
+    arguments: impl IntoIterator<Item = &'a Type>,
+) -> String {
+    let mut arguments = arguments.into_iter().peekable();
+    if arguments.peek().is_none() {
+        return base.into();
     }
+    let mut name = format!("{base}<");
+    for (index, argument) in arguments.enumerate() {
+        if index != 0 {
+            name.push_str(", ");
+        }
+        write!(name, "{argument}").expect("writing to a string");
+    }
+    name.push('>');
+    name
 }
 
 fn base_name(name: &str) -> &str {

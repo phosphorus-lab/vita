@@ -264,7 +264,7 @@ from.dense:
   ret i32 %dense.value
 }
 
-define internal void @__vita_node_release(ptr %node) {
+define internal void @__vita_node_release(ptr %node, ptr %pending) {
 entry:
   %empty = icmp eq ptr %node, null
   br i1 %empty, label %done, label %release
@@ -284,8 +284,8 @@ destroy:
 branch:
   %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
   %right = load ptr, ptr %right.slot
-  call void @__vita_node_release(ptr %left)
-  call void @__vita_node_release(ptr %right)
+  call void @__vita_node_release(ptr %left, ptr %pending)
+  call void @__vita_node_release(ptr %right, ptr %pending)
   br label %free
 leaf.kind:
   %backing = call ptr @__vita_node_right(ptr %node)
@@ -308,7 +308,7 @@ element:
   %nested = extractvalue { ptr, i1 } %entry.value, 1
   br i1 %nested, label %map, label %scalar
 map:
-  call void @__vita_array_release(ptr %child)
+  call void @__vita_map_schedule_release(ptr %child, ptr %pending)
   br label %advance
 scalar:
   call void @__vita_cell_release(ptr %child)
@@ -323,24 +323,49 @@ done:
   ret void
 }
 
-define internal void @__vita_array_release(ptr %map) {
+; Queue only maps whose last owner has released them. Their length slots can
+; hold the worklist links because destruction only needs each map's root.
+define internal void @__vita_map_schedule_release(ptr %map, ptr %pending) {
 entry:
   %empty = icmp eq ptr %map, null
   br i1 %empty, label %done, label %release
 release:
   %references = load i64, ptr %map
   %last = icmp eq i64 %references, 1
-  br i1 %last, label %destroy, label %decrement
+  br i1 %last, label %enqueue, label %decrement
 decrement:
   %next = sub i64 %references, 1
   store i64 %next, ptr %map
   br label %done
-destroy:
-  %root.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
-  %root = load ptr, ptr %root.slot
-  call void @__vita_node_release(ptr %root)
-  call void @free(ptr %map)
+enqueue:
+  %link = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 1
+  %head = load ptr, ptr %pending
+  store ptr %head, ptr %link
+  store ptr %map, ptr %pending
   br label %done
+done:
+  ret void
+}
+
+define internal void @__vita_array_release(ptr %map) {
+entry:
+  %pending = alloca ptr
+  store ptr null, ptr %pending
+  call void @__vita_map_schedule_release(ptr %map, ptr %pending)
+  br label %drain
+drain:
+  %head = load ptr, ptr %pending
+  %empty = icmp eq ptr %head, null
+  br i1 %empty, label %done, label %destroy
+destroy:
+  %link = getelementptr inbounds %vita.map, ptr %head, i32 0, i32 1
+  %next = load ptr, ptr %link
+  store ptr %next, ptr %pending
+  %root.slot = getelementptr inbounds %vita.map, ptr %head, i32 0, i32 2
+  %root = load ptr, ptr %root.slot
+  call void @__vita_node_release(ptr %root, ptr %pending)
+  call void @free(ptr %head)
+  br label %drain
 done:
   ret void
 }
@@ -490,7 +515,8 @@ branch:
   br label %return
 return:
   %copy = phi ptr [ %chunk, %dense ], [ %tree, %branch ], [ %view, %packed.clone ]
-  call void @__vita_node_release(ptr %node)
+  %remaining = sub i64 %references, 1
+  store i64 %remaining, ptr %node
   ret ptr %copy
 }
 

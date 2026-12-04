@@ -47,9 +47,12 @@ impl Checker<'_, '_> {
             layout.push((name.clone(), captured.ty.clone()));
             slots.push(captured);
         }
+        // A generic enclosing function can produce different environment
+        // layouts at the same lexical site.
+        let name = enums::instance_name(&format!("#closure{id}"), layout.iter().map(|(_, ty)| ty));
         Ok(Some(expression(
             Type::CellRecord {
-                name: format!("#closure{id}"),
+                name,
                 fields: layout,
             },
             IrExpr::CellRecordNew(slots),

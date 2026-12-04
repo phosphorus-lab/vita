@@ -208,8 +208,10 @@ impl Compiler<'_> {
         generics: &HashMap<String, Type>,
         span: Span,
     ) -> Result<Type, Diagnostic> {
-        self.enums
-            .resolve(&self.records, ty, generics, &mut Vec::new(), span)
+        let layout = self
+            .enums
+            .resolve(&self.records, ty, generics, &mut Vec::new(), span)?;
+        Ok(self.records.expand_edge(&layout).unwrap_or(layout))
     }
 
     fn ensure(
@@ -438,6 +440,7 @@ impl<'a, 'b> Checker<'a, 'b> {
     }
 
     fn temporary(&mut self, ty: Type, mutable: bool, name: &str) -> usize {
+        let ty = self.compiler.records.expand_edge(&ty).unwrap_or(ty);
         let local = self.locals.len();
         self.locals.push(ir::Local {
             name: name.into(),
@@ -893,6 +896,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                     local,
                     path,
                     value,
+                    dynamic_shape_depth: ty.dynamic_shape_depth(),
                     span,
                 });
             }
@@ -972,6 +976,8 @@ impl<'a, 'b> Checker<'a, 'b> {
     }
 
     fn expr(&mut self, value: &Expr, expected: Option<&Type>) -> Result<Expression, Diagnostic> {
+        let expanded = expected.and_then(|ty| self.compiler.records.expand_edge(ty));
+        let expected = expanded.as_ref().or(expected);
         self.nested_lowering(self.span(value), |checker| {
             checker.expr_inner(value, expected)
         })
@@ -984,7 +990,7 @@ impl<'a, 'b> Checker<'a, 'b> {
     ) -> Result<Expression, Diagnostic> {
         let span = self.span(value);
         let expected_scalar = expected.and_then(Type::scalar);
-        let lowered = match &value.kind {
+        let mut lowered = match &value.kind {
             ExprKind::Literal(Literal::Integer(raw)) => number(raw, false, expected_scalar, span)?,
             ExprKind::Literal(Literal::Bool(value)) => {
                 expression(Type::Scalar(Scalar::Bool), IrExpr::Boolean(*value), span)
@@ -1139,6 +1145,9 @@ impl<'a, 'b> Checker<'a, 'b> {
                 ));
             }
         };
+        if let Some(ty) = self.compiler.records.expand_edge(&lowered.ty) {
+            lowered.ty = ty;
+        }
         expression_type(lowered, expected, span)
     }
 
@@ -1218,6 +1227,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                     (local, Vec::new(), self.locals[local].ty.clone())
                 };
                 let (field, ty) = record_field(&ty, name, span)?;
+                let ty = self.compiler.records.expand_edge(&ty).unwrap_or(ty);
                 if receiver.is_none() {
                     self.compiler.hover(value.span, name, &ty);
                 }
@@ -1235,7 +1245,14 @@ impl<'a, 'b> Checker<'a, 'b> {
                 path.push(ir::CellProjection::Index(Box::new(
                     self.scalar(index, Some(Scalar::Usize))?,
                 )));
-                Ok((local, path, *element))
+                Ok((
+                    local,
+                    path,
+                    self.compiler
+                        .records
+                        .expand_edge(&element)
+                        .unwrap_or(*element),
+                ))
             }
             _ => Err(Diagnostic::new(
                 span,
@@ -2213,6 +2230,7 @@ fn array_type(element: Type, len: Option<usize>, span: Span) -> Result<Type, Dia
     let element = match element {
         Type::Scalar(s) => Type::Cell(s),
         t @ (Type::Cell(_)
+        | Type::CellNominal(_)
         | Type::CellArray(..)
         | Type::CellRecord { .. }
         | Type::CellEnum { .. }) => t,

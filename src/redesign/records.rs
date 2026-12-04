@@ -31,6 +31,8 @@ struct Declaration {
 struct Layout {
     arguments: Vec<Type>,
     ty: Type,
+    productive: bool,
+    validated: bool,
 }
 
 impl Records {
@@ -158,31 +160,14 @@ impl Records {
         }
         *items = output;
 
-        let mut records = Self {
+        let records = Self {
             declarations,
             constructors,
             layouts: RefCell::default(),
         };
-        // Validate every generic declaration with inert record arguments. This checks
-        // that its fields describe a finite layout even when the record is unused.
         for name in &declaration_order {
-            let parameters = &records.declarations[name].parameters;
-            if !parameters.is_empty() {
-                let arguments = parameters
-                    .iter()
-                    .map(|parameter| Type::CellRecord {
-                        name: format!("#parameter:{parameter}"),
-                        fields: Vec::new(),
-                    })
-                    .collect::<Vec<_>>();
-                records.instantiate(enums, name, &arguments, &mut Vec::new(), origin())?;
-            }
-        }
-        records.layouts.get_mut().clear();
-        for name in &declaration_order {
-            if records.declarations[name].parameters.is_empty() {
-                records.instantiate(enums, name, &[], &mut Vec::new(), origin())?;
-            }
+            let arguments = validation_arguments(name, &records.declarations[name].parameters);
+            records.instantiate(enums, name, &arguments, &mut Vec::new(), origin())?;
         }
         Ok(records)
     }
@@ -199,9 +184,9 @@ impl Records {
         arguments: &mut HashMap<String, Type>,
     ) {
         if let Some(parameter) = super::declared_generic(template, parameters) {
-            arguments
-                .entry(parameter.to_string())
-                .or_insert_with(|| super::source_type(actual));
+            arguments.entry(parameter.to_string()).or_insert_with(|| {
+                super::source_type(self.expand_edge(actual).as_ref().unwrap_or(actual))
+            });
         } else if let (ast::Type::Array { element, .. }, Type::CellArray(actual, _)) =
             (template, actual)
         {
@@ -215,9 +200,24 @@ impl Records {
         }
     }
 
+    // Unfold a backedge only when a value needs its layout. The fields of the
+    // resulting record or enum keep their own edges, so the type stays finite.
+    pub(super) fn expand_edge(&self, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::CellNominal(name) => Some(self.layouts.borrow()[name].ty.clone()),
+            Type::CellArray(element, length) => self
+                .expand_edge(element)
+                .map(|inner| Type::CellArray(Box::new(inner), *length)),
+            _ => None,
+        }
+    }
+
     fn type_arguments(&self, ty: &Type, base: &str) -> Option<Vec<Type>> {
-        let Type::CellRecord { name, .. } = ty else {
-            return None;
+        let name = match ty {
+            Type::CellRecord { name, .. }
+            | Type::CellEnum { name, .. }
+            | Type::CellNominal(name) => name,
+            _ => return None,
         };
         if base_name(name) != base {
             return None;
@@ -226,6 +226,88 @@ impl Records {
             .borrow()
             .get(name)
             .map(|layout| layout.arguments.clone())
+    }
+
+    pub(super) fn existing_layout(&self, name: &str, active: &[String]) -> Option<Type> {
+        if active.iter().any(|entry| entry == name) {
+            return Some(Type::CellNominal(name.to_owned()));
+        }
+        self.layouts
+            .borrow()
+            .get(name)
+            .map(|layout| layout.ty.clone())
+    }
+
+    pub(super) fn finish_layout(
+        &self,
+        name: String,
+        arguments: &[Type],
+        ty: Result<Type, Diagnostic>,
+        active: &[String],
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        let mut layouts = self.layouts.borrow_mut();
+        let ty = match ty {
+            Ok(ty) => ty,
+            Err(error) => {
+                if active.is_empty() {
+                    layouts.retain(|_, layout| layout.validated);
+                }
+                return Err(error);
+            }
+        };
+        layouts.insert(
+            name.clone(),
+            Layout {
+                arguments: arguments.to_vec(),
+                ty: ty.clone(),
+                productive: false,
+                validated: false,
+            },
+        );
+        if active.is_empty() {
+            // A backedge is productive only after some finite constructor on its
+            // cycle is known to be productive.
+            loop {
+                let newly_productive = layouts
+                    .iter()
+                    .filter(|(_, layout)| !layout.productive && productive(&layout.ty, &layouts))
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>();
+                if newly_productive.is_empty() {
+                    break;
+                }
+                for name in newly_productive {
+                    layouts.get_mut(&name).expect("existing layout").productive = true;
+                }
+            }
+            let blocked = layouts
+                .get_key_value(&name)
+                .filter(|(_, layout)| !layout.productive)
+                .or_else(|| {
+                    layouts
+                        .iter()
+                        .filter(|(_, layout)| !layout.productive)
+                        .min_by_key(|(name, _)| *name)
+                });
+            if let Some((name, layout)) = blocked {
+                let kind = if matches!(layout.ty, Type::CellRecord { .. }) {
+                    "record"
+                } else {
+                    "enum"
+                };
+                let error = Diagnostic::new(
+                    span,
+                    format!("recursive {kind} `{name}` has no finite value"),
+                );
+                layouts.retain(|_, layout| layout.validated);
+                return Err(error);
+            }
+            for layout in layouts.values_mut() {
+                layout.validated = true;
+            }
+        }
+        Ok(ty)
     }
 
     pub(super) fn instantiate(
@@ -246,29 +328,18 @@ impl Records {
                 ),
             ));
         }
-        if active.iter().any(|active| active == base) {
-            return Err(Diagnostic::new(
-                span,
-                format!("recursive record field type `{base}` is not implemented"),
-            ));
-        }
-        if active.len() >= 64 {
-            return Err(Diagnostic::new(
-                span,
-                "record type depth exceeds the compiler limit",
-            ));
-        }
         let name = super::enums::instance_name(base, arguments);
-        if let Some(layout) = self.layouts.borrow().get(&name) {
-            return Ok(layout.ty.clone());
+        if let Some(ty) = self.existing_layout(&name, active) {
+            return Ok(ty);
         }
+        check_layout_growth(base, &name, active, span)?;
         let parameters = declaration
             .parameters
             .iter()
             .cloned()
             .zip(arguments.iter().cloned())
             .collect();
-        active.push(base.to_string());
+        active.push(name.clone());
         let fields = declaration
             .fields
             .iter()
@@ -287,6 +358,7 @@ impl Records {
                         | Type::CellArray(..)
                         | Type::CellRecord { .. }
                         | Type::CellEnum { .. }
+                        | Type::CellNominal(_)
                 ) {
                     return Err(Diagnostic::new(
                         span,
@@ -297,18 +369,11 @@ impl Records {
             })
             .collect::<Result<Vec<_>, _>>();
         active.pop();
-        let ty = Type::CellRecord {
+        let ty = fields.map(|fields| Type::CellRecord {
             name: name.clone(),
-            fields: fields?,
-        };
-        self.layouts.borrow_mut().insert(
-            name,
-            Layout {
-                arguments: arguments.to_vec(),
-                ty: ty.clone(),
-            },
-        );
-        Ok(ty)
+            fields,
+        });
+        self.finish_layout(name, arguments, ty, active, span)
     }
 
     fn infer_field(
@@ -387,6 +452,63 @@ impl Records {
             }
             _ => Ok(None),
         }
+    }
+}
+
+pub(super) fn check_layout_growth(
+    base: &str,
+    name: &str,
+    active: &[String],
+    span: Span,
+) -> Result<(), Diagnostic> {
+    // The instance name records every nested nominal argument and every array
+    // axis. Bound increasing recursive shapes before copying their layouts.
+    let constructors = |name: &str| name.bytes().filter(|&c| c == b'<' || c == b'[').count();
+    let count = constructors(name);
+    if active
+        .iter()
+        .any(|entry| base_name(entry) == base && constructors(entry) < count)
+        || active.len() >= 64
+    {
+        return Err(type_layout_limit(base, active, span));
+    }
+    Ok(())
+}
+
+fn type_layout_limit(base: &str, active: &[String], span: Span) -> Diagnostic {
+    let mut bases = HashSet::new();
+    let recursive = active
+        .iter()
+        .map(|name| base_name(name))
+        .chain(std::iter::once(base))
+        .any(|name| !bases.insert(name));
+    let message = if recursive {
+        format!("expanding recursive type arguments for `{base}` exceed the compiler limit")
+    } else {
+        format!("type layout for `{base}` exceeds the compiler limit")
+    };
+    Diagnostic::new(span, message)
+}
+
+pub(super) fn validation_arguments(base: &str, parameters: &[String]) -> Vec<Type> {
+    parameters
+        .iter()
+        .map(|parameter| Type::CellRecord {
+            name: format!("#parameter:{base}:{parameter}"),
+            fields: Vec::new(),
+        })
+        .collect()
+}
+
+fn productive(ty: &Type, layouts: &HashMap<String, Layout>) -> bool {
+    match ty {
+        Type::CellNominal(name) => layouts[name].productive,
+        Type::CellRecord { fields, .. } => fields.iter().all(|(_, ty)| productive(ty, layouts)),
+        Type::CellEnum { variants, .. } => variants
+            .iter()
+            .any(|(_, ty)| ty.as_ref().is_none_or(|ty| productive(ty, layouts))),
+        Type::CellArray(element, Some(1..)) => productive(element, layouts),
+        _ => true,
     }
 }
 

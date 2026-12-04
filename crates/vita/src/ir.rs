@@ -105,6 +105,8 @@ pub enum Type {
         name: String,
         variants: Vec<(String, Option<Type>)>,
     },
+    /// Map reference to a named aggregate whose layout closes a recursive type.
+    CellNominal(String),
     Array(Scalar, usize),
     Slice(Scalar, bool),
     /// Nominal struct with scalar fields; `fields` is filled in by the checker.
@@ -176,9 +178,9 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::CellRecord { name, .. } | Self::CellEnum { name, .. } => {
-                formatter.write_str(name)
-            }
+            Self::CellRecord { name, .. }
+            | Self::CellEnum { name, .. }
+            | Self::CellNominal(name) => formatter.write_str(name),
             Self::CellArray(..) => {
                 let mut dimensions = Vec::new();
                 let mut element = self;
@@ -306,6 +308,7 @@ pub enum Statement {
         local: usize,
         path: Vec<CellProjection>,
         value: Expression,
+        dynamic_shape_depth: usize,
         span: Span,
     },
     CellPathUpdate {
@@ -385,16 +388,6 @@ pub enum CellReceiver {
 pub enum CellProjection {
     Field(usize),
     Index(Box<Expression>),
-}
-
-impl CellProjection {
-    pub fn projected_type<'a>(&self, parent: &'a Type) -> &'a Type {
-        match (self, parent) {
-            (Self::Field(index), Type::CellRecord { fields, .. }) => &fields[*index].1,
-            (Self::Index(_), Type::CellArray(element, _)) => element,
-            _ => unreachable!("invalid projection in checked IR"),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
