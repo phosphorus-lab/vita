@@ -1,0 +1,1234 @@
+use crate::diagnostic::{FailureKind, Span};
+use crate::ir::{
+    Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Program, Scalar,
+    Statement,
+};
+use std::cell::RefCell;
+use std::fmt;
+use std::io::{self, BufRead};
+use std::rc::Rc;
+
+type Cell = Rc<RefCell<Value>>;
+type CellMap = Rc<Vec<Value>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Integer(i128),
+    Character(char),
+    F32(f32),
+    F64(f64),
+    F128(i128),
+    Text(Rc<str>),
+    Boolean(bool),
+    Unit,
+    Cell(Cell, bool),
+    CellMap(CellMap, bool),
+    Array(Rc<RefCell<Vec<Value>>>),
+    Slice(Rc<RefCell<Vec<Value>>>),
+    Struct(Vec<Value>),
+    /// Enum variant index and its payload.
+    Variant(usize, Vec<Value>),
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Integer(value) => write!(formatter, "{value}"),
+            Self::Character(value) => write!(formatter, "{value}"),
+            Self::F32(value) => format_float(formatter, f64::from(*value), 8),
+            Self::F64(value) => format_float(formatter, *value, 16),
+            Self::F128(bits) => formatter.write_str(&crate::quad::format(*bits)),
+            Self::Text(value) => write!(formatter, "{value}"),
+            Self::Boolean(value) => write!(formatter, "{value}"),
+            Self::Unit => write!(formatter, "()"),
+            Self::Cell(..) | Self::CellMap(..) | Self::Array(_) | Self::Slice(_) => {
+                write!(formatter, "<storage>")
+            }
+            Self::Struct(_) => write!(formatter, "<struct>"),
+            Self::Variant(..) => write!(formatter, "<enum>"),
+        }
+    }
+}
+
+fn format_float(formatter: &mut fmt::Formatter, value: f64, precision: usize) -> fmt::Result {
+    if value.is_nan() {
+        return formatter.write_str("nan");
+    }
+    let decimal = format!("{value:.precision$e}");
+    if let Some((mantissa, exponent)) = decimal.split_once('e') {
+        let exponent: i32 = exponent.parse().expect("Rust float exponent");
+        write!(formatter, "{mantissa}e{exponent:+03}")
+    } else {
+        formatter.write_str(&decimal)
+    }
+}
+
+impl Value {
+    fn with_grant(self, shared: bool) -> Self {
+        match self {
+            Self::Cell(cell, _) => Self::Cell(cell, shared),
+            Self::CellMap(map, _) => Self::CellMap(map, shared),
+            _ => unreachable!("checked cell access operand"),
+        }
+    }
+
+    fn integer(&self) -> i128 {
+        let Self::Integer(value) = self else {
+            unreachable!("invalid checked IR operand")
+        };
+        *value
+    }
+
+    fn ordered_integer(&self) -> i128 {
+        if let Self::Character(character) = self {
+            i128::from(u32::from(*character))
+        } else {
+            self.integer()
+        }
+    }
+
+    fn boolean(&self) -> bool {
+        let Self::Boolean(value) = self else {
+            unreachable!("invalid checked IR operand")
+        };
+        *value
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuntimeError {
+    Failure {
+        kind: FailureKind,
+        span: Span,
+    },
+    FuelExhausted(Span),
+    StackExhausted(Span),
+    /// Internal: `?` returning an `Err` to the nearest caller. Never escapes `call`.
+    Propagate(Box<Value>),
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Failure { kind, span } => {
+                write!(formatter, "{}", kind.diagnostic(*span).trim_end())
+            }
+            Self::FuelExhausted(span) => write!(
+                formatter,
+                "vita: interpreter fuel exhausted at {}:{} (execution limit, not a language failure)",
+                span.line, span.column
+            ),
+            Self::StackExhausted(span) => write!(
+                formatter,
+                "vita: interpreter stack limit reached at {}:{}",
+                span.line, span.column
+            ),
+            Self::Propagate(_) => write!(formatter, "vita: internal error propagation"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+pub fn run(program: &Program, fuel: u64) -> Result<Value, RuntimeError> {
+    execute(program, fuel).0
+}
+
+/// Runs with empty input and captures its output.
+pub fn execute(program: &Program, fuel: u64) -> (Result<Value, RuntimeError>, String) {
+    execute_with_input(program, fuel, &mut io::empty())
+}
+
+/// Runs with an explicit input stream and captures the output.
+pub fn execute_with_input(
+    program: &Program,
+    fuel: u64,
+    input: &mut dyn BufRead,
+) -> (Result<Value, RuntimeError>, String) {
+    let mut output = String::new();
+    let result = execute_with_io(program, fuel, input, &mut |text| output.push_str(text));
+    (result, output)
+}
+
+/// Runs with explicit input and delivers each print as it happens.
+pub fn execute_with_io(
+    program: &Program,
+    fuel: u64,
+    input: &mut dyn BufRead,
+    output: &mut dyn FnMut(&str),
+) -> Result<Value, RuntimeError> {
+    let mut interpreter = Interpreter {
+        program,
+        fuel,
+        input,
+        output,
+        observations: None,
+        current: program.entry,
+        stack: StackBudget::current(),
+        last_span: Span { line: 1, column: 1 },
+    };
+    interpreter.call(program.entry, Vec::new())
+}
+
+/// Per-loop observations collected by the optional analysis runtime, keyed by
+/// `(function index, loop span)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Observation {
+    pub entries: u64,
+    pub iterations: u64,
+    pub failures: u64,
+}
+
+pub type Observations = std::collections::BTreeMap<(usize, Span), Observation>;
+
+/// Observed scalar argument values per `(function, parameter ordinal)`: value → count.
+pub type Arguments =
+    std::collections::BTreeMap<(usize, usize), std::collections::BTreeMap<i128, u64>>;
+
+/// Distinct values kept per parameter; extra values only count toward the total.
+pub const DISTINCT_LIMIT: usize = 16;
+
+#[derive(Clone, Debug, Default)]
+pub struct Trace {
+    pub loops: Observations,
+    pub arguments: Arguments,
+    pub calls: std::collections::BTreeMap<(usize, usize), u64>,
+}
+
+/// Runs the program with the analysis runtime enabled. Observations are hints only:
+/// they never change program behavior and are never trusted by the compiler.
+pub fn observe(program: &Program, fuel: u64) -> (Result<Value, RuntimeError>, String, Trace) {
+    let mut input = io::empty();
+    let mut output = String::new();
+    let mut print = |text: &str| output.push_str(text);
+    let mut interpreter = Interpreter {
+        program,
+        fuel,
+        input: &mut input,
+        output: &mut print,
+        observations: Some(Trace::default()),
+        current: program.entry,
+        stack: StackBudget::current(),
+        last_span: Span { line: 1, column: 1 },
+    };
+    let result = interpreter.call(program.entry, Vec::new());
+    let trace = interpreter.observations.unwrap_or_default();
+    (result, output, trace)
+}
+
+enum Flow {
+    Normal,
+    Return(Value),
+    Break,
+    Continue,
+}
+
+struct Interpreter<'program, 'io> {
+    program: &'program Program,
+    fuel: u64,
+    input: &'io mut dyn BufRead,
+    output: &'io mut dyn FnMut(&str),
+    observations: Option<Trace>,
+    current: usize,
+    stack: StackBudget,
+    last_span: Span,
+}
+
+// The evaluator uses host frames for expressions as well as Vita function calls.
+// Leave room to report the error and unwind live bindings on the current thread.
+struct StackBudget {
+    origin: usize,
+    available: usize,
+}
+
+impl StackBudget {
+    fn current() -> Self {
+        let marker = 0u8;
+        let origin = std::ptr::from_ref(&marker).addr();
+        let available = 768 * 1024;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        let available = {
+            unsafe extern "C" {
+                fn vita_stack_base() -> usize;
+            }
+            // The host shim takes no arguments and returns an address or zero.
+            let base = unsafe { vita_stack_base() };
+            if base != 0 && base < origin {
+                (origin - base).saturating_sub(128 * 1024)
+            } else {
+                available
+            }
+        };
+        Self { origin, available }
+    }
+
+    fn check(&self, span: Span) -> Result<(), RuntimeError> {
+        let marker = 0u8;
+        if self.origin.abs_diff(std::ptr::from_ref(&marker).addr()) >= self.available {
+            return Err(RuntimeError::StackExhausted(span));
+        }
+        Ok(())
+    }
+}
+
+impl Interpreter<'_, '_> {
+    fn tick(&mut self, span: Span) -> Result<(), RuntimeError> {
+        self.last_span = span;
+        self.stack.check(span)?;
+        self.fuel = self
+            .fuel
+            .checked_sub(1)
+            .ok_or(RuntimeError::FuelExhausted(span))?;
+        Ok(())
+    }
+
+    fn call(&mut self, function: usize, arguments: Vec<Value>) -> Result<Value, RuntimeError> {
+        self.call_values(function, arguments)
+            .map(|(value, _)| value)
+    }
+
+    fn call_values(
+        &mut self,
+        function: usize,
+        arguments: Vec<Value>,
+    ) -> Result<(Value, Option<Value>), RuntimeError> {
+        if let Some(trace) = &mut self.observations {
+            for (ordinal, argument) in arguments.iter().enumerate() {
+                let value = match argument {
+                    Value::Integer(value) => *value,
+                    Value::Boolean(value) => i128::from(*value),
+                    _ => continue,
+                };
+                *trace.calls.entry((function, ordinal)).or_default() += 1;
+                let values = trace.arguments.entry((function, ordinal)).or_default();
+                if values.contains_key(&value) || values.len() < DISTINCT_LIMIT {
+                    *values.entry(value).or_default() += 1;
+                }
+            }
+        }
+        // A call owns the access established by its arguments through return, even
+        // if the callee rebinds a parameter or the caller has no later local uses.
+        let leases: Vec<_> = arguments
+            .iter()
+            .filter(|value| matches!(value, Value::Cell(..) | Value::CellMap(..)))
+            .cloned()
+            .collect();
+        let caller = std::mem::replace(&mut self.current, function);
+        let result = self.invoke(function, arguments);
+        self.current = caller;
+        drop(leases);
+        result
+    }
+
+    fn record(&mut self, span: Span, update: impl FnOnce(&mut Observation)) {
+        if let Some(trace) = &mut self.observations {
+            update(trace.loops.entry((self.current, span)).or_default());
+        }
+    }
+
+    fn invoke(
+        &mut self,
+        function: usize,
+        arguments: Vec<Value>,
+    ) -> Result<(Value, Option<Value>), RuntimeError> {
+        let function = &self.program.functions[function];
+        let mut locals = vec![None; function.locals.len()];
+        for (&parameter, argument) in function.parameters.iter().zip(arguments) {
+            locals[parameter] = Some(argument);
+        }
+        let result = match self.block(&function.body, &mut locals) {
+            Ok(Flow::Return(value)) => value,
+            Ok(_) => Value::Unit,
+            Err(RuntimeError::Propagate(value)) => *value,
+            Err(error) => return Err(error),
+        };
+        let receiver = if function.receiver {
+            locals[function.parameters[0]].take()
+        } else {
+            None
+        };
+        Ok((result, receiver))
+    }
+
+    fn block(&mut self, block: &Block, locals: &mut [Option<Value>]) -> Result<Flow, RuntimeError> {
+        let flow = self.block_statements(block, locals)?;
+        for &local in block.locals.iter().rev() {
+            locals[local] = None;
+        }
+        Ok(flow)
+    }
+
+    fn block_statements(
+        &mut self,
+        block: &Block,
+        locals: &mut [Option<Value>],
+    ) -> Result<Flow, RuntimeError> {
+        self.stack.check(self.last_span)?;
+        let mut flow = Flow::Normal;
+        for statement in &block.statements {
+            match statement {
+                Statement::Drop(local) => self.drop(*local, locals)?,
+                Statement::ReleaseCell(local) => locals[*local] = None,
+                Statement::Initialize { local, value } | Statement::Assign { local, value } => {
+                    locals[*local] = Some(self.expression(value, locals)?);
+                }
+                Statement::CellUpdate {
+                    local,
+                    value,
+                    shared,
+                } => {
+                    let Some(Value::Cell(cell, granted)) = locals[*local].clone() else {
+                        unreachable!("checked cell update target")
+                    };
+                    let result = self.expression(value, locals)?;
+                    if *shared || granted {
+                        *cell.borrow_mut() = result;
+                    } else {
+                        locals[*local] = None;
+                        let updated = if Rc::strong_count(&cell) == 1 {
+                            *cell.borrow_mut() = result;
+                            cell
+                        } else {
+                            Rc::new(RefCell::new(result))
+                        };
+                        locals[*local] = Some(Value::Cell(updated, false));
+                    }
+                }
+                Statement::CellArrayUpdate {
+                    local,
+                    index,
+                    value,
+                    compound,
+                    shared,
+                    span,
+                } => {
+                    let Some(Value::CellMap(mut array, granted)) = locals[*local].clone() else {
+                        unreachable!("checked array update target")
+                    };
+                    let index_value = self.expression(index, locals)?.integer() as usize;
+                    let position = cell_map_index(&array, index_value, index.span)?;
+                    let Value::Cell(cell, _) = position else {
+                        unreachable!("checked scalar array element")
+                    };
+                    let left = compound.map(|_| cell.borrow().clone());
+                    let rhs = self.expression(value, locals)?;
+                    let result = if let Some(operation) = compound {
+                        numeric_operation(
+                            *operation,
+                            left.unwrap(),
+                            rhs,
+                            value.ty.scalar().unwrap(),
+                            *span,
+                        )?
+                    } else {
+                        rhs
+                    };
+                    if *shared || granted {
+                        *cell.borrow_mut() = result;
+                    } else {
+                        locals[*local] = None;
+                        detach_path(&mut array, &[index_value], result);
+                        locals[*local] = Some(Value::CellMap(array, false));
+                    }
+                }
+                Statement::CellPathRebind {
+                    local,
+                    path,
+                    value,
+                    span,
+                } => {
+                    let Some(Value::CellMap(mut root, granted)) = locals[*local].clone() else {
+                        unreachable!("checked rebind target")
+                    };
+                    let (indices, selected) = self.project_path(&root, path, locals)?;
+                    if granted && !matches!(selected, Value::Cell(..)) {
+                        return Err(RuntimeError::Failure {
+                            kind: FailureKind::SharedAggregateRebind,
+                            span: *span,
+                        });
+                    }
+                    let replacement = self.expression(value, locals)?;
+                    if granted {
+                        let (Value::Cell(destination, _), Value::Cell(source, _)) =
+                            (selected, replacement)
+                        else {
+                            unreachable!("checked shared scalar rebind")
+                        };
+                        let data = source.borrow().clone();
+                        *destination.borrow_mut() = data;
+                    } else {
+                        locals[*local] = None;
+                        *mutable_leaf(&mut root, &indices) = replacement;
+                        locals[*local] = Some(Value::CellMap(root, false));
+                    }
+                }
+                Statement::CellPathUpdate {
+                    local,
+                    path,
+                    value,
+                    compound,
+                    shared,
+                    span,
+                } => {
+                    let Some(Value::CellMap(mut map, granted)) = locals[*local].clone() else {
+                        unreachable!("checked field update target")
+                    };
+                    let (indices, selected) = self.project_path(&map, path, locals)?;
+                    let Value::Cell(cell, _) = selected else {
+                        unreachable!("checked leaf projection")
+                    };
+                    let left = compound.map(|_| cell.borrow().clone());
+                    let rhs = self.expression(value, locals)?;
+                    let result = if let Some(operation) = compound {
+                        numeric_operation(
+                            *operation,
+                            left.unwrap(),
+                            rhs,
+                            value.ty.scalar().unwrap(),
+                            *span,
+                        )?
+                    } else {
+                        rhs
+                    };
+                    if *shared || granted {
+                        *cell.borrow_mut() = result;
+                    } else {
+                        locals[*local] = None;
+                        detach_path(&mut map, &indices, result);
+                        locals[*local] = Some(Value::CellMap(map, false));
+                    }
+                }
+                Statement::Store {
+                    slice,
+                    index,
+                    value,
+                    compound,
+                    span,
+                } => {
+                    let Value::Slice(values) = self.expression(slice, locals)? else {
+                        unreachable!("checked store target")
+                    };
+                    let position = self.expression(index, locals)?.integer();
+                    let position = usize::try_from(position)
+                        .ok()
+                        .filter(|position| *position < values.borrow().len())
+                        .ok_or(RuntimeError::Failure {
+                            kind: FailureKind::Bounds,
+                            span: slice.span,
+                        })?;
+                    let right = self.expression(value, locals)?;
+                    let stored = match compound {
+                        None => right,
+                        Some(operation) => {
+                            let left = values.borrow()[position].clone();
+                            numeric_operation(
+                                *operation,
+                                left,
+                                right,
+                                value.ty.scalar().unwrap(),
+                                *span,
+                            )?
+                        }
+                    };
+                    values.borrow_mut()[position] = stored;
+                }
+                Statement::SetField {
+                    local,
+                    field,
+                    value,
+                    compound,
+                    span,
+                } => {
+                    let right = self.expression(value, locals)?;
+                    let Some(Value::Struct(fields)) = &mut locals[*local] else {
+                        unreachable!("checked struct local")
+                    };
+                    fields[*field] = match compound {
+                        None => right,
+                        Some(operation) => numeric_operation(
+                            *operation,
+                            fields[*field].clone(),
+                            right,
+                            value.ty.scalar().unwrap(),
+                            *span,
+                        )?,
+                    };
+                }
+                Statement::Return(value) => {
+                    flow = Flow::Return(self.expression(value, locals)?);
+                }
+                Statement::Evaluate(value) => {
+                    self.expression(value, locals)?;
+                }
+                Statement::Print { value, newline } => {
+                    let value = self.expression(value, locals)?;
+                    let mut text = value.to_string();
+                    if *newline {
+                        text.push('\n');
+                    }
+                    (self.output)(&text);
+                }
+                Statement::Match { value, arms } => {
+                    let (variant, payload) = match self.expression(value, locals)? {
+                        Value::Variant(variant, payload) => (variant, payload),
+                        Value::CellMap(entries, _) => {
+                            let Value::Cell(tag, _) = &entries[0] else {
+                                unreachable!("checked enum discriminator")
+                            };
+                            (tag.borrow().integer() as usize, entries[1..].to_vec())
+                        }
+                        _ => unreachable!("checked match operand"),
+                    };
+                    let arm = arms
+                        .iter()
+                        .find(|arm| arm.variant.is_none_or(|other| other == variant))
+                        .expect("checked match is exhaustive");
+                    for (binding, value) in arm.bindings.iter().zip(payload) {
+                        if let Some(local) = binding {
+                            locals[*local] = Some(value);
+                        }
+                    }
+                    flow = self.block(&arm.body, locals)?;
+                }
+                Statement::If {
+                    condition,
+                    then_block,
+                    else_block,
+                } => {
+                    let branch = if self.expression(condition, locals)?.boolean() {
+                        then_block
+                    } else {
+                        else_block
+                    };
+                    flow = self.block(branch, locals)?;
+                }
+                Statement::For {
+                    index,
+                    start,
+                    end,
+                    body,
+                    span,
+                } => {
+                    let mut current = self.expression(start, locals)?.integer();
+                    let bound = self.expression(end, locals)?.integer();
+                    self.record(*span, |observation| observation.entries += 1);
+                    while current < bound {
+                        self.tick(*span)?;
+                        self.record(*span, |observation| observation.iterations += 1);
+                        locals[*index] = Some(Value::Integer(current));
+                        let outcome = self.block(body, locals);
+                        if matches!(outcome, Err(RuntimeError::Failure { .. })) {
+                            self.record(*span, |observation| observation.failures += 1);
+                        }
+                        match outcome? {
+                            Flow::Break => break,
+                            Flow::Return(value) => {
+                                flow = Flow::Return(value);
+                                break;
+                            }
+                            Flow::Normal | Flow::Continue => {}
+                        }
+                        current = checked(current.checked_add(1), Scalar::Usize, *span)?;
+                    }
+                    locals[*index] = None;
+                }
+                Statement::While {
+                    condition,
+                    body,
+                    span,
+                } => {
+                    while self.expression(condition, locals)?.boolean() {
+                        self.tick(*span)?;
+                        match self.block(body, locals)? {
+                            Flow::Break => break,
+                            Flow::Return(value) => {
+                                flow = Flow::Return(value);
+                                break;
+                            }
+                            Flow::Normal | Flow::Continue => {}
+                        }
+                    }
+                }
+                Statement::Loop { body, span, .. } => loop {
+                    self.tick(*span)?;
+                    match self.block(body, locals)? {
+                        Flow::Break => break,
+                        Flow::Return(value) => {
+                            flow = Flow::Return(value);
+                            break;
+                        }
+                        Flow::Normal | Flow::Continue => {}
+                    }
+                },
+                Statement::Break => flow = Flow::Break,
+                Statement::Continue => flow = Flow::Continue,
+                Statement::Block(block) => {
+                    flow = self.block(block, locals)?;
+                }
+            }
+            if !matches!(flow, Flow::Normal) {
+                break;
+            }
+        }
+        Ok(flow)
+    }
+
+    fn project_path<'a>(
+        &mut self,
+        root: &'a CellMap,
+        path: &[CellProjection],
+        locals: &mut [Option<Value>],
+    ) -> Result<(Vec<usize>, &'a Value), RuntimeError> {
+        let mut map = root;
+        let mut indices = Vec::with_capacity(path.len());
+        for (position, part) in path.iter().enumerate() {
+            let (index, selected) = match part {
+                CellProjection::Field(index) => (*index, &map[*index]),
+                CellProjection::Index(index) => {
+                    let offset = self.expression(index, locals)?.integer() as usize;
+                    (offset, cell_map_index(map, offset, index.span)?)
+                }
+            };
+            indices.push(index);
+            if position + 1 == path.len() {
+                return Ok((indices, selected));
+            }
+            let Value::CellMap(inner, _) = selected else {
+                unreachable!("checked intermediate projection")
+            };
+            map = inner;
+        }
+        unreachable!("checked path is nonempty")
+    }
+
+    fn block_value(
+        &mut self,
+        block: &Block,
+        value: &Expression,
+        locals: &mut [Option<Value>],
+    ) -> Result<Value, RuntimeError> {
+        let flow = self.block_statements(block, locals)?;
+        assert!(
+            matches!(flow, Flow::Normal),
+            "checked value block completes"
+        );
+        let result = self.expression(value, locals)?;
+        for &local in block.locals.iter().rev() {
+            locals[local] = None;
+        }
+        Ok(result)
+    }
+
+    fn expression(
+        &mut self,
+        expression: &Expression,
+        locals: &mut [Option<Value>],
+    ) -> Result<Value, RuntimeError> {
+        self.tick(expression.span)?;
+        let span = expression.span;
+        Ok(match &expression.kind {
+            ExpressionKind::Integer(value) if expression.ty.scalar() == Some(Scalar::Char) => {
+                Value::Character(char::from_u32(*value as u32).expect("checked character literal"))
+            }
+            ExpressionKind::Integer(value) if expression.ty.scalar() == Some(Scalar::Float(32)) => {
+                Value::F32(f32::from_bits(*value as u32))
+            }
+            ExpressionKind::Integer(value) if expression.ty.scalar() == Some(Scalar::Float(64)) => {
+                Value::F64(f64::from_bits(*value as u64))
+            }
+            ExpressionKind::Integer(value)
+                if expression.ty.scalar() == Some(Scalar::Float(128)) =>
+            {
+                Value::F128(*value)
+            }
+            ExpressionKind::Integer(value) => Value::Integer(*value),
+            ExpressionKind::Text(value) => Value::Text(Rc::from(value.as_str())),
+            ExpressionKind::ReadInput { line } => {
+                let result = if *line {
+                    read_line(self.input).map(|line| Value::Text(Rc::from(line)))
+                } else {
+                    read_character(self.input).map(Value::Character)
+                };
+                let (tag, payload) = match result {
+                    Ok(value) => (0, value),
+                    Err(message) => (1, Value::Text(Rc::from(message))),
+                };
+                Value::CellMap(
+                    Rc::new(vec![
+                        Value::Cell(Rc::new(RefCell::new(Value::Integer(tag))), false),
+                        Value::Cell(Rc::new(RefCell::new(payload)), false),
+                    ]),
+                    false,
+                )
+            }
+            ExpressionKind::Boolean(value) => Value::Boolean(*value),
+            ExpressionKind::Unit => Value::Unit,
+            ExpressionKind::Local(local) => locals[*local]
+                .clone()
+                .expect("checked local is initialized"),
+            ExpressionKind::Move(local) => locals[*local]
+                .take()
+                .expect("checked move source is initialized"),
+            ExpressionKind::ReleaseCells {
+                value,
+                locals: released,
+            } => {
+                let value = self.expression(value, locals)?;
+                for &local in released {
+                    locals[local] = None;
+                }
+                value
+            }
+            ExpressionKind::CellNew(value) => Value::Cell(
+                Rc::new(RefCell::new(self.expression(value, locals)?)),
+                false,
+            ),
+            ExpressionKind::CellRead(cell) => {
+                let Value::Cell(cell, _) = self.expression(cell, locals)? else {
+                    unreachable!("checked cell read operand")
+                };
+                cell.borrow().clone()
+            }
+            ExpressionKind::CellAccess { cell, shared } => match self.expression(cell, locals)? {
+                Value::Cell(cell, _) => Value::Cell(cell, *shared),
+                Value::CellMap(array, _) => Value::CellMap(array, *shared),
+                _ => unreachable!("checked cell access operand"),
+            },
+            ExpressionKind::CellArrayNew(elements) | ExpressionKind::CellRecordNew(elements) => {
+                let cells = elements
+                    .iter()
+                    .map(|element| {
+                        self.expression(element, locals)
+                            .map(|value| value.with_grant(false))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Value::CellMap(Rc::new(cells), false)
+            }
+            ExpressionKind::CellRecordField { receiver, field } => {
+                let Value::CellMap(record, _) = self.expression(receiver, locals)? else {
+                    unreachable!("checked field receiver")
+                };
+                record[*field].clone()
+            }
+            ExpressionKind::CheckArrayLength { array, length } => {
+                let value = self.expression(array, locals)?;
+                let Value::CellMap(elements, _) = &value else {
+                    unreachable!("checked array length operand")
+                };
+                if elements.len() != *length {
+                    return Err(RuntimeError::Failure {
+                        kind: FailureKind::ArrayLength,
+                        span,
+                    });
+                }
+                value
+            }
+            ExpressionKind::CellArrayLength(array) => {
+                let Value::CellMap(array, _) = self.expression(array, locals)? else {
+                    unreachable!("checked array length operand")
+                };
+                Value::Integer(array.len() as i128)
+            }
+            ExpressionKind::CellArrayIndex { array, index } => {
+                let Value::CellMap(array, _) = self.expression(array, locals)? else {
+                    unreachable!("checked array index operand")
+                };
+                let i = self.expression(index, locals)?.integer() as usize;
+                cell_map_index(&array, i, index.span)?.clone()
+            }
+            ExpressionKind::CellArraySlice { array, start, end } => {
+                let Value::CellMap(array, _) = self.expression(array, locals)? else {
+                    unreachable!("checked array slice operand")
+                };
+                let first = self.expression(start, locals)?.integer() as usize;
+                let last = self.expression(end, locals)?.integer() as usize;
+                let slice = array.get(first..last).ok_or(RuntimeError::Failure {
+                    kind: FailureKind::Bounds,
+                    span,
+                })?;
+                Value::CellMap(Rc::new(slice.to_vec()), false)
+            }
+            ExpressionKind::BlockValue { block, value } => {
+                self.block_value(block, value, locals)?
+            }
+            ExpressionKind::IfValue {
+                condition,
+                then_block,
+                then_value,
+                else_block,
+                else_value,
+            } => {
+                let (block, value) = if self.expression(condition, locals)?.boolean() {
+                    (then_block, then_value)
+                } else {
+                    (else_block, else_value)
+                };
+                self.block_value(block, value, locals)?
+            }
+            ExpressionKind::Array(elements) => {
+                let values = elements
+                    .iter()
+                    .map(|value| self.expression(value, locals))
+                    .collect::<Result<_, _>>()?;
+                Value::Array(Rc::new(RefCell::new(values)))
+            }
+            ExpressionKind::Construct(fields) => Value::Struct(
+                fields
+                    .iter()
+                    .map(|value| self.expression(value, locals))
+                    .collect::<Result<_, _>>()?,
+            ),
+            ExpressionKind::Field { base, field } => {
+                let Value::Struct(mut fields) = self.expression(base, locals)? else {
+                    unreachable!("checked struct operand")
+                };
+                fields.swap_remove(*field)
+            }
+            ExpressionKind::SharedSlice(local) | ExpressionKind::MutableSlice(local) => {
+                let Some(Value::Array(values)) = &locals[*local] else {
+                    unreachable!("checked array storage")
+                };
+                Value::Slice(Rc::clone(values))
+            }
+            ExpressionKind::Length(slice) => {
+                let Value::Slice(values) = self.expression(slice, locals)? else {
+                    unreachable!()
+                };
+                Value::Integer(values.borrow().len() as i128)
+            }
+            ExpressionKind::IndexChecked { slice, index }
+            | ExpressionKind::IndexProven { slice, index } => {
+                let Value::Slice(values) = self.expression(slice, locals)? else {
+                    unreachable!()
+                };
+                let index = self.expression(index, locals)?.integer();
+                let index = usize::try_from(index).map_err(|_| RuntimeError::Failure {
+                    kind: FailureKind::Bounds,
+                    span,
+                })?;
+                let element = values.borrow().get(index).cloned();
+                element.ok_or(RuntimeError::Failure {
+                    kind: FailureKind::Bounds,
+                    span,
+                })?
+            }
+            ExpressionKind::CheckedNegate(value) => match self.expression(value, locals)? {
+                Value::F32(value) => Value::F32(-value),
+                Value::F64(value) => Value::F64(-value),
+                Value::F128(bits) => Value::F128(bits ^ i128::MIN),
+                Value::Integer(value) => Value::Integer(checked(
+                    value.checked_neg(),
+                    expression.ty.scalar().unwrap(),
+                    span,
+                )?),
+                _ => unreachable!("checked numeric operand"),
+            },
+            ExpressionKind::Not(value) => {
+                Value::Boolean(!self.expression(value, locals)?.boolean())
+            }
+            ExpressionKind::IncrementProven(local) => {
+                Value::Integer(locals[*local].as_ref().unwrap().integer() + 1)
+            }
+            ExpressionKind::CheckedBinary {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left, locals)?;
+                let right = self.expression(right, locals)?;
+                numeric_operation(
+                    *operation,
+                    left,
+                    right,
+                    expression.ty.scalar().unwrap(),
+                    span,
+                )?
+            }
+            ExpressionKind::Compare {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left, locals)?;
+                let right = self.expression(right, locals)?;
+                if let (Value::F128(left), Value::F128(right)) = (&left, &right) {
+                    return Ok(Value::Boolean(crate::quad::compare(
+                        *operation, *left, *right,
+                    )));
+                }
+                use std::cmp::Ordering::{Equal, Greater, Less};
+                let order = || match (&left, &right) {
+                    (Value::F32(left), Value::F32(right)) => left.partial_cmp(right),
+                    (Value::F64(left), Value::F64(right)) => left.partial_cmp(right),
+                    _ => Some(left.ordered_integer().cmp(&right.ordered_integer())),
+                };
+                let result = match operation {
+                    Binary::Equal => left == right,
+                    Binary::NotEqual => left != right,
+                    Binary::Less => order() == Some(Less),
+                    Binary::LessEqual => matches!(order(), Some(Less | Equal)),
+                    Binary::Greater => order() == Some(Greater),
+                    Binary::GreaterEqual => matches!(order(), Some(Greater | Equal)),
+                    _ => unreachable!(),
+                };
+                Value::Boolean(result)
+            }
+            ExpressionKind::Logical {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left, locals)?.boolean();
+                let result = match operation {
+                    Binary::And => left && self.expression(right, locals)?.boolean(),
+                    Binary::Or => left || self.expression(right, locals)?.boolean(),
+                    _ => unreachable!(),
+                };
+                Value::Boolean(result)
+            }
+            ExpressionKind::CellMethodCall {
+                function,
+                receiver,
+                arguments,
+                shared,
+            } => {
+                let (receiver, destination) = match receiver {
+                    CellReceiver::Place { local, path } => {
+                        let Some(Value::CellMap(root, granted)) = locals[*local].clone() else {
+                            unreachable!("checked place receiver")
+                        };
+                        let (indices, selected) = if path.is_empty() {
+                            (Vec::new(), Value::CellMap(root.clone(), granted))
+                        } else {
+                            let (indices, selected) = self.project_path(&root, path, locals)?;
+                            (indices, selected.clone().with_grant(granted))
+                        };
+                        (selected, Some((*local, root, granted, indices)))
+                    }
+                    CellReceiver::Value(value) => (self.expression(value, locals)?, None),
+                };
+                let Value::CellMap(original, granted) = receiver else {
+                    unreachable!("checked method receiver")
+                };
+                let mut values = Vec::with_capacity(arguments.len() + 1);
+                values.push(Value::CellMap(original.clone(), *shared || granted));
+                for argument in arguments {
+                    values.push(self.expression(argument, locals)?);
+                }
+                let (result, receiver) = self.call_values(*function, values)?;
+                let Some(Value::CellMap(updated, _)) = receiver else {
+                    unreachable!("checked method result receiver")
+                };
+                if let Some((local, mut root, granted, indices)) = destination
+                    && !Rc::ptr_eq(&original, &updated)
+                {
+                    locals[local] = None;
+                    if indices.is_empty() {
+                        locals[local] = Some(Value::CellMap(updated, granted));
+                    } else {
+                        *mutable_leaf(&mut root, &indices) = Value::CellMap(updated, false);
+                        locals[local] = Some(Value::CellMap(root, granted));
+                    }
+                }
+                result
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+            } => {
+                let values = arguments
+                    .iter()
+                    .map(|value| self.expression(value, locals))
+                    .collect::<Result<_, _>>()?;
+                self.call(*function, values)?
+            }
+            ExpressionKind::Variant { variant, values } => Value::Variant(
+                *variant,
+                values
+                    .iter()
+                    .map(|value| self.expression(value, locals))
+                    .collect::<Result<_, _>>()?,
+            ),
+            ExpressionKind::Try(value, cleanups) => match self.expression(value, locals)? {
+                Value::Variant(0, mut payload) => payload.pop().unwrap_or(Value::Unit),
+                error => {
+                    for &local in cleanups {
+                        self.drop(local, locals)?;
+                    }
+                    return Err(RuntimeError::Propagate(Box::new(error)));
+                }
+            },
+        })
+    }
+
+    /// Runs the destructor of `local` if its drop flag (an initialized slot) is set.
+    fn drop(&mut self, local: usize, locals: &mut [Option<Value>]) -> Result<(), RuntimeError> {
+        let destructor = self.program.functions[self.current].locals[local]
+            .drop
+            .expect("checked drop target has a destructor");
+        if let Some(value) = locals[local].take() {
+            self.call(destructor, vec![value])?;
+        }
+        Ok(())
+    }
+}
+
+fn read_line(input: &mut dyn BufRead) -> Result<String, &'static str> {
+    let mut bytes = Vec::new();
+    let length = input
+        .read_until(b'\n', &mut bytes)
+        .map_err(|_| "input error")?;
+    if length == 0 {
+        return Err("end of input");
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| "invalid UTF-8")
+}
+
+fn peek_byte(input: &mut dyn BufRead) -> Result<Option<u8>, &'static str> {
+    loop {
+        match input.fill_buf() {
+            Ok(bytes) => return Ok(bytes.first().copied()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("input error"),
+        }
+    }
+}
+
+fn read_character(input: &mut dyn BufRead) -> Result<char, &'static str> {
+    let first = peek_byte(input)?.ok_or("end of input")?;
+    input.consume(1);
+    let width = match first {
+        0..=0x7f => return Ok(char::from(first)),
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return Err("invalid UTF-8"),
+    };
+    let mut bytes = [0; 4];
+    bytes[0] = first;
+    for index in 1..width {
+        bytes[index] = peek_byte(input)?.ok_or("invalid UTF-8")?;
+        match std::str::from_utf8(&bytes[..=index]) {
+            Ok(character) => {
+                input.consume(1);
+                return Ok(character.chars().next().expect("one UTF-8 character"));
+            }
+            Err(error) if error.error_len().is_none() => input.consume(1),
+            Err(_) => return Err("invalid UTF-8"),
+        }
+    }
+    unreachable!("a complete UTF-8 sequence was accepted or rejected")
+}
+
+fn cell_map_index(map: &[Value], index: usize, span: Span) -> Result<&Value, RuntimeError> {
+    map.get(index).ok_or(RuntimeError::Failure {
+        kind: FailureKind::Bounds,
+        span,
+    })
+}
+
+fn mutable_leaf<'a>(map: &'a mut CellMap, indices: &[usize]) -> &'a mut Value {
+    let (index, remaining) = indices
+        .split_first()
+        .expect("checked update path is nonempty");
+    let selected = &mut Rc::make_mut(map)[*index];
+    if remaining.is_empty() {
+        return selected;
+    }
+    let Value::CellMap(nested, _) = selected else {
+        unreachable!("checked intermediate projection")
+    };
+    mutable_leaf(nested, remaining)
+}
+
+fn detach_path(map: &mut CellMap, indices: &[usize], result: Value) {
+    let Value::Cell(cell, _) = mutable_leaf(map, indices) else {
+        unreachable!("checked update path")
+    };
+    if Rc::strong_count(cell) == 1 {
+        *cell.borrow_mut() = result;
+    } else {
+        *cell = Rc::new(RefCell::new(result));
+    }
+}
+
+fn numeric_operation(
+    operation: Binary,
+    left: Value,
+    right: Value,
+    scalar: Scalar,
+    span: Span,
+) -> Result<Value, RuntimeError> {
+    macro_rules! ieee_operation {
+        ($left:expr, $right:expr) => {
+            match operation {
+                Binary::Add => $left + $right,
+                Binary::Subtract => $left - $right,
+                Binary::Multiply => $left * $right,
+                Binary::Divide => $left / $right,
+                _ => unreachable!("checked floating-point operation"),
+            }
+        };
+    }
+    Ok(match (left, right) {
+        (Value::F32(left), Value::F32(right)) => Value::F32(ieee_operation!(left, right)),
+        (Value::F64(left), Value::F64(right)) => Value::F64(ieee_operation!(left, right)),
+        (Value::F128(left), Value::F128(right)) => {
+            Value::F128(crate::quad::binary(operation, left, right))
+        }
+        (Value::Integer(left), Value::Integer(right)) => {
+            Value::Integer(arithmetic(operation, left, right, scalar, span)?)
+        }
+        _ => unreachable!("checked numeric operands"),
+    })
+}
+
+fn arithmetic(
+    operation: Binary,
+    left: i128,
+    right: i128,
+    scalar: Scalar,
+    span: Span,
+) -> Result<i128, RuntimeError> {
+    let result = match operation {
+        Binary::Add => left.checked_add(right),
+        Binary::Subtract => left.checked_sub(right),
+        Binary::Multiply => left.checked_mul(right),
+        Binary::Divide | Binary::Remainder => {
+            if right == 0 {
+                return Err(RuntimeError::Failure {
+                    kind: FailureKind::DivisionByZero,
+                    span,
+                });
+            }
+            if scalar.signed() && left == scalar.bounds().0 && right == -1 {
+                return Err(RuntimeError::Failure {
+                    kind: FailureKind::Overflow,
+                    span,
+                });
+            }
+            if operation == Binary::Divide {
+                left.checked_div(right)
+            } else {
+                left.checked_rem(right)
+            }
+        }
+        _ => unreachable!(),
+    };
+    checked(result, scalar, span)
+}
+
+fn checked(value: Option<i128>, scalar: Scalar, span: Span) -> Result<i128, RuntimeError> {
+    value
+        .filter(|value| scalar.fits(*value))
+        .ok_or(RuntimeError::Failure {
+            kind: FailureKind::Overflow,
+            span,
+        })
+}

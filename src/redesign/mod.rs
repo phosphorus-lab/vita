@@ -1,0 +1,2183 @@
+mod closures;
+mod enums;
+mod hover;
+pub use hover::HoverInfo;
+mod liveness;
+mod records;
+mod returns;
+mod scalars;
+
+use crate::diagnostic::{Diagnostic, Span};
+use crate::ir::{self, Binary, Expression, ExpressionKind as IrExpr, Scalar, Statement, Type};
+use std::collections::HashMap;
+use vita_parser::ast::{
+    self, AssignOp, BinaryOp, Expr, ExprKind, Item, Literal, LoopHeader, Stmt, UnaryOp,
+};
+
+const I32: Scalar = Scalar::Integer {
+    bits: 32,
+    signed: true,
+};
+
+pub fn check(source: &str) -> Result<ir::Program, Diagnostic> {
+    let program = vita_parser::parse(source)
+        .map_err(|error| Diagnostic::new(source_span(source, error.span.start), error.message))?;
+    lower(program, source)
+}
+
+pub(crate) fn lower(program: ast::Program, source: &str) -> Result<ir::Program, Diagnostic> {
+    lower_inner(program, source, None)
+}
+
+pub(crate) fn lower_with_hovers(
+    program: ast::Program,
+    source: &str,
+    hovers: &mut Vec<HoverInfo>,
+) -> Result<ir::Program, Diagnostic> {
+    let mut collector = hover::Collector::default();
+    let result = lower_inner(program, source, Some(&mut collector));
+    collector.append(hovers);
+    result
+}
+
+fn lower_inner(
+    program: ast::Program,
+    source: &str,
+    hovers: Option<&mut hover::Collector>,
+) -> Result<ir::Program, Diagnostic> {
+    let mut program = crate::redesign_prepare::prepare(program)?;
+    let enums = enums::EnumDefinitions::collect(&program.items)?;
+    let records = records::Records::collect(&mut program.items, &enums)?;
+    enums.validate(&records)?;
+    let mut functions = Vec::new();
+    let mut names = HashMap::new();
+    for item in &program.items {
+        if matches!(item, Item::Enum { .. } | Item::Struct { .. }) {
+            continue;
+        }
+        let Item::Function(function) = item else {
+            return Err(Diagnostic::new(
+                origin(),
+                "this declaration is not implemented in redesign lowering",
+            ));
+        };
+        if function.name == "print"
+            || names
+                .insert(function.name.clone(), functions.len())
+                .is_some()
+        {
+            return Err(Diagnostic::new(
+                origin(),
+                format!("duplicate or reserved function `{}`", function.name),
+            ));
+        }
+        functions.push(function.clone());
+    }
+    let has_body = !program.body.statements.is_empty() || program.body.tail.is_some();
+    let entry = if let Some(entry) = names.get("main") {
+        if has_body {
+            return Err(Diagnostic::new(
+                origin(),
+                "top-level statements cannot accompany an explicit main",
+            ));
+        }
+        *entry
+    } else if has_body {
+        let entry = functions.len();
+        functions.push(ast::Function {
+            public: false,
+            name: "main".into(),
+            generics: Vec::new(),
+            params: Vec::new(),
+            return_type: None,
+            body: std::mem::replace(
+                &mut program.body,
+                ast::Block {
+                    statements: Vec::new(),
+                    tail: None,
+                },
+            ),
+        });
+        entry
+    } else {
+        return Err(Diagnostic::new(
+            origin(),
+            "missing `fn main` or top-level code",
+        ));
+    };
+    if !functions[entry].params.is_empty() {
+        return Err(Diagnostic::new(origin(), "main must not have parameters"));
+    }
+    if !functions[entry].generics.is_empty() {
+        return Err(Diagnostic::new(origin(), "main must not be generic"));
+    }
+    let mut compiler = Compiler {
+        functions: &functions,
+        enums,
+        records,
+        names,
+        instances: Vec::new(),
+        active_calls: Vec::new(),
+        return_probe: None,
+        lowering_depth: 0,
+        entry,
+        locations: SourceLocations::from(source),
+        hovers: hovers.map(|collector| (source, collector)),
+    };
+    let entry = compiler.ensure(entry, Vec::new(), HashMap::new(), None, origin())?;
+    for (index, function) in functions.iter().enumerate() {
+        if !function.generics.is_empty()
+            || function.name.starts_with("#")
+                && function
+                    .params
+                    .first()
+                    .is_some_and(|param| param.name == records::RECEIVER)
+            || function.params.iter().any(|param| param.ty.is_none())
+        {
+            continue;
+        }
+        let parameters = function
+            .params
+            .iter()
+            .map(|param| {
+                let span = param
+                    .name_span
+                    .map_or_else(origin, |span| compiler.locations.span(span.start));
+                compiler.annotation(param.ty.as_ref().unwrap(), &HashMap::new(), span)
+            })
+            .collect::<Result<_, _>>()?;
+        compiler.ensure(index, parameters, HashMap::new(), None, origin())?;
+    }
+    compiler.check_recursive_signatures()?;
+    let functions = compiler
+        .instances
+        .into_iter()
+        .map(|instance| {
+            let mut function = instance.body.expect("all instances were checked");
+            liveness::prune(&mut function);
+            function
+        })
+        .collect();
+    Ok(ir::Program {
+        structs: Vec::new(),
+        functions,
+        entry,
+    })
+}
+
+const MAX_CALL_DEPTH: usize = 20;
+const MAX_LOWERING_DEPTH: usize = 32;
+
+struct Instance {
+    call_depth: usize,
+    callees: Vec<(usize, Span)>,
+    declaration: usize,
+    parameters: Vec<Type>,
+    generics: HashMap<String, Type>,
+    result: Option<Type>,
+    call_context: Option<Type>,
+    body: Option<ir::Function>,
+}
+
+struct Compiler<'a> {
+    functions: &'a [ast::Function],
+    enums: enums::EnumDefinitions,
+    records: records::Records,
+    names: HashMap<String, usize>,
+    instances: Vec<Instance>,
+    active_calls: Vec<usize>,
+    return_probe: Option<returns::Probe>,
+    lowering_depth: usize,
+    entry: usize,
+    locations: SourceLocations,
+    hovers: Option<(&'a str, &'a mut hover::Collector)>,
+}
+
+impl Compiler<'_> {
+    fn hover(&mut self, span: ast::Span, name: &str, ty: &Type) {
+        if self.return_probe.is_none()
+            && let Some((source, hovers)) = &mut self.hovers
+        {
+            hovers.record(source, span, name, ty);
+        }
+    }
+
+    fn annotation(
+        &self,
+        ty: &ast::Type,
+        generics: &HashMap<String, Type>,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        self.enums
+            .resolve(&self.records, ty, generics, &mut Vec::new(), span)
+    }
+
+    fn ensure(
+        &mut self,
+        declaration: usize,
+        parameters: Vec<Type>,
+        generics: HashMap<String, Type>,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<usize, Diagnostic> {
+        let function = &self.functions[declaration];
+        // A recursive edge calls the existing instance with its resolved ABI.
+        // Check active declarations first, even if another specialization is cached.
+        if let Some(&index) = self
+            .active_calls
+            .iter()
+            .find(|&&index| self.instances[index].declaration == declaration)
+        {
+            let active = &self.instances[index];
+            check_recursive_call(
+                function,
+                active.parameters == parameters && active.generics == generics,
+                span,
+            )?;
+            if active.result.is_none() {
+                let ty = self.infer_result(index, false).or_else(|| self.infer_result(index, true))
+                    .or_else(|| expected.cloned())
+                    .or_else(|| self.instances[index].call_context.clone())
+                    .ok_or_else(|| Diagnostic::new(span, format!(
+                        "cannot infer the return type of recursive function `{}`; add a return type", function.name
+                    )))?;
+                self.instances[index].result = Some(return_abi(ty, false));
+            }
+            return Ok(index);
+        }
+        if let Some(index) = self.instances.iter().position(|instance| {
+            instance.declaration == declaration
+                && instance.parameters == parameters
+                && instance.generics == generics
+        }) {
+            self.record_call(index, span)?;
+            return Ok(index);
+        }
+        if self.instances.len() >= 256 {
+            return Err(Diagnostic::new(span, "function instance limit exceeded"));
+        }
+        if self.active_calls.len() == MAX_CALL_DEPTH {
+            return Err(Diagnostic::new(
+                span,
+                "function call depth exceeds the compiler limit",
+            ));
+        }
+        let entry = declaration == self.entry;
+        let result = function
+            .return_type
+            .as_ref()
+            .map(|ty| self.annotation(ty, &generics, span))
+            .transpose()?;
+        if entry
+            && result
+                .as_ref()
+                .is_some_and(|ty| !matches!(ty, Type::Scalar(_) | Type::Unit))
+        {
+            return Err(Diagnostic::new(
+                span,
+                "the entry function may only return a scalar or unit",
+            ));
+        }
+        let index = self.instances.len();
+        self.instances.push(Instance {
+            call_depth: 1,
+            callees: Vec::new(),
+            call_context: expected.cloned(),
+            declaration,
+            parameters: parameters.clone(),
+            generics: generics.clone(),
+            result: result.clone().map(|ty| return_abi(ty, entry)),
+            body: None,
+        });
+        self.active_calls.push(index);
+        let module = crate::redesign_prepare::module_of(&function.name);
+        let mut checker = Checker::new(self, result, entry, generics);
+        checker.module = module;
+        let mut parameter_locals = Vec::new();
+        for (parameter, ty) in function.params.iter().zip(parameters) {
+            let ty = match ty {
+                Type::Scalar(scalar) => Type::Cell(scalar),
+                ty @ (Type::CellArray(..) | Type::CellEnum { .. } | Type::CellRecord { .. }) => ty,
+                _ => {
+                    return Err(Diagnostic::new(
+                        span,
+                        "function parameters support scalar, array, enum, and record types",
+                    ));
+                }
+            };
+            let local = checker.declare(&parameter.name, ty, span)?;
+            if let Some(name_span) = parameter.name_span {
+                checker.hover_local(name_span, local);
+            }
+            parameter_locals.push(local);
+        }
+        let mut body = checker.block(&function.body, Tail::Return)?;
+        if !body.returns {
+            if checker
+                .result
+                .as_ref()
+                .is_some_and(|result| *result != Type::Unit)
+            {
+                return Err(Diagnostic::new(span, "not every path returns a value"));
+            }
+            body.statements.push(Statement::Return(unit(span)));
+            body.returns = true;
+        }
+        let result = return_abi(checker.result.unwrap_or(Type::Unit), entry);
+        let locals = checker.locals;
+        if let Some(provisional) = &self.instances[index].result {
+            require_type(Some(&source_type(provisional)), &source_type(&result), span)?;
+        }
+        self.instances[index].result = Some(result.clone());
+        self.instances[index].body = Some(ir::Function {
+            name: function.name.clone(),
+            parameters: parameter_locals,
+            receiver: function
+                .params
+                .first()
+                .is_some_and(|param| param.name == records::RECEIVER),
+            result,
+            locals,
+            body,
+        });
+        self.active_calls.pop();
+        self.record_call(index, span)?;
+        Ok(index)
+    }
+
+    // Cached calls can close a cycle without revisiting a body on the lowering
+    // stack. Validate every member, independently of declaration or call order.
+    fn check_recursive_signatures(&self) -> Result<(), Diagnostic> {
+        for (start, instance) in self.instances.iter().enumerate() {
+            let mut seen = vec![false; self.instances.len()];
+            let mut pending = vec![start];
+            while let Some(caller) = pending.pop() {
+                if std::mem::replace(&mut seen[caller], true) {
+                    continue;
+                }
+                for &(callee, span) in &self.instances[caller].callees {
+                    if self.instances[callee].declaration == instance.declaration {
+                        check_recursive_call(
+                            &self.functions[instance.declaration],
+                            callee == start,
+                            span,
+                        )?;
+                    }
+                    pending.push(callee);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_call(&mut self, callee: usize, span: Span) -> Result<(), Diagnostic> {
+        let depth = self.instances[callee].call_depth;
+        if self.active_calls.len() + depth > MAX_CALL_DEPTH {
+            return Err(Diagnostic::new(
+                span,
+                "function call depth exceeds the compiler limit",
+            ));
+        }
+        if let Some(&caller) = self.active_calls.last() {
+            self.instances[caller].call_depth = self.instances[caller].call_depth.max(depth + 1);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    Return,
+    Discard,
+    Deferred,
+}
+
+struct Checker<'a, 'b> {
+    compiler: &'a mut Compiler<'b>,
+    module: Option<usize>,
+    locals: Vec<ir::Local>,
+    scopes: Vec<HashMap<String, usize>>,
+    loops: Vec<bool>,
+    result: Option<Type>,
+    entry: bool,
+    value_loop_depths: Vec<usize>,
+    generics: HashMap<String, Type>,
+}
+
+impl<'a, 'b> Checker<'a, 'b> {
+    fn new(
+        compiler: &'a mut Compiler<'b>,
+        result: Option<Type>,
+        entry: bool,
+        generics: HashMap<String, Type>,
+    ) -> Self {
+        Self {
+            compiler,
+            module: None,
+            locals: Vec::new(),
+            scopes: vec![HashMap::new()],
+            loops: Vec::new(),
+            result,
+            entry,
+            value_loop_depths: Vec::new(),
+            generics,
+        }
+    }
+
+    fn span(&self, expr: &Expr) -> Span {
+        self.compiler.locations.span(expr.span.start)
+    }
+
+    fn declare(&mut self, name: &str, ty: Type, span: Span) -> Result<usize, Diagnostic> {
+        if self.scopes.last().unwrap().contains_key(name) {
+            return Err(Diagnostic::new(span, format!("duplicate local `{name}`")));
+        }
+        let local = self.temporary(ty, true, name);
+        self.scopes.last_mut().unwrap().insert(name.into(), local);
+        Ok(local)
+    }
+
+    fn temporary(&mut self, ty: Type, mutable: bool, name: &str) -> usize {
+        let local = self.locals.len();
+        self.locals.push(ir::Local {
+            name: name.into(),
+            ty,
+            mutable,
+            drop: None,
+        });
+        local
+    }
+
+    fn local(&self, local: usize, span: Span) -> Expression {
+        expression(self.locals[local].ty.clone(), IrExpr::Local(local), span)
+    }
+
+    fn hover_local(&mut self, span: ast::Span, local: usize) {
+        let local = &self.locals[local];
+        self.compiler.hover(span, &local.name, &local.ty);
+    }
+
+    fn lookup(&self, path: &[String], span: Span) -> Result<usize, Diagnostic> {
+        if let [name] = path
+            && let Some(local) = self.scopes.iter().rev().find_map(|scope| scope.get(name))
+        {
+            return Ok(*local);
+        }
+        Err(Diagnostic::new(
+            span,
+            format!("unknown local `{}`", path.join("::")),
+        ))
+    }
+
+    fn block(&mut self, block: &ast::Block, tail: Tail) -> Result<ir::Block, Diagnostic> {
+        self.scopes.push(HashMap::new());
+        let mut lowered = self.block_contents(block, tail)?;
+        let scope = self.scopes.pop().unwrap();
+        lowered.locals.extend(scope.into_values());
+        lowered.locals.sort_unstable();
+        Ok(lowered)
+    }
+
+    fn block_contents(&mut self, block: &ast::Block, tail: Tail) -> Result<ir::Block, Diagnostic> {
+        let mut lowered = empty_block();
+        for statement in &block.statements {
+            if lowered.returns {
+                return Err(Diagnostic::new(origin(), "unreachable statement"));
+            }
+            let (statement, ends) = self.statement(statement)?;
+            lowered.statements.push(statement);
+            lowered.returns = ends;
+        }
+        if let Some(value) = &block.tail
+            && !matches!(tail, Tail::Deferred)
+        {
+            if lowered.returns {
+                return Err(Diagnostic::new(self.span(value), "unreachable expression"));
+            }
+            match tail {
+                Tail::Return => {
+                    lowered.statements.push(self.return_value(Some(value))?);
+                    lowered.returns = true;
+                }
+                Tail::Discard => {
+                    let statement = self.evaluate(value)?;
+                    lowered.returns = effect_terminates(&statement);
+                    lowered.statements.push(statement);
+                }
+                Tail::Deferred => unreachable!(),
+            }
+        }
+        Ok(lowered)
+    }
+
+    fn return_value(&mut self, value: Option<&Expr>) -> Result<Statement, Diagnostic> {
+        let span = value.map_or_else(origin, |value| self.span(value));
+        if !self.value_loop_depths.is_empty() {
+            return Err(Diagnostic::new(
+                span,
+                "return inside a value block is not implemented",
+            ));
+        }
+        let mut expected = self.result.clone();
+        // A default-width literal in an early return must not pre-empt a
+        // concrete numeric type supplied by another return in the same body.
+        if expected.is_none()
+            && self.compiler.return_probe.is_none()
+            && value.is_some_and(unconstrained)
+        {
+            let index = *self
+                .compiler
+                .active_calls
+                .last()
+                .expect("checking a function body");
+            let declaration = self.compiler.instances[index].declaration;
+            if returns::has_value_return(&self.compiler.functions[declaration].body) {
+                expected = self.compiler.infer_result(index, false);
+            }
+        }
+        let value = match value {
+            Some(value) => self.expr(value, expected.as_ref())?,
+            None => unit(span),
+        };
+        let actual = source_type(&value.ty);
+        require_type(expected.as_ref(), &actual, span)?;
+        if self.entry && !matches!(actual, Type::Scalar(_) | Type::Unit) {
+            return Err(Diagnostic::new(
+                span,
+                "functions currently return only scalars or unit",
+            ));
+        }
+        self.result = expected.or(Some(actual));
+        let value = if self.entry || value.ty == Type::Unit {
+            read(value)
+        } else {
+            cell(value, false)
+        };
+        Ok(Statement::Return(value))
+    }
+
+    fn nested_lowering<T>(
+        &mut self,
+        span: Span,
+        lower: impl FnOnce(&mut Self) -> Result<T, Diagnostic>,
+    ) -> Result<T, Diagnostic> {
+        if self.compiler.lowering_depth >= MAX_LOWERING_DEPTH {
+            return Err(Diagnostic::new(
+                span,
+                "lowering depth exceeds the compiler limit",
+            ));
+        }
+        self.compiler.lowering_depth += 1;
+        let result = lower(self);
+        self.compiler.lowering_depth -= 1;
+        result
+    }
+
+    fn statement(&mut self, statement: &Stmt) -> Result<(Statement, bool), Diagnostic> {
+        self.nested_lowering(origin(), |checker| checker.statement_inner(statement))
+    }
+
+    fn statement_inner(&mut self, statement: &Stmt) -> Result<(Statement, bool), Diagnostic> {
+        let lowered = match statement {
+            Stmt::Bind {
+                name,
+                name_span,
+                ty,
+                value,
+            } => {
+                let span = self.span(value);
+                let expected = ty
+                    .as_ref()
+                    .map(|ty| self.compiler.annotation(ty, &self.generics, span))
+                    .transpose()?;
+                let value = self.expr(value, expected.as_ref())?;
+                if value.ty == Type::Unit {
+                    return Err(Diagnostic::new(
+                        span,
+                        "binding a unit value is not implemented",
+                    ));
+                }
+                let value = cell(value, false);
+                // An implicit length comes from the current value on each bind.
+                let binding_type = match expected {
+                    Some(array @ Type::CellArray(..)) => array,
+                    _ => value.ty.clone(),
+                };
+                let local = self.declare(name, binding_type, span)?;
+                self.hover_local(*name_span, local);
+                Statement::Initialize { local, value }
+            }
+            Stmt::Assign { target, op, value } => self.assignment(target, *op, value)?,
+            Stmt::Expr(value) => {
+                let statement = self.evaluate(value)?;
+                let ends = effect_terminates(&statement);
+                return Ok((statement, ends));
+            }
+            Stmt::Return(value) => return Ok((self.return_value(value.as_ref())?, true)),
+            Stmt::If { branches, fallback } => {
+                let (statement, ends) = self.conditional(branches, fallback.as_ref())?;
+                return Ok((statement, ends));
+            }
+            Stmt::Loop { header, body } => return self.loop_statement(header, body),
+            Stmt::Break | Stmt::Continue => {
+                if self
+                    .value_loop_depths
+                    .last()
+                    .is_some_and(|&depth| self.loops.len() <= depth)
+                {
+                    return Err(Diagnostic::new(
+                        origin(),
+                        "loop control cannot leave a value block",
+                    ));
+                }
+                let breaks = matches!(statement, Stmt::Break);
+                let loop_breaks = self
+                    .loops
+                    .last_mut()
+                    .ok_or_else(|| Diagnostic::new(origin(), "loop control outside a loop"))?;
+                *loop_breaks |= breaks;
+                return Ok((
+                    if breaks {
+                        Statement::Break
+                    } else {
+                        Statement::Continue
+                    },
+                    true,
+                ));
+            }
+        };
+        Ok((lowered, false))
+    }
+
+    fn evaluate(&mut self, value: &Expr) -> Result<Statement, Diagnostic> {
+        if let ExprKind::Block(block) = &value.kind {
+            return self.block(block, Tail::Discard).map(Statement::Block);
+        }
+        if let ExprKind::Match {
+            value: source,
+            cases,
+        } = &value.kind
+        {
+            return self.match_statement(source, cases, self.span(value));
+        }
+        if let ExprKind::Call { callee, args } = &value.kind
+            && let ExprKind::Name(path) = &callee.kind
+            && let Some(output) = self.output_call(path, args, self.span(value))?
+        {
+            return Ok(output);
+        }
+        Ok(Statement::Evaluate(self.expr(value, None)?))
+    }
+
+    fn output_call(
+        &mut self,
+        path: &[String],
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Statement>, Diagnostic> {
+        use crate::redesign_prepare::{WRITE, WRITELN};
+        let [name] = path else { return Ok(None) };
+        let newline = match name.as_str() {
+            WRITE => false,
+            WRITELN | "print" => true,
+            _ => return Ok(None),
+        };
+        let value = match args {
+            [value] => self.scalar(value, None)?,
+            [] if name == WRITELN => {
+                expression(Type::Scalar(Scalar::Str), IrExpr::Text(String::new()), span)
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    span,
+                    if name == WRITELN {
+                        "io::writeln takes zero or one argument".into()
+                    } else {
+                        format!("{name} takes one argument")
+                    },
+                ));
+            }
+        };
+        Ok(Some(Statement::Print { value, newline }))
+    }
+
+    fn read_input(&self, args: &[Expr], line: bool, span: Span) -> Result<Expression, Diagnostic> {
+        let function = if line { "readln" } else { "read" };
+        if !args.is_empty() {
+            return Err(Diagnostic::new(
+                span,
+                format!("`io::{function}` takes no arguments"),
+            ));
+        }
+        let payload = if line { Scalar::Str } else { Scalar::Char };
+        let scalar_type = |name: &str| ast::Type::Named {
+            path: vec![name.into()],
+            args: Vec::new(),
+        };
+        let result = ast::Type::Named {
+            path: vec!["Result".into()],
+            args: vec![
+                scalar_type(if line { "str" } else { "char" }),
+                scalar_type("str"),
+            ],
+        };
+        let ty = self.compiler.annotation(&result, &HashMap::new(), span)?;
+        if !matches!(&ty, Type::CellEnum { variants, .. } if variants.as_slice()
+            == [("Ok".into(), Some(Type::Scalar(payload))),
+                ("Err".into(), Some(Type::Scalar(Scalar::Str)))])
+        {
+            return Err(Diagnostic::new(
+                span,
+                format!(
+                    "`io::{function}` requires `Result<{payload}, str>` with `Ok({payload}), Err(str)` variants"
+                ),
+            ));
+        }
+        Ok(expression(ty, IrExpr::ReadInput { line }, span))
+    }
+
+    fn conditional(
+        &mut self,
+        branches: &[(Expr, ast::Block)],
+        fallback: Option<&ast::Block>,
+    ) -> Result<(Statement, bool), Diagnostic> {
+        self.nested_lowering(origin(), |checker| {
+            checker.conditional_inner(branches, fallback)
+        })
+    }
+
+    fn conditional_inner(
+        &mut self,
+        branches: &[(Expr, ast::Block)],
+        fallback: Option<&ast::Block>,
+    ) -> Result<(Statement, bool), Diagnostic> {
+        let Some(((condition, yes), remaining)) = branches.split_first() else {
+            unreachable!("conditional has a branch")
+        };
+        let condition = self.scalar(condition, Some(Scalar::Bool))?;
+        let then_block = self.block(yes, Tail::Discard)?;
+        let else_block = if !remaining.is_empty() {
+            let (statement, returns) = self.conditional(remaining, fallback)?;
+            ir::Block {
+                statements: vec![statement],
+                locals: Vec::new(),
+                returns,
+            }
+        } else if let Some(fallback) = fallback {
+            self.block(fallback, Tail::Discard)?
+        } else {
+            empty_block()
+        };
+        let returns = then_block.returns && else_block.returns;
+        Ok((
+            Statement::If {
+                condition,
+                then_block,
+                else_block,
+            },
+            returns,
+        ))
+    }
+
+    fn loop_statement(
+        &mut self,
+        header: &LoopHeader,
+        body: &ast::Block,
+    ) -> Result<(Statement, bool), Diagnostic> {
+        self.loops.push(false);
+        let statement = match header {
+            LoopHeader::Always => {
+                let body = self.block(body, Tail::Discard)?;
+                let breaks = *self.loops.last().unwrap();
+                Statement::Loop {
+                    body,
+                    breaks,
+                    span: origin(),
+                }
+            }
+            LoopHeader::While(condition) => {
+                let span = self.span(condition);
+                let condition = self.scalar(condition, Some(Scalar::Bool))?;
+                let body = self.block(body, Tail::Discard)?;
+                Statement::While {
+                    condition,
+                    body,
+                    span,
+                }
+            }
+            LoopHeader::Each {
+                name,
+                name_span,
+                iterable,
+            } => self.each(name, *name_span, iterable, body)?,
+        };
+        let breaks = self.loops.pop().unwrap();
+        Ok((statement, matches!(header, LoopHeader::Always) && !breaks))
+    }
+
+    fn each(
+        &mut self,
+        name: &str,
+        name_span: ast::Span,
+        iterable: &Expr,
+        body: &ast::Block,
+    ) -> Result<Statement, Diagnostic> {
+        let span = self.span(iterable);
+        let iterable = self.expr(iterable, None)?;
+        let Type::CellArray(element, _) = &iterable.ty else {
+            return Err(Diagnostic::new(
+                span,
+                "iteration requires an array or slice",
+            ));
+        };
+        let element = *element.clone();
+        let array = self.temporary(iterable.ty.clone(), false, "<iteration array>");
+        let mut setup = vec![Statement::Initialize {
+            local: array,
+            value: cell(iterable, false),
+        }];
+        let index = self.temporary(Type::Scalar(Scalar::Usize), false, "<iteration index>");
+        let current = expression(
+            element.clone(),
+            IrExpr::CellArrayIndex {
+                array: Box::new(self.local(array, span)),
+                index: Box::new(self.local(index, span)),
+            },
+            span,
+        );
+        self.scopes.push(HashMap::new());
+        let item = self.declare(name, element, span)?;
+        self.hover_local(name_span, item);
+        let mut body = self.block_contents(body, Tail::Discard)?;
+        body.statements.insert(
+            0,
+            Statement::Initialize {
+                local: item,
+                value: cell(current, false),
+            },
+        );
+        body.locals.extend(self.scopes.pop().unwrap().into_values());
+        body.locals.sort_unstable();
+        setup.push(Statement::For {
+            index,
+            start: integer(0, Scalar::Usize, span),
+            end: expression(
+                Type::Scalar(Scalar::Usize),
+                IrExpr::CellArrayLength(Box::new(self.local(array, span))),
+                span,
+            ),
+            body,
+            span,
+        });
+        Ok(Statement::Block(ir::Block {
+            statements: setup,
+            locals: vec![array],
+            returns: false,
+        }))
+    }
+
+    fn assignment(
+        &mut self,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+    ) -> Result<Statement, Diagnostic> {
+        let span = self.span(target);
+        let (target, shared) = unshare(target);
+        let operation = compound(op);
+        if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
+            let (local, path, ty) = self.place(target)?;
+            if operation.is_none() && !shared {
+                let value = cell(self.expr(value, Some(&source_type(&ty)))?, false);
+                return Ok(Statement::CellPathRebind {
+                    local,
+                    path,
+                    value,
+                    span,
+                });
+            }
+            let Type::Cell(scalar) = ty else {
+                return Err(Diagnostic::new(
+                    span,
+                    "projected writes currently require a scalar field or element",
+                ));
+            };
+            let value = self.scalar(value, Some(scalar))?;
+            if let Some(operation) = operation {
+                require_arithmetic(scalar, operation, span)?;
+            }
+            return Ok(Statement::CellPathUpdate {
+                local,
+                path,
+                value,
+                compound: operation,
+                shared,
+                span,
+            });
+        }
+        let ExprKind::Name(path) = &target.kind else {
+            return Err(Diagnostic::new(
+                span,
+                "assignment requires a local binding or array element",
+            ));
+        };
+        let local = self.lookup(path, span)?;
+        self.hover_local(target.span, local);
+        let declared = self.locals[local].ty.clone();
+        let Type::Cell(scalar) = declared else {
+            if operation.is_some() || shared {
+                return Err(Diagnostic::new(
+                    span,
+                    "whole-array and enum updates require an ordinary assignment",
+                ));
+            }
+            let value = self.expr(value, Some(&declared))?;
+            return Ok(Statement::Assign {
+                local,
+                value: cell(value, false),
+            });
+        };
+        if let Some(operation) = operation {
+            require_arithmetic(scalar, operation, span)?;
+            let left = read(self.local(local, span));
+            let right = self.scalar(value, Some(scalar))?;
+            let value = binary(operation, left, right, scalar, span);
+            return Ok(Statement::CellUpdate {
+                local,
+                value,
+                shared,
+            });
+        }
+        if shared {
+            let value = self.scalar(value, Some(scalar))?;
+            return Ok(Statement::CellUpdate {
+                local,
+                value,
+                shared,
+            });
+        }
+        let value = self.expr(value, Some(&Type::Scalar(scalar)))?;
+        Ok(Statement::Assign {
+            local,
+            value: cell(value, false),
+        })
+    }
+
+    fn scalar(&mut self, value: &Expr, expected: Option<Scalar>) -> Result<Expression, Diagnostic> {
+        let value = read(self.expr(value, expected.map(Type::Scalar).as_ref())?);
+        if !matches!(value.ty, Type::Scalar(_)) {
+            return Err(Diagnostic::new(value.span, "expected a scalar value"));
+        }
+        Ok(value)
+    }
+
+    fn expr(&mut self, value: &Expr, expected: Option<&Type>) -> Result<Expression, Diagnostic> {
+        self.nested_lowering(self.span(value), |checker| {
+            checker.expr_inner(value, expected)
+        })
+    }
+
+    fn expr_inner(
+        &mut self,
+        value: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<Expression, Diagnostic> {
+        let span = self.span(value);
+        let expected_scalar = expected.and_then(Type::scalar);
+        let lowered = match &value.kind {
+            ExprKind::Literal(Literal::Integer(raw)) => number(raw, false, expected_scalar, span)?,
+            ExprKind::Literal(Literal::Bool(value)) => {
+                expression(Type::Scalar(Scalar::Bool), IrExpr::Boolean(*value), span)
+            }
+            ExprKind::Literal(Literal::Unit) => unit(span),
+            ExprKind::Name(path) => match self.enum_variant(path, &[], expected, span)? {
+                Some(value) => value,
+                None => {
+                    let local = self.lookup(path, span)?;
+                    self.hover_local(value.span, local);
+                    self.local(local, span)
+                }
+            },
+            ExprKind::Array(values) => self.array(values, expected, span)?,
+            ExprKind::Index { base, index } => {
+                let array = self.array_expression(base)?;
+                let Type::CellArray(element, _) = &array.ty else {
+                    unreachable!()
+                };
+                let index = self.scalar(index, Some(Scalar::Usize))?;
+                expression(
+                    *element.clone(),
+                    IrExpr::CellArrayIndex {
+                        array: Box::new(array),
+                        index: Box::new(index),
+                    },
+                    span,
+                )
+            }
+            ExprKind::Call { callee, args } => self.call(callee, args, expected, span)?,
+            ExprKind::Binary { left, op, right } => {
+                self.binary_expr(*op, left, right, expected_scalar, span)?
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                value,
+            } => {
+                if let ExprKind::Literal(Literal::Integer(raw)) = &value.kind {
+                    number(raw, true, expected_scalar, span)?
+                } else {
+                    let value = self.scalar(value, expected_scalar)?;
+                    let scalar = value.ty.scalar().unwrap();
+                    if !scalar.signed() && !scalar.floating() {
+                        return Err(Diagnostic::new(
+                            span,
+                            "negation requires a signed numeric operand",
+                        ));
+                    }
+                    expression(
+                        value.ty.clone(),
+                        IrExpr::CheckedNegate(Box::new(value)),
+                        span,
+                    )
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                value,
+            } => {
+                let value = self.scalar(value, Some(Scalar::Bool))?;
+                expression(value.ty.clone(), IrExpr::Not(Box::new(value)), span)
+            }
+            ExprKind::If { condition, yes, no } => {
+                let condition = self.scalar(condition, Some(Scalar::Bool))?;
+                let (then_block, then_value, else_block, else_value) =
+                    if expected.is_none() && unconstrained_block(yes) && !unconstrained_block(no) {
+                        let (else_block, else_value) = self.value_block(no, None, span)?;
+                        let (then_block, then_value) =
+                            self.value_block(yes, Some(&source_type(&else_value.ty)), span)?;
+                        (then_block, then_value, else_block, else_value)
+                    } else {
+                        let (then_block, then_value) = self.value_block(yes, expected, span)?;
+                        let (else_block, else_value) = self.value_block(
+                            no,
+                            expected.or(Some(&source_type(&then_value.ty))),
+                            span,
+                        )?;
+                        (then_block, then_value, else_block, else_value)
+                    };
+                let ty = expected
+                    .filter(|ty| matches!(ty, Type::CellArray(_, None)))
+                    .cloned()
+                    .unwrap_or_else(|| then_value.ty.clone());
+                expression(
+                    ty,
+                    IrExpr::IfValue {
+                        condition: Box::new(condition),
+                        then_block,
+                        then_value: Box::new(then_value),
+                        else_block,
+                        else_value: Box::new(else_value),
+                    },
+                    span,
+                )
+            }
+            ExprKind::Block(block) => {
+                let (then_block, then_value) = self.value_block(block, expected, span)?;
+                block_value(then_block, then_value, span)
+            }
+            ExprKind::Share(_) => {
+                return Err(Diagnostic::new(
+                    span,
+                    "`&` requires a function argument or write target",
+                ));
+            }
+            ExprKind::Literal(Literal::Char(value)) => {
+                integer(i128::from(u32::from(*value)), Scalar::Char, span)
+            }
+            ExprKind::Literal(Literal::String(value)) => {
+                expression(Type::Scalar(Scalar::Str), IrExpr::Text(value.clone()), span)
+            }
+            ExprKind::Literal(Literal::Float(raw)) => scalars::float(raw, expected_scalar, span)?,
+            ExprKind::Slice { base, start, end } => {
+                let array = self.array_expression(base)?;
+                let Type::CellArray(element, _) = &array.ty else {
+                    unreachable!()
+                };
+                let start = self.scalar(start, Some(Scalar::Usize))?;
+                let end = self.scalar(end, Some(Scalar::Usize))?;
+                expression(
+                    Type::CellArray(element.clone(), None),
+                    IrExpr::CellArraySlice {
+                        array: Box::new(array),
+                        start: Box::new(start),
+                        end: Box::new(end),
+                    },
+                    span,
+                )
+            }
+            ExprKind::Match { value, cases } => self.match_value(value, cases, expected, span)?,
+            ExprKind::Field { receiver, name } => {
+                let implicit = receiver.is_none();
+                let receiver = self.receiver(receiver.as_deref(), span)?;
+                let (field, ty) = record_field(&receiver.ty, name, span)?;
+                if implicit {
+                    self.compiler.hover(value.span, name, &ty);
+                }
+                expression(
+                    ty,
+                    IrExpr::CellRecordField {
+                        receiver: Box::new(receiver),
+                        field,
+                    },
+                    span,
+                )
+            }
+            ExprKind::Record { fields } => self.record(fields, expected, span)?,
+            ExprKind::Lambda { .. } => {
+                return Err(Diagnostic::new(
+                    span,
+                    "this expression is not implemented in redesign lowering",
+                ));
+            }
+        };
+        expression_type(lowered, expected, span)
+    }
+
+    fn value_block(
+        &mut self,
+        block: &ast::Block,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<(ir::Block, Expression), Diagnostic> {
+        self.scopes.push(HashMap::new());
+        self.value_loop_depths.push(self.loops.len());
+        let mut lowered = self.block_contents(block, Tail::Deferred)?;
+        if lowered.returns {
+            return Err(Diagnostic::new(span, "a value block must reach its result"));
+        }
+        let value = match &block.tail {
+            Some(value) => self.expr(value, expected)?,
+            None => unit(span),
+        };
+        let source = source_type(&value.ty);
+        require_type(expected, &source, span)?;
+        if !matches!(
+            source,
+            Type::Scalar(_)
+                | Type::Unit
+                | Type::CellArray(..)
+                | Type::CellEnum { .. }
+                | Type::CellRecord { .. }
+        ) {
+            return Err(Diagnostic::new(
+                span,
+                "this type cannot be yielded from a value block",
+            ));
+        }
+        self.value_loop_depths.pop();
+        lowered
+            .locals
+            .extend(self.scopes.pop().unwrap().into_values());
+        lowered.locals.sort_unstable();
+        Ok((lowered, cell(value, false)))
+    }
+
+    fn receiver(&mut self, receiver: Option<&Expr>, span: Span) -> Result<Expression, Diagnostic> {
+        if let Some(receiver) = receiver {
+            self.expr(receiver, None)
+        } else {
+            Ok(self.local(self.implicit_receiver(span)?, span))
+        }
+    }
+
+    fn implicit_receiver(&self, span: Span) -> Result<usize, Diagnostic> {
+        self.lookup(&[records::RECEIVER.to_string()], span)
+            .map_err(|_| {
+                Diagnostic::new(
+                    span,
+                    "an implicit receiver is available only inside an instance method",
+                )
+            })
+    }
+
+    fn place(
+        &mut self,
+        value: &Expr,
+    ) -> Result<(usize, Vec<ir::CellProjection>, Type), Diagnostic> {
+        let span = self.span(value);
+        match &value.kind {
+            ExprKind::Name(path) => {
+                let local = self.lookup(path, span)?;
+                self.hover_local(value.span, local);
+                Ok((local, Vec::new(), self.locals[local].ty.clone()))
+            }
+            ExprKind::Field { receiver, name } => {
+                let (local, mut path, ty) = if let Some(receiver) = receiver {
+                    self.place(receiver)?
+                } else {
+                    let local = self.implicit_receiver(span)?;
+                    (local, Vec::new(), self.locals[local].ty.clone())
+                };
+                let (field, ty) = record_field(&ty, name, span)?;
+                if receiver.is_none() {
+                    self.compiler.hover(value.span, name, &ty);
+                }
+                path.push(ir::CellProjection::Field(field));
+                Ok((local, path, ty))
+            }
+            ExprKind::Index { base, index } => {
+                let (local, mut path, ty) = self.place(base)?;
+                let Type::CellArray(element, _) = ty else {
+                    return Err(Diagnostic::new(
+                        span,
+                        "indexing a write target requires an array or slice",
+                    ));
+                };
+                path.push(ir::CellProjection::Index(Box::new(
+                    self.scalar(index, Some(Scalar::Usize))?,
+                )));
+                Ok((local, path, *element))
+            }
+            _ => Err(Diagnostic::new(
+                span,
+                "update target must be rooted in a named binding",
+            )),
+        }
+    }
+
+    fn record(
+        &mut self,
+        values: &[(String, Expr)],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let Some(ty @ Type::CellRecord { fields, .. }) = expected else {
+            return Err(Diagnostic::new(
+                span,
+                "record construction needs a record type context",
+            ));
+        };
+        if values.len() != fields.len() {
+            return Err(Diagnostic::new(
+                span,
+                "record construction requires exactly one value per declared field",
+            ));
+        }
+        let mut indexed = Vec::new();
+        for (name, value) in values {
+            let (field, field_type) = record_field(ty, name, self.span(value))?;
+            if indexed.iter().any(|(index, _)| *index == field) {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("duplicate record field `{name}`"),
+                ));
+            }
+            let value = self.expr(value, Some(&source_type(&field_type)))?;
+            indexed.push((field, cell(value, false)));
+        }
+        if indexed
+            .iter()
+            .enumerate()
+            .all(|(index, (field, _))| index == *field)
+        {
+            let values = indexed.into_iter().map(|(_, value)| value).collect();
+            return Ok(expression(ty.clone(), IrExpr::CellRecordNew(values), span));
+        }
+        // Preserve source-order evaluation even when the initializer orders fields differently.
+        let mut block = empty_block();
+        let mut slots = vec![None; fields.len()];
+        for (field, value) in indexed {
+            let local = self.temporary(value.ty.clone(), false, "<record field>");
+            block
+                .statements
+                .push(Statement::Initialize { local, value });
+            block.locals.push(local);
+            slots[field] = Some(self.local(local, span));
+        }
+        let values = slots
+            .into_iter()
+            .map(|value| value.expect("every field was given"))
+            .collect();
+        let value = expression(ty.clone(), IrExpr::CellRecordNew(values), span);
+        Ok(block_value(block, value, span))
+    }
+
+    fn array_expression(&mut self, value: &Expr) -> Result<Expression, Diagnostic> {
+        let value = self.expr(value, None)?;
+        if !matches!(value.ty, Type::CellArray(..)) {
+            return Err(Diagnostic::new(value.span, "expected an array or slice"));
+        }
+        Ok(value)
+    }
+
+    fn array(
+        &mut self,
+        elements: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let (element, mut sample) = match expected {
+            Some(Type::CellArray(element, _)) => (source_type(element), None),
+            _ => {
+                let (index, sample) = elements
+                    .iter()
+                    .enumerate()
+                    .find(|(_, value)| !unconstrained(value))
+                    .or_else(|| elements.first().map(|value| (0, value)))
+                    .ok_or_else(|| {
+                        Diagnostic::new(span, "an empty array requires an element type")
+                    })?;
+                let lowered = self.expr(sample, None)?;
+                (source_type(&lowered.ty), Some((index, lowered)))
+            }
+        };
+        let array = array_type(element.clone(), Some(elements.len()), span)?;
+        let values = elements
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let value = if sample
+                    .as_ref()
+                    .is_some_and(|(position, _)| *position == index)
+                {
+                    sample.take().unwrap().1
+                } else {
+                    self.expr(value, Some(&element))?
+                };
+                Ok(cell(value, false))
+            })
+            .collect::<Result<_, Diagnostic>>()?;
+        Ok(expression(array, IrExpr::CellArrayNew(values), span))
+    }
+
+    fn call(
+        &mut self,
+        callee: &Expr,
+        arguments: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        if let Some(value) = self.closure_constructor(callee, arguments, span)? {
+            return Ok(value);
+        }
+        match &callee.kind {
+            ExprKind::Field { receiver, name } => {
+                let (receiver, shared) = receiver.as_deref().map_or((None, false), |value| {
+                    let (value, shared) = unshare(value);
+                    (Some(value), shared)
+                });
+                let resolved = if let Some(receiver) = receiver
+                    && is_receiver_place(receiver)
+                {
+                    let (local, path, ty) = self.place(receiver)?;
+                    MethodReceiver {
+                        ty,
+                        access: ir::CellReceiver::Place { local, path },
+                        shared,
+                    }
+                } else {
+                    Self::method_receiver(self.receiver(receiver, span)?, shared)
+                };
+                if name == "len" && matches!(resolved.ty, Type::CellArray(..)) {
+                    if shared || !arguments.is_empty() {
+                        return Err(Diagnostic::new(
+                            span,
+                            "`len` takes no arguments and needs no shared access",
+                        ));
+                    }
+                    let lowered = self.receiver(receiver, span)?;
+                    return Ok(expression(
+                        Type::Scalar(Scalar::Usize),
+                        IrExpr::CellArrayLength(Box::new(lowered)),
+                        span,
+                    ));
+                }
+                if let Type::CellRecord { name: record, .. } = &resolved.ty
+                    && !self
+                        .compiler
+                        .names
+                        .contains_key(&records::method_key(record, name))
+                    && let Ok((field, ty)) = record_field(&resolved.ty, name, span)
+                {
+                    let access = match resolved.access {
+                        ir::CellReceiver::Place { local, mut path } => {
+                            path.push(ir::CellProjection::Field(field));
+                            ir::CellReceiver::Place { local, path }
+                        }
+                        ir::CellReceiver::Value(receiver) => {
+                            ir::CellReceiver::Value(Box::new(expression(
+                                ty.clone(),
+                                IrExpr::CellRecordField { receiver, field },
+                                span,
+                            )))
+                        }
+                    };
+                    return self.call_callable(
+                        MethodReceiver { ty, access, shared },
+                        arguments,
+                        expected,
+                        span,
+                    );
+                }
+                self.method(resolved, name, arguments, expected, span)
+            }
+            ExprKind::Name(path) => {
+                if let Some(output) = self.output_call(path, arguments, span)? {
+                    let mut block = empty_block();
+                    block.statements.push(output);
+                    return Ok(block_value(block, unit(span), span));
+                }
+                if let [name] = path.as_slice()
+                    && matches!(
+                        name.as_str(),
+                        crate::redesign_prepare::READ | crate::redesign_prepare::READLN
+                    )
+                {
+                    return self.read_input(
+                        arguments,
+                        name == crate::redesign_prepare::READLN,
+                        span,
+                    );
+                }
+                if let Some(variant) = self.enum_variant(path, arguments, expected, span)? {
+                    return Ok(variant);
+                }
+                let (name, parent) = path
+                    .split_last()
+                    .ok_or_else(|| Diagnostic::new(span, "missing function name"))?;
+                if parent.is_empty() {
+                    if let Some(local) = self
+                        .scopes
+                        .iter()
+                        .rev()
+                        .find_map(|scope| scope.get(name))
+                        .copied()
+                    {
+                        self.hover_local(callee.span, local);
+                        self.call_record(self.local(local, span), arguments, expected, span)
+                    } else {
+                        self.invoke(name, None, arguments, expected, span)
+                    }
+                } else {
+                    self.invoke(
+                        &records::static_key(&parent.join("::"), name),
+                        None,
+                        arguments,
+                        expected,
+                        span,
+                    )
+                }
+            }
+            _ if is_receiver_place(callee) => {
+                let (local, path, ty) = self.place(callee)?;
+                self.call_callable(
+                    MethodReceiver {
+                        ty,
+                        access: ir::CellReceiver::Place { local, path },
+                        shared: false,
+                    },
+                    arguments,
+                    expected,
+                    span,
+                )
+            }
+            _ => {
+                let callable = self.expr(callee, None)?;
+                self.call_record(callable, arguments, expected, span)
+            }
+        }
+    }
+
+    fn call_record(
+        &mut self,
+        receiver: Expression,
+        arguments: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        self.call_callable(
+            Self::method_receiver(receiver, false),
+            arguments,
+            expected,
+            span,
+        )
+    }
+
+    fn call_callable(
+        &mut self,
+        receiver: MethodReceiver,
+        arguments: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        if !matches!(&receiver.ty, Type::CellRecord { name, .. } if name.starts_with("#closure")) {
+            return Err(Diagnostic::new(span, "this value is not callable"));
+        }
+        self.method(receiver, "invoke", arguments, expected, span)
+    }
+
+    fn method_receiver(receiver: Expression, shared: bool) -> MethodReceiver {
+        let ty = receiver.ty.clone();
+        let access = match receiver.kind {
+            IrExpr::Local(local) => ir::CellReceiver::Place {
+                local,
+                path: Vec::new(),
+            },
+            _ => ir::CellReceiver::Value(Box::new(receiver)),
+        };
+        MethodReceiver { ty, access, shared }
+    }
+
+    fn method(
+        &mut self,
+        receiver: MethodReceiver,
+        name: &str,
+        arguments: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let Type::CellRecord { name: record, .. } = &receiver.ty else {
+            return Err(Diagnostic::new(span, "a method receiver must be a record"));
+        };
+        let method = records::method_key(record, name);
+        self.invoke(&method, Some(receiver), arguments, expected, span)
+    }
+
+    fn invoke(
+        &mut self,
+        name: &str,
+        receiver: Option<MethodReceiver>,
+        arguments: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let function = *self
+            .compiler
+            .names
+            .get(name)
+            .ok_or_else(|| Diagnostic::new(span, format!("unknown function `{name}`")))?;
+        if function == self.compiler.entry {
+            return Err(Diagnostic::new(span, "the entry function cannot be called"));
+        }
+        let template = &self.compiler.functions[function];
+        if name.starts_with("#method:")
+            && !name.starts_with("#method:#closure")
+            && !template.public
+            && self.module != crate::redesign_prepare::module_of(name)
+        {
+            return Err(Diagnostic::new(
+                span,
+                "this method is private to its defining module",
+            ));
+        }
+        let parameter_offset = usize::from(receiver.is_some());
+        let params = &template.params[parameter_offset..];
+        if arguments.len() != params.len() {
+            return Err(Diagnostic::new(
+                span,
+                format!(
+                    "`{name}` expects {} arguments, got {}",
+                    params.len(),
+                    arguments.len()
+                ),
+            ));
+        }
+        let mut generics = HashMap::new();
+        let mut parameters = Vec::new();
+        if let Some(receiver) = &receiver {
+            if let Some(ty) = &template.params[0].ty {
+                self.compiler.records.infer_arguments(
+                    ty,
+                    &receiver.ty,
+                    &template.generics,
+                    &mut generics,
+                );
+            }
+            parameters.push(receiver.ty.clone());
+        }
+        if let (Some(expected), Some(ty)) = (expected, &template.return_type) {
+            self.compiler
+                .records
+                .infer_arguments(ty, expected, &template.generics, &mut generics);
+        }
+        let mut lowered = Vec::new();
+        for (argument, parameter) in arguments.iter().zip(params) {
+            let (argument, shared) = unshare(argument);
+            let (value, actual) = if let Some(ty) = &parameter.ty {
+                if has_unknown_parameter(ty, &template.generics, &generics) {
+                    let value = self.expr(argument, None)?;
+                    self.compiler.records.infer_arguments(
+                        ty,
+                        &value.ty,
+                        &template.generics,
+                        &mut generics,
+                    );
+                    if has_unknown_parameter(ty, &template.generics, &generics) {
+                        return Err(Diagnostic::new(
+                            span,
+                            "could not infer every function type parameter from its arguments",
+                        ));
+                    }
+                    let actual = self.compiler.annotation(ty, &generics, span)?;
+                    (
+                        expression_type(value, Some(&actual), self.span(argument))?,
+                        actual,
+                    )
+                } else {
+                    let actual = self.compiler.annotation(ty, &generics, span)?;
+                    (self.expr(argument, Some(&actual))?, actual)
+                }
+            } else {
+                let value = self.expr(argument, None)?;
+                let actual = source_type(&value.ty);
+                (value, actual)
+            };
+            if shared
+                && !matches!(
+                    value.ty,
+                    Type::Cell(_)
+                        | Type::CellArray(..)
+                        | Type::CellRecord { .. }
+                        | Type::CellEnum { .. }
+                )
+            {
+                return Err(Diagnostic::new(
+                    value.span,
+                    "shared-write arguments require a reference to a cell",
+                ));
+            }
+            parameters.push(actual);
+            lowered.push(cell(value, shared));
+        }
+        if generics.len() != template.generics.len() {
+            return Err(Diagnostic::new(
+                span,
+                "could not infer every function type parameter from its arguments",
+            ));
+        }
+        if self.compiler.return_probe.is_some() {
+            let ty = self
+                .compiler
+                .probe_signature(function, &parameters, &generics)
+                .ok_or_else(|| Diagnostic::new(span, "return type is still unknown"))?;
+            // Only the type is inspected during a probe. This expression is discarded.
+            return Ok(expression(return_abi(ty, false), IrExpr::Unit, span));
+        }
+        let function = self
+            .compiler
+            .ensure(function, parameters, generics, expected, span)?;
+        let caller = *self
+            .compiler
+            .active_calls
+            .last()
+            .expect("lowering a caller");
+        self.compiler.instances[caller]
+            .callees
+            .push((function, span));
+        let result = self.compiler.instances[function]
+            .result
+            .clone()
+            .expect("checked or forward-declared result");
+        let kind = if let Some(receiver) = receiver {
+            IrExpr::CellMethodCall {
+                function,
+                receiver: receiver.access,
+                arguments: lowered,
+                shared: receiver.shared,
+            }
+        } else {
+            IrExpr::Call {
+                function,
+                arguments: lowered,
+            }
+        };
+        Ok(expression(result, kind, span))
+    }
+
+    fn binary_expr(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        context: Option<Scalar>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let operation = binary_op(op);
+        let preferred = if operation.logical() {
+            Some(Scalar::Bool)
+        } else if operation.arithmetic() {
+            context
+        } else {
+            None
+        };
+        let (left, right, scalar) =
+            if preferred.is_none() && unconstrained(left) && !unconstrained(right) {
+                let right = self.scalar(right, None)?;
+                let scalar = right.ty.scalar().unwrap();
+                let left = self.scalar(left, Some(scalar))?;
+                (left, right, scalar)
+            } else {
+                let left = self.scalar(left, preferred)?;
+                let scalar = left.ty.scalar().unwrap();
+                let right = self.scalar(right, Some(scalar))?;
+                (left, right, scalar)
+            };
+        if operation.arithmetic() {
+            require_arithmetic(scalar, operation, span)?;
+        }
+        if matches!(scalar, Scalar::Bool | Scalar::Str)
+            && !operation.logical()
+            && !matches!(operation, Binary::Equal | Binary::NotEqual)
+        {
+            return Err(Diagnostic::new(
+                span,
+                "this comparison is not defined for these operands",
+            ));
+        }
+        Ok(binary(operation, left, right, scalar, span))
+    }
+}
+
+fn require_arithmetic(scalar: Scalar, operation: Binary, span: Span) -> Result<(), Diagnostic> {
+    if scalar.integer() || scalar.floating() && operation != Binary::Remainder {
+        Ok(())
+    } else {
+        Err(Diagnostic::new(
+            span,
+            format!("{operation:?} is not defined for {scalar}"),
+        ))
+    }
+}
+
+fn supported_scalar(name: &str) -> Option<Scalar> {
+    match name {
+        "bool" | "usize" | "i32" | "i64" | "u32" | "u64" => Scalar::parse(name),
+        "f32" => Some(Scalar::Float(32)),
+        "f64" => Some(Scalar::Float(64)),
+        "f128" => Some(Scalar::Float(128)),
+        "char" => Some(Scalar::Char),
+        "str" => Some(Scalar::Str),
+        "i128" => Some(Scalar::Integer {
+            bits: 128,
+            signed: true,
+        }),
+        _ => None,
+    }
+}
+
+fn record_field(ty: &Type, name: &str, span: Span) -> Result<(usize, Type), Diagnostic> {
+    let Type::CellRecord {
+        fields,
+        name: record,
+    } = ty
+    else {
+        return Err(Diagnostic::new(span, "field selection requires a record"));
+    };
+    fields
+        .iter()
+        .enumerate()
+        .find_map(|(index, (field, ty))| (field == name).then(|| (index, ty.clone())))
+        .ok_or_else(|| Diagnostic::new(span, format!("record `{record}` has no field `{name}`")))
+}
+
+fn declared_generic<'a>(ty: &'a ast::Type, generics: &[String]) -> Option<&'a str> {
+    let ast::Type::Named { path, args } = ty else {
+        return None;
+    };
+    let [name] = path.as_slice() else {
+        return None;
+    };
+    (args.is_empty() && generics.contains(name)).then_some(name)
+}
+
+fn has_unknown_parameter(
+    ty: &ast::Type,
+    parameters: &[String],
+    known: &HashMap<String, Type>,
+) -> bool {
+    if let Some(parameter) = declared_generic(ty, parameters) {
+        return !known.contains_key(parameter);
+    }
+    match ty {
+        ast::Type::Named { args, .. } => args
+            .iter()
+            .any(|arg| has_unknown_parameter(arg, parameters, known)),
+        ast::Type::Array { element, .. } => has_unknown_parameter(element, parameters, known),
+        ast::Type::Unit => false,
+    }
+}
+
+struct MethodReceiver {
+    ty: Type,
+    access: ir::CellReceiver,
+    shared: bool,
+}
+
+fn is_receiver_place(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Field { receiver, .. } => receiver.as_deref().is_none_or(is_receiver_place),
+        ExprKind::Index { base, .. } => is_receiver_place(base),
+        _ => false,
+    }
+}
+
+fn annotation(ty: &ast::Type, span: Span) -> Result<Type, Diagnostic> {
+    match ty {
+        ast::Type::Unit => Ok(Type::Unit),
+        ast::Type::Named { path, args } if path.len() == 1 && args.is_empty() => {
+            supported_scalar(&path[0]).map(Type::Scalar).ok_or_else(|| {
+                Diagnostic::new(span, format!("type `{}` is not implemented", path[0]))
+            })
+        }
+        ast::Type::Array { element, len } => {
+            let element = annotation(element, span)?;
+            array_type(element, *len, span)
+        }
+        _ => Err(Diagnostic::new(span, "this type is not implemented")),
+    }
+}
+
+fn origin() -> Span {
+    Span { line: 1, column: 1 }
+}
+
+struct SourceLocations {
+    length: usize,
+    line_starts: Vec<usize>,
+}
+
+impl From<&str> for SourceLocations {
+    fn from(source: &str) -> Self {
+        let line_starts = std::iter::once(0)
+            .chain(
+                source
+                    .bytes()
+                    .enumerate()
+                    .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset + 1)),
+            )
+            .collect();
+        Self {
+            length: source.len(),
+            line_starts,
+        }
+    }
+}
+
+impl SourceLocations {
+    fn span(&self, offset: usize) -> Span {
+        let offset = offset.min(self.length);
+        let line = self.line_starts.partition_point(|start| *start <= offset);
+        Span {
+            line,
+            column: offset - self.line_starts[line - 1] + 1,
+        }
+    }
+}
+
+fn source_span(source: &str, offset: usize) -> Span {
+    SourceLocations::from(source).span(offset)
+}
+
+fn effect_terminates(statement: &Statement) -> bool {
+    match statement {
+        Statement::Block(block) => block.returns,
+        Statement::Match { arms, .. } => arms.iter().all(|arm| arm.body.returns),
+        _ => false,
+    }
+}
+
+fn empty_block() -> ir::Block {
+    ir::Block {
+        statements: Vec::new(),
+        locals: Vec::new(),
+        returns: false,
+    }
+}
+
+fn unshare(value: &Expr) -> (&Expr, bool) {
+    if let ExprKind::Share(value) = &value.kind {
+        (value, true)
+    } else {
+        (value, false)
+    }
+}
+
+fn check_recursive_call(
+    function: &ast::Function,
+    same_instance: bool,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if same_instance {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        span,
+        format!(
+            "recursive call to `{}` changes its type specialization",
+            function.name
+        ),
+    ))
+}
+
+fn return_abi(ty: Type, entry: bool) -> Type {
+    match ty {
+        Type::Scalar(scalar) if !entry => Type::Cell(scalar),
+        ty => ty,
+    }
+}
+
+fn source_type(ty: &Type) -> Type {
+    match ty {
+        Type::Cell(scalar) => Type::Scalar(*scalar),
+        _ => ty.clone(),
+    }
+}
+
+fn expression_type(
+    lowered: Expression,
+    expected: Option<&Type>,
+    span: Span,
+) -> Result<Expression, Diagnostic> {
+    if let (Some(fixed @ Type::CellArray(element, Some(length))), Type::CellArray(actual, None)) =
+        (expected, &lowered.ty)
+        && element == actual
+    {
+        return Ok(expression(
+            fixed.clone(),
+            IrExpr::CheckArrayLength {
+                array: Box::new(lowered),
+                length: *length,
+            },
+            span,
+        ));
+    }
+    require_type(expected, &source_type(&lowered.ty), span)?;
+    Ok(lowered)
+}
+
+fn require_type(expected: Option<&Type>, actual: &Type, span: Span) -> Result<(), Diagnostic> {
+    if let Some(expected) = expected
+        && expected != actual
+        && !matches!((expected, actual), (Type::CellArray(a, None), Type::CellArray(b, _)) if a == b)
+    {
+        return Err(Diagnostic::new(
+            span,
+            format!("expected {expected}, got {actual}"),
+        ));
+    }
+    Ok(())
+}
+
+fn cell(value: Expression, shared: bool) -> Expression {
+    let span = value.span;
+    match value.ty {
+        Type::Cell(_) | Type::CellArray(..) | Type::CellRecord { .. } | Type::CellEnum { .. } => {
+            expression(
+                value.ty.clone(),
+                IrExpr::CellAccess {
+                    cell: Box::new(value),
+                    shared,
+                },
+                span,
+            )
+        }
+        Type::Scalar(scalar) => {
+            expression(Type::Cell(scalar), IrExpr::CellNew(Box::new(value)), span)
+        }
+        _ => value,
+    }
+}
+
+fn read(value: Expression) -> Expression {
+    let span = value.span;
+    match value.ty {
+        Type::Cell(scalar) => expression(
+            Type::Scalar(scalar),
+            IrExpr::CellRead(Box::new(value)),
+            span,
+        ),
+        _ => value,
+    }
+}
+
+fn number(
+    raw: &str,
+    negative: bool,
+    context: Option<Scalar>,
+    span: Span,
+) -> Result<Expression, Diagnostic> {
+    let split = raw
+        .find(|c: char| !c.is_ascii_digit() && c != '_')
+        .unwrap_or(raw.len());
+    let (digits, suffix) = raw.split_at(split);
+    scalars::validate_separators(digits, span)?;
+    let scalar = match suffix {
+        "" => context.unwrap_or(I32),
+        "u" => context
+            .filter(|value| value.integer() && !value.signed())
+            .unwrap_or(Scalar::Integer {
+                bits: 32,
+                signed: false,
+            }),
+        _ => supported_scalar(suffix)
+            .filter(|scalar| scalar.integer())
+            .ok_or_else(|| {
+                Diagnostic::new(span, format!("unsupported integer suffix `{suffix}`"))
+            })?,
+    };
+    if !scalar.integer() || negative && !scalar.signed() {
+        return Err(Diagnostic::new(
+            span,
+            "integer literal does not fit this type",
+        ));
+    }
+    let mut digits = digits.replace('_', "");
+    if negative {
+        digits.insert(0, '-');
+    }
+    let value: i128 = digits
+        .parse()
+        .map_err(|_| Diagnostic::new(span, "integer literal is too large or malformed"))?;
+    if !scalar.fits(value) {
+        return Err(Diagnostic::new(
+            span,
+            format!("integer literal is out of range for {scalar}"),
+        ));
+    }
+    Ok(integer(value, scalar, span))
+}
+
+fn unconstrained(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Literal(Literal::Integer(raw)) => raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'_'),
+        ExprKind::Literal(Literal::Float(raw)) => !["f32", "f64", "f128"]
+            .iter()
+            .any(|suffix| raw.ends_with(suffix)),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            value,
+        } => unconstrained(value),
+        ExprKind::Binary { left, op, right } => {
+            binary_op(*op).arithmetic() && unconstrained(left) && unconstrained(right)
+        }
+        _ => false,
+    }
+}
+
+fn unconstrained_block(block: &ast::Block) -> bool {
+    block
+        .tail
+        .as_ref()
+        .is_some_and(|value| unconstrained(value))
+}
+
+fn expression(ty: Type, kind: IrExpr, span: Span) -> Expression {
+    Expression { ty, kind, span }
+}
+
+fn unit(span: Span) -> Expression {
+    expression(Type::Unit, IrExpr::Unit, span)
+}
+
+fn integer(value: i128, ty: Scalar, span: Span) -> Expression {
+    expression(Type::Scalar(ty), IrExpr::Integer(value), span)
+}
+
+fn block_value(block: ir::Block, value: Expression, span: Span) -> Expression {
+    expression(
+        value.ty.clone(),
+        IrExpr::BlockValue {
+            block,
+            value: Box::new(value),
+        },
+        span,
+    )
+}
+
+fn binary_op(op: BinaryOp) -> Binary {
+    match op {
+        BinaryOp::Or => Binary::Or,
+        BinaryOp::And => Binary::And,
+        BinaryOp::Eq => Binary::Equal,
+        BinaryOp::Ne => Binary::NotEqual,
+        BinaryOp::Lt => Binary::Less,
+        BinaryOp::Le => Binary::LessEqual,
+        BinaryOp::Gt => Binary::Greater,
+        BinaryOp::Ge => Binary::GreaterEqual,
+        BinaryOp::Add => Binary::Add,
+        BinaryOp::Sub => Binary::Subtract,
+        BinaryOp::Mul => Binary::Multiply,
+        BinaryOp::Div => Binary::Divide,
+        BinaryOp::Rem => Binary::Remainder,
+    }
+}
+
+fn compound(op: AssignOp) -> Option<Binary> {
+    Some(match op {
+        AssignOp::Set => return None,
+        AssignOp::Add => Binary::Add,
+        AssignOp::Sub => Binary::Subtract,
+        AssignOp::Mul => Binary::Multiply,
+        AssignOp::Div => Binary::Divide,
+        AssignOp::Rem => Binary::Remainder,
+    })
+}
+
+fn binary(
+    operation: Binary,
+    left: Expression,
+    right: Expression,
+    operand: Scalar,
+    span: Span,
+) -> Expression {
+    let left = Box::new(left);
+    let right = Box::new(right);
+    let (ty, kind) = if operation.arithmetic() {
+        (
+            operand,
+            IrExpr::CheckedBinary {
+                operation,
+                left,
+                right,
+            },
+        )
+    } else if operation.logical() {
+        (
+            Scalar::Bool,
+            IrExpr::Logical {
+                operation,
+                left,
+                right,
+            },
+        )
+    } else {
+        (
+            Scalar::Bool,
+            IrExpr::Compare {
+                operation,
+                left,
+                right,
+            },
+        )
+    };
+    expression(Type::Scalar(ty), kind, span)
+}
+
+fn array_type(element: Type, len: Option<usize>, span: Span) -> Result<Type, Diagnostic> {
+    let element = match element {
+        Type::Scalar(s) => Type::Cell(s),
+        t @ (Type::Cell(_)
+        | Type::CellArray(..)
+        | Type::CellRecord { .. }
+        | Type::CellEnum { .. }) => t,
+        _ => {
+            return Err(Diagnostic::new(
+                span,
+                format!("unsupported array element type {element}"),
+            ));
+        }
+    };
+    Ok(Type::CellArray(Box::new(element), len))
+}

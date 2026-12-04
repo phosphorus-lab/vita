@@ -1,0 +1,14 @@
+[package]
+name = "vita-cli"
+version = "0.0.1"
+edition = "2024"
+description = "vitac for vita language"
+publish = false
+
+[[bin]]
+name = "vitac"
+path = "src/cli.rs"
+
+[dependencies]
+vita = { path = "../.." }
+vita-parser = { path = "../parser" }

@@ -1,0 +1,14 @@
+[package]
+name = "vita"
+version = "0.0.1"
+edition = "2024"
+description = "An experimental Checked IR interpreter and LLVM compiler for Vita"
+publish = false
+
+[workspace]
+members = ["crates/cli", "crates/parser", "crates/vita", "crates/codegen", "crates/lsp"]
+
+[dependencies]
+vita-core = { path = "crates/vita" }
+vita-codegen = { path = "crates/codegen" }
+vita-parser = { path = "crates/parser" }

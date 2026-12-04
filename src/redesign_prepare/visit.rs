@@ -1,0 +1,174 @@
+use super::*;
+
+/// A shared traversal for source transformations. Hooks can replace nodes on entry or exit.
+pub(crate) trait Visit {
+    fn expr(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
+        walk_expr(self, expr)
+    }
+    fn block(&mut self, block: &mut Block) -> Result<(), Diagnostic> {
+        walk_block(self, block)
+    }
+    fn ty(&mut self, ty: &mut Type) -> Result<(), Diagnostic> {
+        walk_type(self, ty)
+    }
+    fn pattern(&mut self, _pattern: &mut Pattern) -> Result<(), Diagnostic> {
+        Ok(())
+    }
+    fn source_span(&mut self, _span: &mut vita_parser::ast::Span) {}
+    fn binding(&mut self, _name: &mut String) {}
+    fn param(&mut self, param: &mut Param) -> Result<(), Diagnostic> {
+        self.binding(&mut param.name);
+        if let Some(span) = &mut param.name_span {
+            self.source_span(span);
+        }
+        if let Some(ty) = &mut param.ty {
+            self.ty(ty)?;
+        }
+        Ok(())
+    }
+    fn function(&mut self, func: &mut Function) -> Result<(), Diagnostic> {
+        walk_function(self, func)
+    }
+}
+pub(crate) fn walk_function(
+    v: &mut (impl Visit + ?Sized),
+    func: &mut Function,
+) -> Result<(), Diagnostic> {
+    for p in &mut func.params {
+        v.param(p)?;
+    }
+    if let Some(t) = &mut func.return_type {
+        v.ty(t)?;
+    }
+    v.block(&mut func.body)
+}
+pub(crate) fn walk_type(v: &mut (impl Visit + ?Sized), ty: &mut Type) -> Result<(), Diagnostic> {
+    match ty {
+        Type::Array { element, .. } => v.ty(element)?,
+        Type::Named { args, .. } => {
+            for a in args {
+                v.ty(a)?;
+            }
+        }
+        Type::Unit => {}
+    }
+    Ok(())
+}
+pub(crate) fn walk_stmt(v: &mut (impl Visit + ?Sized), s: &mut Stmt) -> Result<(), Diagnostic> {
+    match s {
+        Stmt::Bind {
+            name,
+            name_span,
+            ty,
+            value,
+        } => {
+            v.source_span(name_span);
+            v.expr(value)?;
+            if let Some(t) = ty {
+                v.ty(t)?;
+            }
+            v.binding(name);
+        }
+        Stmt::Assign { target, value, .. } => {
+            v.expr(target)?;
+            v.expr(value)?;
+        }
+        Stmt::Expr(e) | Stmt::Return(Some(e)) => v.expr(e)?,
+        Stmt::If { branches, fallback } => {
+            for (c, b) in branches {
+                v.expr(c)?;
+                v.block(b)?;
+            }
+            if let Some(b) = fallback {
+                v.block(b)?;
+            }
+        }
+        Stmt::Loop { header, body } => {
+            match header {
+                LoopHeader::While(c) => v.expr(c)?,
+                LoopHeader::Each {
+                    name,
+                    name_span,
+                    iterable,
+                } => {
+                    v.source_span(name_span);
+                    v.expr(iterable)?;
+                    v.binding(name);
+                }
+                _ => {}
+            }
+            v.block(body)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+pub(crate) fn walk_block(v: &mut (impl Visit + ?Sized), b: &mut Block) -> Result<(), Diagnostic> {
+    for s in &mut b.statements {
+        walk_stmt(v, s)?;
+    }
+    if let Some(t) = &mut b.tail {
+        v.expr(t)?;
+    }
+    Ok(())
+}
+pub(crate) fn walk_expr(v: &mut (impl Visit + ?Sized), e: &mut Expr) -> Result<(), Diagnostic> {
+    match &mut e.kind {
+        ExprKind::Name(_) | ExprKind::Literal(_) => {}
+        ExprKind::Array(vals) => {
+            for x in vals {
+                v.expr(x)?;
+            }
+        }
+        ExprKind::Block(b) => v.block(b)?,
+        ExprKind::Share(x) | ExprKind::Unary { value: x, .. } => v.expr(x)?,
+        ExprKind::Binary { left, right, .. } => {
+            v.expr(left)?;
+            v.expr(right)?;
+        }
+        ExprKind::Call { callee, args } => {
+            v.expr(callee)?;
+            for x in args {
+                v.expr(x)?;
+            }
+        }
+        ExprKind::Field { receiver, .. } => {
+            if let Some(x) = receiver {
+                v.expr(x)?;
+            }
+        }
+        ExprKind::Index { base, index } => {
+            v.expr(base)?;
+            v.expr(index)?;
+        }
+        ExprKind::Slice { base, start, end } => {
+            v.expr(base)?;
+            v.expr(start)?;
+            v.expr(end)?;
+        }
+        ExprKind::If { condition, yes, no } => {
+            v.expr(condition)?;
+            v.block(yes)?;
+            v.block(no)?;
+        }
+        ExprKind::Match { value, cases } => {
+            v.expr(value)?;
+            for c in cases {
+                v.pattern(&mut c.pattern)?;
+                v.expr(&mut c.body)?;
+            }
+        }
+        ExprKind::Record { fields } => {
+            for (_, x) in fields {
+                v.expr(x)?;
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            for p in params {
+                v.param(p)?;
+            }
+            v.expr(body)?;
+        }
+    }
+    Ok(())
+}
