@@ -1,0 +1,427 @@
+; A map owns a persistent tree of slot chunks. Branches reuse unchanged subtrees.
+%vita.map = type { i64, i64, ptr }
+%vita.node = type { i64, i64, ptr, ptr, [0 x { ptr, i1 }] }
+
+define internal ptr @__vita_map_alloc(i64 %bytes) {
+entry:
+  %storage = call ptr @malloc(i64 %bytes)
+  %valid = icmp ne ptr %storage, null
+  br i1 %valid, label %init, label %failure
+failure:
+  call void @__vita_fail(ptr @.vita.allocation_failure, i64 24)
+  unreachable
+init:
+  store i64 1, ptr %storage
+  ret ptr %storage
+}
+
+define internal ptr @__vita_node_create(i64 %length, ptr %left, ptr %right, i64 %payload) {
+entry:
+  %bytes = add i64 %payload, 32
+  %node = call ptr @__vita_map_alloc(i64 %bytes)
+  %size.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 1
+  %left.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 2
+  %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
+  store i64 %length, ptr %size.slot
+  store ptr %left, ptr %left.slot
+  store ptr %right, ptr %right.slot
+  ret ptr %node
+}
+
+define internal ptr @__vita_node_leaf(i64 %length) {
+entry:
+  %payload = mul i64 %length, 16
+  %node = call ptr @__vita_node_create(i64 %length, ptr null, ptr null, i64 %payload)
+  ret ptr %node
+}
+
+define internal ptr @__vita_node_new(i64 %length) {
+entry:
+  %leaf = icmp ule i64 %length, 32
+  br i1 %leaf, label %dense, label %branch
+dense:
+  %chunk = call ptr @__vita_node_leaf(i64 %length)
+  ret ptr %chunk
+branch:
+  %mid = lshr i64 %length, 1
+  %rest = sub i64 %length, %mid
+  %left = call ptr @__vita_node_new(i64 %mid)
+  %right = call ptr @__vita_node_new(i64 %rest)
+  %node = call ptr @__vita_node_create(i64 %length, ptr %left, ptr %right, i64 0)
+  ret ptr %node
+}
+
+define internal ptr @__vita_map_wrap(i64 %length, ptr %root) {
+entry:
+  %map = call ptr @__vita_map_alloc(i64 24)
+  %size.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 1
+  %root.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
+  store i64 %length, ptr %size.slot
+  store ptr %root, ptr %root.slot
+  ret ptr %map
+}
+
+define internal ptr @__vita_array_new(i64 %length) {
+entry:
+  %empty = icmp eq i64 %length, 0
+  br i1 %empty, label %wrap, label %create
+create:
+  %root = call ptr @__vita_node_new(i64 %length)
+  br label %wrap
+wrap:
+  %node = phi ptr [ null, %entry ], [ %root, %create ]
+  %map = call ptr @__vita_map_wrap(i64 %length, ptr %node)
+  ret ptr %map
+}
+
+define internal i64 @__vita_array_length(ptr %map) {
+entry:
+  %slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 1
+  %length = load i64, ptr %slot
+  ret i64 %length
+}
+
+define internal i64 @__vita_node_length(ptr %node) {
+entry:
+  %slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 1
+  %length = load i64, ptr %slot
+  ret i64 %length
+}
+
+define internal ptr @__vita_chunk_at(ptr %node, i64 %index) {
+entry:
+  %slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 4, i64 %index
+  ret ptr %slot
+}
+
+define internal { ptr, i64 } @__vita_node_find_leaf(ptr %node, i64 %index) {
+entry:
+  %left.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 2
+  %left = load ptr, ptr %left.slot
+  %leaf = icmp eq ptr %left, null
+  br i1 %leaf, label %found, label %branch
+found:
+  %pointer = insertvalue { ptr, i64 } zeroinitializer, ptr %node, 0
+  %result = insertvalue { ptr, i64 } %pointer, i64 %index, 1
+  ret { ptr, i64 } %result
+branch:
+  %length = call i64 @__vita_node_length(ptr %left)
+  %in.left = icmp ult i64 %index, %length
+  br i1 %in.left, label %go.left, label %go.right
+go.left:
+  %first = call { ptr, i64 } @__vita_node_find_leaf(ptr %left, i64 %index)
+  ret { ptr, i64 } %first
+go.right:
+  %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
+  %right = load ptr, ptr %right.slot
+  %rest = sub i64 %index, %length
+  %last = call { ptr, i64 } @__vita_node_find_leaf(ptr %right, i64 %rest)
+  ret { ptr, i64 } %last
+}
+
+define internal { ptr, i64 } @__vita_array_find_leaf(ptr %map, i64 %index) {
+entry:
+  %root.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
+  %root = load ptr, ptr %root.slot
+  %leaf = call { ptr, i64 } @__vita_node_find_leaf(ptr %root, i64 %index)
+  ret { ptr, i64 } %leaf
+}
+
+; The right pointer is null for a dense leaf and points to the shared
+; packed backing for a packed leaf. In a branch, it is the right child.
+define internal ptr @__vita_node_right(ptr %node) {
+entry:
+  %slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
+  %right = load ptr, ptr %slot
+  ret ptr %right
+}
+
+define internal ptr @__vita_array_at(ptr %map, i64 %index) {
+entry:
+  %leaf = call { ptr, i64 } @__vita_array_find_leaf(ptr %map, i64 %index)
+  %node = extractvalue { ptr, i64 } %leaf, 0
+  %at = extractvalue { ptr, i64 } %leaf, 1
+  %backing = call ptr @__vita_node_right(ptr %node)
+  %packed = icmp ne ptr %backing, null
+  br i1 %packed, label %materialize, label %dense
+materialize:
+  %ref = call ptr @__vita_packed_at(ptr %node, ptr %backing, i64 %at, i1 false)
+  ret ptr %ref
+dense:
+  %slot = call ptr @__vita_chunk_at(ptr %node, i64 %at)
+  ret ptr %slot
+}
+
+define internal i32 @__vita_array_read_i32(ptr %map, i64 %index) {
+entry:
+  %leaf = call { ptr, i64 } @__vita_array_find_leaf(ptr %map, i64 %index)
+  %node = extractvalue { ptr, i64 } %leaf, 0
+  %at = extractvalue { ptr, i64 } %leaf, 1
+  %backing = call ptr @__vita_node_right(ptr %node)
+  %packed = icmp ne ptr %backing, null
+  br i1 %packed, label %from.packed, label %from.dense
+from.packed:
+  %packed.value = call i32 @__vita_packed_read(ptr %node, ptr %backing, i64 %at)
+  ret i32 %packed.value
+from.dense:
+  %slot = call ptr @__vita_chunk_at(ptr %node, i64 %at)
+  %dense.value = call i32 @__vita_read_i32_slot(ptr %slot)
+  ret i32 %dense.value
+}
+
+define internal void @__vita_node_release(ptr %node) {
+entry:
+  %empty = icmp eq ptr %node, null
+  br i1 %empty, label %done, label %release
+release:
+  %references = load i64, ptr %node
+  %last = icmp eq i64 %references, 1
+  br i1 %last, label %destroy, label %decrement
+decrement:
+  %next = sub i64 %references, 1
+  store i64 %next, ptr %node
+  br label %done
+destroy:
+  %left.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 2
+  %left = load ptr, ptr %left.slot
+  %leaf = icmp eq ptr %left, null
+  br i1 %leaf, label %leaf.kind, label %branch
+branch:
+  %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
+  %right = load ptr, ptr %right.slot
+  call void @__vita_node_release(ptr %left)
+  call void @__vita_node_release(ptr %right)
+  br label %free
+leaf.kind:
+  %backing = call ptr @__vita_node_right(ptr %node)
+  %packed = icmp ne ptr %backing, null
+  br i1 %packed, label %packed.release, label %dense
+packed.release:
+  call void @__vita_packed_leaf_drop(ptr %node, ptr %backing)
+  br label %free
+dense:
+  %length = call i64 @__vita_node_length(ptr %node)
+  br label %test
+test:
+  %index = phi i64 [ 0, %dense ], [ %following, %advance ]
+  %finished = icmp eq i64 %index, %length
+  br i1 %finished, label %free, label %element
+element:
+  %slot = call ptr @__vita_chunk_at(ptr %node, i64 %index)
+  %entry.value = load { ptr, i1 }, ptr %slot
+  %child = extractvalue { ptr, i1 } %entry.value, 0
+  %nested = extractvalue { ptr, i1 } %entry.value, 1
+  br i1 %nested, label %map, label %scalar
+map:
+  call void @__vita_array_release(ptr %child)
+  br label %advance
+scalar:
+  call void @__vita_cell_release(ptr %child)
+  br label %advance
+advance:
+  %following = add i64 %index, 1
+  br label %test
+free:
+  call void @free(ptr %node)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @__vita_array_release(ptr %map) {
+entry:
+  %empty = icmp eq ptr %map, null
+  br i1 %empty, label %done, label %release
+release:
+  %references = load i64, ptr %map
+  %last = icmp eq i64 %references, 1
+  br i1 %last, label %destroy, label %decrement
+decrement:
+  %next = sub i64 %references, 1
+  store i64 %next, ptr %map
+  br label %done
+destroy:
+  %root.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
+  %root = load ptr, ptr %root.slot
+  call void @__vita_node_release(ptr %root)
+  call void @free(ptr %map)
+  br label %done
+done:
+  ret void
+}
+
+define internal ptr @__vita_chunk_slice(ptr %node, i64 %start, i64 %length) {
+entry:
+  %copy = call ptr @__vita_node_leaf(i64 %length)
+  br label %test
+test:
+  %index = phi i64 [ 0, %entry ], [ %following, %element ]
+  %finished = icmp eq i64 %index, %length
+  br i1 %finished, label %done, label %element
+element:
+  %from.index = add i64 %start, %index
+  %from.slot = call ptr @__vita_chunk_at(ptr %node, i64 %from.index)
+  %entry.value = load { ptr, i1 }, ptr %from.slot
+  %child = extractvalue { ptr, i1 } %entry.value, 0
+  call void @__vita_cell_retain(ptr %child)
+  %to.slot = call ptr @__vita_chunk_at(ptr %copy, i64 %index)
+  store { ptr, i1 } %entry.value, ptr %to.slot
+  %following = add i64 %index, 1
+  br label %test
+done:
+  ret ptr %copy
+}
+
+define internal ptr @__vita_node_slice(ptr %node, i64 %start, i64 %end) {
+entry:
+  %length = sub i64 %end, %start
+  %available = call i64 @__vita_node_length(ptr %node)
+  %whole = icmp eq i64 %length, %available
+  br i1 %whole, label %retain, label %partial
+retain:
+  call void @__vita_cell_retain(ptr %node)
+  ret ptr %node
+partial:
+  %left.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 2
+  %left = load ptr, ptr %left.slot
+  %leaf = icmp eq ptr %left, null
+  br i1 %leaf, label %leaf.kind, label %branch
+leaf.kind:
+  %backing = call ptr @__vita_node_right(ptr %node)
+  %packed = icmp ne ptr %backing, null
+  br i1 %packed, label %packed.slice, label %dense
+packed.slice:
+  %view = call ptr @__vita_packed_slice(ptr %node, ptr %backing, i64 %start, i64 %length)
+  ret ptr %view
+dense:
+  %chunk = call ptr @__vita_chunk_slice(ptr %node, i64 %start, i64 %length)
+  ret ptr %chunk
+branch:
+  %mid = call i64 @__vita_node_length(ptr %left)
+  %only.left = icmp ule i64 %end, %mid
+  br i1 %only.left, label %go.left, label %right
+go.left:
+  %first = call ptr @__vita_node_slice(ptr %left, i64 %start, i64 %end)
+  ret ptr %first
+right:
+  %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
+  %last = load ptr, ptr %right.slot
+  %right.end = sub i64 %end, %mid
+  %only.right = icmp uge i64 %start, %mid
+  br i1 %only.right, label %go.right, label %split
+go.right:
+  %right.start = sub i64 %start, %mid
+  %second = call ptr @__vita_node_slice(ptr %last, i64 %right.start, i64 %right.end)
+  ret ptr %second
+split:
+  %new.left = call ptr @__vita_node_slice(ptr %left, i64 %start, i64 %mid)
+  %new.right = call ptr @__vita_node_slice(ptr %last, i64 0, i64 %right.end)
+  %joined = call ptr @__vita_node_create(i64 %length, ptr %new.left, ptr %new.right, i64 0)
+  ret ptr %joined
+}
+
+define internal ptr @__vita_array_slice(ptr %map, i64 %start, i64 %end) {
+entry:
+  %length = sub i64 %end, %start
+  %empty = icmp eq i64 %length, 0
+  br i1 %empty, label %wrap, label %slice
+slice:
+  %slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
+  %root = load ptr, ptr %slot
+  %sliced = call ptr @__vita_node_slice(ptr %root, i64 %start, i64 %end)
+  br label %wrap
+wrap:
+  %node = phi ptr [ null, %entry ], [ %sliced, %slice ]
+  %result = call ptr @__vita_map_wrap(i64 %length, ptr %node)
+  ret ptr %result
+}
+
+define internal ptr @__vita_map_unique(ptr %map) {
+entry:
+  %references = load i64, ptr %map
+  %unique = icmp eq i64 %references, 1
+  br i1 %unique, label %reuse, label %detach
+reuse:
+  ret ptr %map
+detach:
+  %length = call i64 @__vita_array_length(ptr %map)
+  %copy = call ptr @__vita_array_slice(ptr %map, i64 0, i64 %length)
+  call void @__vita_array_release(ptr %map)
+  ret ptr %copy
+}
+
+define internal ptr @__vita_node_unique(ptr %node) {
+entry:
+  %references = load i64, ptr %node
+  %unique = icmp eq i64 %references, 1
+  br i1 %unique, label %reuse, label %detach
+reuse:
+  ret ptr %node
+detach:
+  %length = call i64 @__vita_node_length(ptr %node)
+  %left.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 2
+  %left = load ptr, ptr %left.slot
+  %leaf = icmp eq ptr %left, null
+  br i1 %leaf, label %leaf.kind, label %branch
+leaf.kind:
+  %backing = call ptr @__vita_node_right(ptr %node)
+  %packed = icmp ne ptr %backing, null
+  br i1 %packed, label %packed.clone, label %dense
+packed.clone:
+  %view = call ptr @__vita_packed_slice(ptr %node, ptr %backing, i64 0, i64 %length)
+  br label %return
+dense:
+  %chunk = call ptr @__vita_chunk_slice(ptr %node, i64 0, i64 %length)
+  br label %return
+branch:
+  %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
+  %right = load ptr, ptr %right.slot
+  call void @__vita_cell_retain(ptr %left)
+  call void @__vita_cell_retain(ptr %right)
+  %tree = call ptr @__vita_node_create(i64 %length, ptr %left, ptr %right, i64 0)
+  br label %return
+return:
+  %copy = phi ptr [ %chunk, %dense ], [ %tree, %branch ], [ %view, %packed.clone ]
+  call void @__vita_node_release(ptr %node)
+  ret ptr %copy
+}
+
+define internal ptr @__vita_node_unique_at(ptr %node.slot, i64 %index) {
+entry:
+  %old = load ptr, ptr %node.slot
+  %node = call ptr @__vita_node_unique(ptr %old)
+  store ptr %node, ptr %node.slot
+  %left.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 2
+  %left = load ptr, ptr %left.slot
+  %leaf = icmp eq ptr %left, null
+  br i1 %leaf, label %leaf.kind, label %branch
+leaf.kind:
+  %backing = call ptr @__vita_node_right(ptr %node)
+  %packed = icmp ne ptr %backing, null
+  br i1 %packed, label %packed.override, label %dense
+packed.override:
+  %override = call ptr @__vita_packed_at(ptr %node, ptr %backing, i64 %index, i1 true)
+  ret ptr %override
+dense:
+  %slot = call ptr @__vita_chunk_at(ptr %node, i64 %index)
+  ret ptr %slot
+branch:
+  %length = call i64 @__vita_node_length(ptr %left)
+  %in.left = icmp ult i64 %index, %length
+  br i1 %in.left, label %go.left, label %go.right
+go.left:
+  %first = call ptr @__vita_node_unique_at(ptr %left.slot, i64 %index)
+  ret ptr %first
+go.right:
+  %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
+  %rest = sub i64 %index, %length
+  %last = call ptr @__vita_node_unique_at(ptr %right.slot, i64 %rest)
+  ret ptr %last
+}
+
+define internal ptr @__vita_map_unique_at(ptr %map, i64 %index) {
+entry:
+  %root.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
+  %slot = call ptr @__vita_node_unique_at(ptr %root.slot, i64 %index)
+  ret ptr %slot
+}

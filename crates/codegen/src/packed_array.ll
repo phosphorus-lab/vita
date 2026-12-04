@@ -1,0 +1,261 @@
+; Packed leaves use immutable stride-four bytes plus a sparse list for each side:
+; the shared backing tracks identities that have been observed by reference;
+; a particular view tracks positions it has independently rebound or detached.
+%vita.packed_backing = type { i64, ptr, ptr }
+%vita.packed_leaf = type { i64, i64, ptr, ptr, i64, ptr }
+%vita.packed_entry = type { i64, ptr, { ptr, i1 } }
+
+define internal ptr @__vita_packed_leaf_new(i64 %length, ptr %backing, i64 %start) {
+entry:
+  %leaf = call ptr @__vita_node_create(i64 %length, ptr null, ptr %backing, i64 16)
+  %start.slot = getelementptr inbounds %vita.packed_leaf, ptr %leaf, i32 0, i32 4
+  %overrides = getelementptr inbounds %vita.packed_leaf, ptr %leaf, i32 0, i32 5
+  store i64 %start, ptr %start.slot
+  store ptr null, ptr %overrides
+  ret ptr %leaf
+}
+
+define internal ptr @__vita_packed_node_new(ptr %data, i64 %length) {
+entry:
+  %small = icmp ule i64 %length, 32
+  br i1 %small, label %leaf, label %branch
+leaf:
+  %backing = call ptr @__vita_map_alloc(i64 24)
+  %data.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 1
+  %cache = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 2
+  store ptr %data, ptr %data.slot
+  store ptr null, ptr %cache
+  %packed = call ptr @__vita_packed_leaf_new(i64 %length, ptr %backing, i64 0)
+  ret ptr %packed
+branch:
+  %mid = lshr i64 %length, 1
+  %rest = sub i64 %length, %mid
+  %right.data = getelementptr inbounds i32, ptr %data, i64 %mid
+  %left = call ptr @__vita_packed_node_new(ptr %data, i64 %mid)
+  %right = call ptr @__vita_packed_node_new(ptr %right.data, i64 %rest)
+  %node = call ptr @__vita_node_create(i64 %length, ptr %left, ptr %right, i64 0)
+  ret ptr %node
+}
+
+define internal ptr @__vita_packed_array_new(ptr %data, i64 %length) {
+entry:
+  %node = call ptr @__vita_packed_node_new(ptr %data, i64 %length)
+  %array = call ptr @__vita_map_wrap(i64 %length, ptr %node)
+  ret ptr %array
+}
+
+define internal ptr @__vita_packed_find(ptr %list, i64 %index) {
+entry:
+  br label %walk
+walk:
+  %entry.ptr = phi ptr [ %list, %entry ], [ %next, %advance ]
+  %empty = icmp eq ptr %entry.ptr, null
+  br i1 %empty, label %miss, label %inspect
+inspect:
+  %at = load i64, ptr %entry.ptr
+  %same = icmp eq i64 %at, %index
+  br i1 %same, label %hit, label %advance
+advance:
+  %next.slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 1
+  %next = load ptr, ptr %next.slot
+  br label %walk
+hit:
+  %slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 2
+  ret ptr %slot
+miss:
+  ret ptr null
+}
+
+define internal ptr @__vita_packed_push(ptr %list.slot, i64 %index, ptr %cell) {
+entry:
+  %entry.ptr = call ptr @__vita_map_alloc(i64 32)
+  %next.slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 1
+  %cell.slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 2
+  %list = load ptr, ptr %list.slot
+  store i64 %index, ptr %entry.ptr
+  store ptr %list, ptr %next.slot
+  %value = insertvalue { ptr, i1 } zeroinitializer, ptr %cell, 0
+  store { ptr, i1 } %value, ptr %cell.slot
+  store ptr %entry.ptr, ptr %list.slot
+  ret ptr %cell.slot
+}
+
+define internal ptr @__vita_packed_override_slot(ptr %node) {
+entry:
+  %slot = getelementptr inbounds %vita.packed_leaf, ptr %node, i32 0, i32 5
+  ret ptr %slot
+}
+
+define internal i64 @__vita_packed_offset(ptr %node, i64 %index) {
+entry:
+  %slot = getelementptr inbounds %vita.packed_leaf, ptr %node, i32 0, i32 4
+  %start = load i64, ptr %slot
+  %offset = add i64 %start, %index
+  ret i64 %offset
+}
+
+define internal i32 @__vita_packed_value(ptr %backing, i64 %index) {
+entry:
+  %data.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 1
+  %data = load ptr, ptr %data.slot
+  %element = getelementptr inbounds i32, ptr %data, i64 %index
+  %value = load i32, ptr %element, align 4
+  ret i32 %value
+}
+
+define internal ptr @__vita_packed_shared_at(ptr %backing, i64 %offset) {
+entry:
+  %cache.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 2
+  %cache = load ptr, ptr %cache.slot
+  %existing = call ptr @__vita_packed_find(ptr %cache, i64 %offset)
+  %miss = icmp eq ptr %existing, null
+  br i1 %miss, label %materialize, label %present
+materialize:
+  %value = call i32 @__vita_packed_value(ptr %backing, i64 %offset)
+  %wide = zext i32 %value to i128
+  %cell = call ptr @__vita_cell_new(i128 %wide, i1 false)
+  %added = call ptr @__vita_packed_push(ptr %cache.slot, i64 %offset, ptr %cell)
+  ret ptr %added
+present:
+  ret ptr %existing
+}
+
+define internal ptr @__vita_packed_at(ptr %node, ptr %backing, i64 %index, i1 %detach) {
+entry:
+  %override.slot = call ptr @__vita_packed_override_slot(ptr %node)
+  %overrides = load ptr, ptr %override.slot
+  %offset = call i64 @__vita_packed_offset(ptr %node, i64 %index)
+  %current = call ptr @__vita_packed_find(ptr %overrides, i64 %offset)
+  %miss = icmp eq ptr %current, null
+  br i1 %miss, label %default, label %already
+already:
+  ret ptr %current
+default:
+  br i1 %detach, label %replace, label %keep
+replace:
+  ; The caller replaces this slot immediately and owns the new cell. The
+  ; packed default may have no cell at all, and is not modified.
+  %slot = call ptr @__vita_packed_push(ptr %override.slot, i64 %offset, ptr null)
+  ret ptr %slot
+keep:
+  %shared = call ptr @__vita_packed_shared_at(ptr %backing, i64 %offset)
+  ret ptr %shared
+}
+
+define internal i32 @__vita_read_i32_slot(ptr %slot) {
+entry:
+  %cell = load ptr, ptr %slot
+  %data = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
+  %wide = load i128, ptr %data, align 8
+  %result = trunc i128 %wide to i32
+  ret i32 %result
+}
+
+define internal i32 @__vita_packed_read(ptr %node, ptr %backing, i64 %index) {
+entry:
+  %override.slot = call ptr @__vita_packed_override_slot(ptr %node)
+  %overrides = load ptr, ptr %override.slot
+  %offset = call i64 @__vita_packed_offset(ptr %node, i64 %index)
+  %override = call ptr @__vita_packed_find(ptr %overrides, i64 %offset)
+  %none = icmp eq ptr %override, null
+  br i1 %none, label %look.cache, label %read
+look.cache:
+  %cache.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 2
+  %cache = load ptr, ptr %cache.slot
+  %cached = call ptr @__vita_packed_find(ptr %cache, i64 %offset)
+  %missing = icmp eq ptr %cached, null
+  br i1 %missing, label %original, label %read
+read:
+  %slot = phi ptr [ %override, %entry ], [ %cached, %look.cache ]
+  %stored = call i32 @__vita_read_i32_slot(ptr %slot)
+  ret i32 %stored
+original:
+  %packed = call i32 @__vita_packed_value(ptr %backing, i64 %offset)
+  ret i32 %packed
+}
+
+define internal void @__vita_packed_release_entries(ptr %list) {
+entry:
+  br label %walk
+walk:
+  %entry.ptr = phi ptr [ %list, %entry ], [ %next, %release ]
+  %empty = icmp eq ptr %entry.ptr, null
+  br i1 %empty, label %done, label %release
+release:
+  %next.slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 1
+  %next = load ptr, ptr %next.slot
+  %cell.slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 2
+  %cell = load ptr, ptr %cell.slot
+  call void @__vita_cell_release(ptr %cell)
+  call void @free(ptr %entry.ptr)
+  br label %walk
+done:
+  ret void
+}
+
+define internal void @__vita_packed_leaf_drop(ptr %node, ptr %backing) {
+entry:
+  %override.slot = call ptr @__vita_packed_override_slot(ptr %node)
+  %overrides = load ptr, ptr %override.slot
+  call void @__vita_packed_release_entries(ptr %overrides)
+  %refs = load i64, ptr %backing
+  %unique = icmp eq i64 %refs, 1
+  br i1 %unique, label %free, label %release
+release:
+  %fewer = sub i64 %refs, 1
+  store i64 %fewer, ptr %backing
+  ret void
+free:
+  %cache.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 2
+  %cache = load ptr, ptr %cache.slot
+  call void @__vita_packed_release_entries(ptr %cache)
+  call void @free(ptr %backing)
+  ret void
+}
+
+define internal ptr @__vita_packed_slice(ptr %node, ptr %backing, i64 %start, i64 %length) {
+entry:
+  %offset = call i64 @__vita_packed_offset(ptr %node, i64 %start)
+  %end = add i64 %offset, %length
+  call void @__vita_cell_retain(ptr %backing)
+  %copy = call ptr @__vita_packed_leaf_new(i64 %length, ptr %backing, i64 %offset)
+  %from = call ptr @__vita_packed_override_slot(ptr %node)
+  %list = load ptr, ptr %from
+  %to = call ptr @__vita_packed_override_slot(ptr %copy)
+  br label %walk
+walk:
+  %entry.ptr = phi ptr [ %list, %entry ], [ %next, %advance ]
+  %empty = icmp eq ptr %entry.ptr, null
+  br i1 %empty, label %done, label %inspect
+inspect:
+  %at = load i64, ptr %entry.ptr
+  %valid.low = icmp uge i64 %at, %offset
+  %valid.high = icmp ult i64 %at, %end
+  %include = and i1 %valid.low, %valid.high
+  br i1 %include, label %retain, label %advance
+retain:
+  %slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 2
+  %cell = load ptr, ptr %slot
+  call void @__vita_cell_retain(ptr %cell)
+  call ptr @__vita_packed_push(ptr %to, i64 %at, ptr %cell)
+  br label %advance
+advance:
+  %next.slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 1
+  %next = load ptr, ptr %next.slot
+  br label %walk
+done:
+  ret ptr %copy
+}
+
+
+define internal ptr @__vita_cell_update_i32_path(ptr %cell, i128 %value) {
+entry:
+  %missing = icmp eq ptr %cell, null
+  br i1 %missing, label %create, label %update
+create:
+  %new = call ptr @__vita_cell_new(i128 %value, i1 false)
+  ret ptr %new
+update:
+  %updated = call ptr @__vita_cell_update(ptr %cell, i1 false, i128 %value)
+  ret ptr %updated
+}

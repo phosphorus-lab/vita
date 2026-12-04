@@ -1,0 +1,482 @@
+use crate::diagnostic::Span;
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scalar {
+    Bool,
+    Char,
+    Float(u32),
+    Str,
+    Integer { bits: u32, signed: bool },
+    Usize,
+    Isize,
+}
+
+impl Scalar {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "bool" => Some(Self::Bool),
+            "usize" => Some(Self::Usize),
+            "isize" => Some(Self::Isize),
+            _ => {
+                let signed = name.starts_with("i");
+                if !signed && !name.starts_with("u") {
+                    return None;
+                }
+                let bits = name.get(1..)?.parse().ok()?;
+                matches!(bits, 8 | 16 | 32 | 64).then_some(Self::Integer { bits, signed })
+            }
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Bool => 1,
+            Self::Char => 32,
+            Self::Float(bits) => bits,
+            Self::Str => 128,
+            Self::Integer { bits, .. } => bits,
+            Self::Usize | Self::Isize => 64,
+        }
+    }
+
+    pub fn integer(self) -> bool {
+        matches!(self, Self::Integer { .. } | Self::Isize | Self::Usize)
+    }
+
+    pub fn floating(self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(self, Self::Integer { signed: true, .. } | Self::Isize)
+    }
+
+    pub fn bounds(self) -> (i128, i128) {
+        assert!(
+            !matches!(self, Self::Float(_) | Self::Str),
+            "scalar has no integer bounds"
+        );
+        if self.bits() == 128 && self.signed() {
+            (i128::MIN, i128::MAX)
+        } else if self.signed() {
+            let half = 1i128 << (self.bits() - 1);
+            (-half, half - 1)
+        } else {
+            (0, (1i128 << self.bits()) - 1)
+        }
+    }
+
+    pub fn fits(self, value: i128) -> bool {
+        let (minimum, maximum) = self.bounds();
+        value >= minimum && value <= maximum
+    }
+}
+
+impl fmt::Display for Scalar {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Bool => write!(formatter, "bool"),
+            Self::Char => write!(formatter, "char"),
+            Self::Float(bits) => write!(formatter, "f{bits}"),
+            Self::Str => write!(formatter, "str"),
+            Self::Usize => write!(formatter, "usize"),
+            Self::Isize => write!(formatter, "isize"),
+            Self::Integer { bits, signed } => {
+                write!(formatter, "{}{bits}", if *signed { "i" } else { "u" })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Type {
+    Scalar(Scalar),
+    /// Owning reference to a redesign scalar cell, with per-binding write permission.
+    Cell(Scalar),
+    /// Owned reference to a fixed array or dynamic slice mapping.
+    CellArray(Box<Type>, Option<usize>),
+    CellRecord {
+        name: String,
+        fields: Vec<(String, Type)>,
+    },
+    /// Owned map containing a discriminant cell followed by its active payload, if any.
+    CellEnum {
+        name: String,
+        variants: Vec<(String, Option<Type>)>,
+    },
+    Array(Scalar, usize),
+    Slice(Scalar, bool),
+    /// Nominal struct with scalar fields; `fields` is filled in by the checker.
+    Struct {
+        name: String,
+        fields: Vec<Scalar>,
+    },
+    /// Tagged union: `variants` lists each variant name and its scalar payload.
+    Enum {
+        name: String,
+        variants: Vec<(String, Vec<Scalar>)>,
+    },
+    Unit,
+    /// An opaque type parameter, only seen while checking a generic body.
+    Param {
+        name: String,
+        copy: bool,
+    },
+}
+
+impl Type {
+    pub fn is_result(&self) -> bool {
+        matches!(self, Self::Enum { name, .. } if name.starts_with("Result<"))
+    }
+
+    /// Flattened payload slots of an enum (excluding the tag), and each variant's first slot.
+    pub fn enum_layout(&self) -> (Vec<Scalar>, Vec<usize>) {
+        let Self::Enum { variants, .. } = self else {
+            unreachable!("enum layout of a non-enum")
+        };
+        let mut slots = Vec::new();
+        let mut offsets = Vec::new();
+        for (_, fields) in variants {
+            offsets.push(slots.len());
+            slots.extend(fields);
+        }
+        (slots, offsets)
+    }
+
+    pub fn scalar(&self) -> Option<Scalar> {
+        if let Self::Scalar(scalar) = self {
+            Some(*scalar)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::CellRecord { name, .. } | Self::CellEnum { name, .. } => {
+                formatter.write_str(name)
+            }
+            Self::CellArray(scalar, Some(length)) => write!(formatter, "{scalar}[{length}]"),
+            Self::CellArray(scalar, None) => write!(formatter, "{scalar}[]"),
+            Self::Cell(scalar) => write!(formatter, "cell<{scalar}>"),
+            Self::Scalar(scalar) => write!(formatter, "{scalar}"),
+            Self::Array(scalar, length) => write!(formatter, "[{scalar}; {length}]"),
+            Self::Slice(scalar, false) => write!(formatter, "&[{scalar}]"),
+            Self::Slice(scalar, true) => write!(formatter, "&mut [{scalar}]"),
+            Self::Struct { name, .. } => write!(formatter, "{name}"),
+            Self::Enum { name, .. } => write!(formatter, "{name}"),
+            Self::Param { name, .. } => write!(formatter, "{name}"),
+            Self::Unit => write!(formatter, "()"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binary {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    And,
+    Or,
+}
+
+impl Binary {
+    pub fn arithmetic(self) -> bool {
+        matches!(
+            self,
+            Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Remainder
+        )
+    }
+
+    pub fn logical(self) -> bool {
+        matches!(self, Self::And | Self::Or)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub structs: Vec<StructDefinition>,
+    pub functions: Vec<Function>,
+    pub entry: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDefinition {
+    pub name: String,
+    pub fields: Vec<(String, Scalar)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub name: String,
+    pub parameters: Vec<usize>,
+    pub receiver: bool,
+    pub result: Type,
+    pub locals: Vec<Local>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug)]
+pub struct Local {
+    pub name: String,
+    pub ty: Type,
+    pub mutable: bool,
+    /// Destructor function for a local that owns a move-only value; such a local
+    /// has a drop flag that is set on initialization and cleared by a move or drop.
+    pub drop: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub statements: Vec<Statement>,
+    pub locals: Vec<usize>,
+    pub returns: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Statement {
+    Initialize {
+        local: usize,
+        value: Expression,
+    },
+    Assign {
+        local: usize,
+        value: Expression,
+    },
+    /// Commit a checked scalar update to the current cell or to a fresh cell.
+    CellUpdate {
+        local: usize,
+        value: Expression,
+        shared: bool,
+    },
+    CellArrayUpdate {
+        local: usize,
+        index: Expression,
+        value: Expression,
+        compound: Option<Binary>,
+        shared: bool,
+        span: Span,
+    },
+    CellPathRebind {
+        local: usize,
+        path: Vec<CellProjection>,
+        value: Expression,
+        span: Span,
+    },
+    CellPathUpdate {
+        local: usize,
+        path: Vec<CellProjection>,
+        value: Expression,
+        compound: Option<Binary>,
+        shared: bool,
+        span: Span,
+    },
+    SetField {
+        local: usize,
+        field: usize,
+        value: Expression,
+        compound: Option<Binary>,
+        span: Span,
+    },
+    Store {
+        slice: Expression,
+        index: Expression,
+        value: Expression,
+        compound: Option<Binary>,
+        span: Span,
+    },
+    Return(Expression),
+    Evaluate(Expression),
+    Print {
+        value: Expression,
+        newline: bool,
+    },
+    Match {
+        value: Expression,
+        arms: Vec<Arm>,
+    },
+    If {
+        condition: Expression,
+        then_block: Block,
+        else_block: Block,
+    },
+    For {
+        index: usize,
+        start: Expression,
+        end: Expression,
+        body: Block,
+        span: Span,
+    },
+    While {
+        condition: Expression,
+        body: Block,
+        span: Span,
+    },
+    Loop {
+        body: Block,
+        breaks: bool,
+        span: Span,
+    },
+    Break,
+    Continue,
+    Block(Block),
+    /// Compiler-generated cleanup: if the local's drop flag is set, clear it and run
+    /// its destructor.
+    Drop(usize),
+    /// Release an owning redesign local if it still holds a reference.
+    ReleaseCell(usize),
+}
+
+#[derive(Clone, Debug)]
+pub enum CellReceiver {
+    Place {
+        local: usize,
+        path: Vec<CellProjection>,
+    },
+    Value(Box<Expression>),
+}
+
+#[derive(Clone, Debug)]
+pub enum CellProjection {
+    Field(usize),
+    Index(Box<Expression>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Arm {
+    /// `None` is the wildcard arm.
+    pub variant: Option<usize>,
+    pub bindings: Vec<Option<usize>>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expression {
+    pub ty: Type,
+    pub kind: ExpressionKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExpressionKind {
+    /// An integer or character constant, or the bit pattern of an IEEE float.
+    Integer(i128),
+    Text(String),
+    /// Read a line or a single Unicode scalar from standard input.
+    /// Returns a redesign `Result<str, str>` or `Result<char, str>`.
+    ReadInput {
+        line: bool,
+    },
+    Boolean(bool),
+    Unit,
+    Local(usize),
+    /// Consuming read of a move-only local; clears its drop flag.
+    Move(usize),
+    CellNew(Box<Expression>),
+    ReleaseCells {
+        value: Box<Expression>,
+        locals: Vec<usize>,
+    },
+    CellRead(Box<Expression>),
+    CellArrayNew(Vec<Expression>),
+    CellRecordNew(Vec<Expression>),
+    CellRecordField {
+        receiver: Box<Expression>,
+        field: usize,
+    },
+    CellArrayLength(Box<Expression>),
+    CheckArrayLength {
+        array: Box<Expression>,
+        length: usize,
+    },
+    CellArrayIndex {
+        array: Box<Expression>,
+        index: Box<Expression>,
+    },
+    CellArraySlice {
+        array: Box<Expression>,
+        start: Box<Expression>,
+        end: Box<Expression>,
+    },
+    CellAccess {
+        cell: Box<Expression>,
+        shared: bool,
+    },
+    /// Evaluate a lexical block and transfer its result before clearing its locals.
+    BlockValue {
+        block: Block,
+        value: Box<Expression>,
+    },
+    IfValue {
+        condition: Box<Expression>,
+        then_block: Block,
+        then_value: Box<Expression>,
+        else_block: Block,
+        else_value: Box<Expression>,
+    },
+    Array(Vec<Expression>),
+    Construct(Vec<Expression>),
+    Variant {
+        variant: usize,
+        values: Vec<Expression>,
+    },
+    /// `value?`: returns `Err` from the current function, otherwise yields the `Ok` payload.
+    /// On the error path the listed locals are dropped first, in order.
+    Try(Box<Expression>, Vec<usize>),
+    Field {
+        base: Box<Expression>,
+        field: usize,
+    },
+    SharedSlice(usize),
+    MutableSlice(usize),
+    Length(Box<Expression>),
+    IndexChecked {
+        slice: Box<Expression>,
+        index: Box<Expression>,
+    },
+    /// A load whose bounds check was removed by a verified proof certificate.
+    IndexProven {
+        slice: Box<Expression>,
+        index: Box<Expression>,
+    },
+    /// `index + 1` on an enclosing `for` index; overflow proven impossible (`loop-successor/v1`).
+    IncrementProven(usize),
+    CheckedNegate(Box<Expression>),
+    Not(Box<Expression>),
+    CheckedBinary {
+        operation: Binary,
+        left: Box<Expression>,
+        right: Box<Expression>,
+    },
+    Compare {
+        operation: Binary,
+        left: Box<Expression>,
+        right: Box<Expression>,
+    },
+    Logical {
+        operation: Binary,
+        left: Box<Expression>,
+        right: Box<Expression>,
+    },
+    CellMethodCall {
+        function: usize,
+        receiver: CellReceiver,
+        arguments: Vec<Expression>,
+        shared: bool,
+    },
+    Call {
+        function: usize,
+        arguments: Vec<Expression>,
+    },
+}

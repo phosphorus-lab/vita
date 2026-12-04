@@ -1,0 +1,2147 @@
+mod scalars;
+
+use std::fmt::Write;
+use vita_core::diagnostic::{FailureKind, Span};
+use vita_core::ir::{
+    Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Program,
+    Scalar, Statement, Type,
+};
+
+pub const TARGET: &str = "x86_64-unknown-linux-gnu";
+/// Freestanding target: no libc, no `main`; the platform supplies two hooks.
+pub const FREESTANDING_TARGET: &str = "x86_64-unknown-none-elf";
+
+const FREESTANDING_RUNTIME: &str = r#"
+declare void @vita_platform_write(ptr, i64)
+declare void @vita_platform_fail(ptr, i64) noreturn
+
+define internal void @__vita_fail(ptr %message, i64 %length) noreturn {
+entry:
+  call void @vita_platform_fail(ptr %message, i64 %length)
+  unreachable
+}
+
+define internal void @__vita_print_bool(i1 %value) {
+entry:
+  %text = select i1 %value, ptr @.vita.true, ptr @.vita.false
+  %length = select i1 %value, i64 4, i64 5
+  call void @vita_platform_write(ptr %text, i64 %length)
+  ret void
+}
+
+define internal void @__vita_print_integer(i64 %value, i1 %signed) {
+entry:
+  %buffer = alloca [24 x i8]
+  %negative.raw = icmp slt i64 %value, 0
+  %negative = and i1 %signed, %negative.raw
+  %flipped = sub i64 0, %value
+  %magnitude = select i1 %negative, i64 %flipped, i64 %value
+  br label %digit
+digit:
+  %position = phi i64 [ 23, %entry ], [ %next, %digit ]
+  %rest = phi i64 [ %magnitude, %entry ], [ %quotient, %digit ]
+  %next = sub i64 %position, 1
+  %quotient = udiv i64 %rest, 10
+  %remainder = urem i64 %rest, 10
+  %narrow = trunc i64 %remainder to i8
+  %character = add i8 %narrow, 48
+  %slot = getelementptr inbounds [24 x i8], ptr %buffer, i64 0, i64 %next
+  store i8 %character, ptr %slot
+  %more = icmp ne i64 %quotient, 0
+  br i1 %more, label %digit, label %sign
+sign:
+  %minus.position = sub i64 %next, 1
+  %start = select i1 %negative, i64 %minus.position, i64 %next
+  %minus.slot = getelementptr inbounds [24 x i8], ptr %buffer, i64 0, i64 %minus.position
+  br i1 %negative, label %minus, label %write
+minus:
+  store i8 45, ptr %minus.slot
+  br label %write
+write:
+  %first = getelementptr inbounds [24 x i8], ptr %buffer, i64 0, i64 %start
+  %length = sub i64 23, %start
+  call void @vita_platform_write(ptr %first, i64 %length)
+  ret void
+}
+
+@.vita.true = private unnamed_addr constant [4 x i8] c"true"
+@.vita.false = private unnamed_addr constant [5 x i8] c"false"
+"#;
+
+const CELL_RUNTIME: &str = r#"
+%vita.cell = type { i64, [2 x i64], i1 }
+
+define internal ptr @__vita_cell_new(i128 %value, i1 %text) {
+entry:
+  %cell = call ptr @malloc(i64 32)
+  %valid = icmp ne ptr %cell, null
+  br i1 %valid, label %init, label %failure
+failure:
+  call void @__vita_fail(ptr @.vita.allocation_failure, i64 24)
+  unreachable
+init:
+  store i64 1, ptr %cell
+  %data = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
+  store i128 %value, ptr %data, align 8
+  %flag = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 2
+  store i1 %text, ptr %flag
+  ret ptr %cell
+}
+
+define internal void @__vita_cell_retain(ptr %cell) {
+entry:
+  %references = load i64, ptr %cell
+  %next = add i64 %references, 1
+  store i64 %next, ptr %cell
+  ret void
+}
+
+define internal void @__vita_cell_release(ptr %cell) {
+entry:
+  %empty = icmp eq ptr %cell, null
+  br i1 %empty, label %done, label %release
+release:
+  %references = load i64, ptr %cell
+  %last = icmp eq i64 %references, 1
+  br i1 %last, label %destroy, label %decrement
+destroy:
+  call void @__vita_cell_drop_value(ptr %cell)
+  call void @free(ptr %cell)
+  br label %done
+decrement:
+  %next = sub i64 %references, 1
+  store i64 %next, ptr %cell
+  br label %done
+done:
+  ret void
+}
+
+define internal void @__vita_cell_drop_value(ptr %cell) {
+entry:
+  %flag = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 2
+  %text = load i1, ptr %flag
+  br i1 %text, label %drop, label %done
+drop:
+  %data = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
+  %value = load i128, ptr %data, align 8
+  call void @__vita_text_release(i128 %value)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @__vita_cell_write(ptr %cell, i128 %value) {
+entry:
+  call void @__vita_cell_drop_value(ptr %cell)
+  %data = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
+  store i128 %value, ptr %data, align 8
+  ret void
+}
+
+define internal ptr @__vita_cell_update(ptr %cell, i1 %shared, i128 %value) {
+entry:
+  %references = load i64, ptr %cell
+  %unique = icmp eq i64 %references, 1
+  %in_place = or i1 %shared, %unique
+  br i1 %in_place, label %update, label %detach
+update:
+  call void @__vita_cell_write(ptr %cell, i128 %value)
+  ret ptr %cell
+detach:
+  %flag = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 2
+  %text = load i1, ptr %flag
+  %new = call ptr @__vita_cell_new(i128 %value, i1 %text)
+  call void @__vita_cell_release(ptr %cell)
+  ret ptr %new
+}
+"#;
+
+const CELL_ARRAY_RUNTIME: &str = include_str!("cell_map.ll");
+const PACKED_I32: Scalar = Scalar::Integer {
+    bits: 32,
+    signed: true,
+};
+const PACKED_ARRAY_RUNTIME: &str = include_str!("packed_array.ll");
+const TEXT_STORAGE: &str = include_str!("text.ll");
+
+pub fn emit(program: &Program) -> String {
+    emit_for(program, false)
+}
+
+/// Emits LLVM IR for the hosted (libc) or freestanding (platform hook) target.
+pub fn emit_for(program: &Program, freestanding: bool) -> String {
+    let mut globals = Globals {
+        freestanding,
+        ..Globals::default()
+    };
+    let mut bodies = String::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        bodies.push_str(&Emitter::new(program, function, &mut globals).function(index));
+    }
+    bodies.push_str(&entry(program, &mut globals));
+    let mut output = format!(
+        "target triple = \"{}\"\n\n",
+        if freestanding {
+            FREESTANDING_TARGET
+        } else {
+            TARGET
+        }
+    );
+    for (index, text) in globals.texts.iter().enumerate() {
+        let encoded = encode_text(text);
+        writeln!(
+            output,
+            "@.vita.text.{index} = private unnamed_addr constant [{} x i8] c\"{encoded}\"",
+            text.len() + 1
+        )
+        .unwrap();
+    }
+    for (index, values) in globals.packed_i32.iter().enumerate() {
+        let layout = format!("[{} x i32]", values.len());
+        let data = values
+            .iter()
+            .map(|value| format!("i32 {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            output,
+            "@.vita.packed.{index} = private unnamed_addr constant {layout} [{data}], align 4"
+        )
+        .unwrap();
+    }
+    if freestanding {
+        output.push_str(FREESTANDING_RUNTIME);
+    } else {
+        output.push_str("\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare i32 @fflush(ptr)\ndeclare i64 @write(i32, ptr, i64)\ndeclare void @exit(i32) noreturn\n");
+    }
+    for bits in [8, 16, 32, 64, 128] {
+        for operation in ["sadd", "uadd", "ssub", "usub", "smul", "umul"] {
+            writeln!(output, "declare {{ i{bits}, i1 }} @llvm.{operation}.with.overflow.i{bits}(i{bits}, i{bits})").unwrap();
+        }
+    }
+    if !freestanding {
+        output.push_str("\ndefine internal void @__vita_fail(ptr %message, i64 %length) noreturn {\nentry:\n  %written = call i64 @write(i32 2, ptr %message, i64 %length)\n  call void @exit(i32 70)\n  unreachable\n}\n\n");
+    }
+    if globals.cells || globals.cell_arrays || globals.text_storage {
+        output.push_str(TEXT_STORAGE);
+    }
+    if globals.cells || globals.cell_arrays {
+        output.push_str(CELL_RUNTIME);
+    }
+    if globals.cell_arrays {
+        output.push_str(CELL_ARRAY_RUNTIME);
+        output.push_str(PACKED_ARRAY_RUNTIME);
+    }
+    if globals.print_i128 || globals.text_scalar || globals.print_char || globals.print_f128 {
+        output.push_str(scalars::stdout_runtime(freestanding));
+    }
+    if globals.read_input {
+        assert!(!freestanding, "checked read input requires hosted stdin");
+        output.push_str(include_str!("input.ll"));
+    }
+    if globals.print_i128 {
+        output.push_str(scalars::PRINT_I128);
+    }
+    if globals.print_float {
+        output.push_str(scalars::PRINT_FLOAT);
+    }
+    if globals.print_f128 {
+        output.push_str(include_str!("quad.ll"));
+    }
+    if globals.text_scalar {
+        output.push_str(scalars::TEXT);
+    }
+    if globals.print_char {
+        output.push_str(scalars::PRINT_CHAR);
+    }
+    output.push_str(&bodies);
+    output
+}
+
+fn encode_text(text: &str) -> String {
+    text.as_bytes()
+        .iter()
+        .copied()
+        .chain(std::iter::once(0))
+        .map(|byte| format!("\\{byte:02X}"))
+        .collect()
+}
+
+fn is_owned_cell(ty: &Type) -> bool {
+    matches!(ty, Type::Cell(_)) || is_cell_map(ty)
+}
+
+fn is_cell_map(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::CellArray(..) | Type::CellRecord { .. } | Type::CellEnum { .. }
+    )
+}
+
+fn contains_text(ty: &Type) -> bool {
+    match ty {
+        Type::Scalar(Scalar::Str) | Type::Cell(Scalar::Str) => true,
+        Type::CellArray(element, _) => contains_text(element),
+        Type::CellRecord { fields, .. } => fields.iter().any(|(_, ty)| contains_text(ty)),
+        Type::CellEnum { variants, .. } => variants
+            .iter()
+            .any(|(_, ty)| ty.as_ref().is_some_and(contains_text)),
+        Type::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, fields)| fields.contains(&Scalar::Str)),
+        _ => false,
+    }
+}
+
+fn owns_local(ty: &Type) -> bool {
+    is_owned_cell(ty) || *ty == Type::Scalar(Scalar::Str)
+}
+
+fn abi_result(function: &Function) -> String {
+    if !function.receiver {
+        return ty(&function.result);
+    }
+    if function.result == Type::Unit {
+        return "{ ptr, i1 }".to_string();
+    }
+    format!("{{ {}, {{ ptr, i1 }} }}", ty(&function.result))
+}
+
+fn ty(ty: &Type) -> String {
+    match ty {
+        Type::Cell(_) | Type::CellArray(..) | Type::CellRecord { .. } | Type::CellEnum { .. } => {
+            "{ ptr, i1 }".to_string()
+        }
+        Type::Scalar(scalar) => format!("i{}", scalar.bits()),
+        Type::Array(scalar, length) => format!("[{length} x i{}]", scalar.bits()),
+        Type::Slice(..) => "{ ptr, i64 }".to_string(),
+        Type::Struct { fields, .. } => format!(
+            "{{ {} }}",
+            fields
+                .iter()
+                .map(|scalar| format!("i{}", scalar.bits()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Type::Unit => "void".to_string(),
+        Type::Param { .. } => unreachable!("type parameters are monomorphized before lowering"),
+        Type::Enum { .. } => {
+            let (slots, _) = ty.enum_layout();
+            let mut fields = vec!["i32".to_string()];
+            fields.extend(slots.iter().map(|scalar| format!("i{}", scalar.bits())));
+            format!("{{ {} }}", fields.join(", "))
+        }
+    }
+}
+
+#[derive(Default)]
+struct Globals {
+    read_input: bool,
+    print_i128: bool,
+    print_float: bool,
+    print_f128: bool,
+    text_scalar: bool,
+    text_storage: bool,
+    print_char: bool,
+    texts: Vec<String>,
+    packed_i32: Vec<Vec<i32>>,
+    freestanding: bool,
+    cells: bool,
+    cell_arrays: bool,
+}
+
+impl Globals {
+    fn scalar_printer(&mut self, scalar: Scalar) -> Option<&'static str> {
+        match scalar {
+            Scalar::Float(32) => {
+                self.print_float = true;
+                Some("@__vita_print_f32")
+            }
+            Scalar::Float(64) => {
+                self.print_float = true;
+                Some("@__vita_print_f64")
+            }
+            Scalar::Float(128) => {
+                self.print_f128 = true;
+                Some("@__vita_print_f128")
+            }
+            Scalar::Char => {
+                self.print_char = true;
+                Some("@__vita_print_char")
+            }
+            Scalar::Str => {
+                self.text_scalar = true;
+                Some("@__vita_print_str")
+            }
+            Scalar::Integer { bits: 128, .. } => {
+                self.print_i128 = true;
+                Some("@__vita_print_i128")
+            }
+            _ => None,
+        }
+    }
+
+    fn text(&mut self, text: &str) -> String {
+        let index = if let Some(index) = self.texts.iter().position(|existing| existing == text) {
+            index
+        } else {
+            self.texts.push(text.to_string());
+            self.texts.len() - 1
+        };
+        format!("@.vita.text.{index}")
+    }
+}
+
+enum PathProjection<'a> {
+    Field(usize),
+    Index(&'a Expression),
+}
+
+fn path_projection(projection: &CellProjection) -> PathProjection<'_> {
+    match projection {
+        CellProjection::Field(field) => PathProjection::Field(*field),
+        CellProjection::Index(index) => PathProjection::Index(index),
+    }
+}
+
+struct Emitter<'program, 'globals> {
+    program: &'program Program,
+    function: &'program Function,
+    globals: &'globals mut Globals,
+    output: String,
+    register: usize,
+    next_label: usize,
+    current_label: String,
+    terminated: bool,
+    loops: Vec<(String, String, usize)>,
+    cell_scopes: Vec<Vec<usize>>,
+    text_slots: Vec<String>,
+    text_stack_bytes: usize,
+    text_can_stay_in_frame: bool,
+}
+
+impl<'program, 'globals> Emitter<'program, 'globals> {
+    fn new(
+        program: &'program Program,
+        function: &'program Function,
+        globals: &'globals mut Globals,
+    ) -> Self {
+        Self {
+            program,
+            function,
+            globals,
+            output: String::new(),
+            register: 0,
+            next_label: 0,
+            current_label: "entry".to_string(),
+            terminated: false,
+            loops: Vec::new(),
+            cell_scopes: Vec::new(),
+            text_slots: Vec::new(),
+            text_stack_bytes: 0,
+            text_can_stay_in_frame: !contains_text(&function.result)
+                && !function
+                    .parameters
+                    .iter()
+                    .any(|&local| contains_text(&function.locals[local].ty)),
+        }
+    }
+
+    fn line(&mut self, text: impl AsRef<str>) {
+        writeln!(self.output, "  {}", text.as_ref()).unwrap();
+    }
+
+    fn value(&mut self, text: impl AsRef<str>) -> String {
+        let name = format!("%value.{}", self.register);
+        self.register += 1;
+        self.line(format!("{name} = {}", text.as_ref()));
+        name
+    }
+
+    fn fresh_label(&mut self) -> String {
+        let label = format!("block.{}", self.next_label);
+        self.next_label += 1;
+        label
+    }
+
+    fn label(&mut self, label: &str) {
+        writeln!(self.output, "{label}:").unwrap();
+        self.current_label = label.to_string();
+        self.terminated = false;
+    }
+
+    fn branch(&mut self, label: &str) {
+        self.line(format!("br label %{label}"));
+        self.terminated = true;
+    }
+
+    fn conditional(&mut self, condition: &str, success: &str, failure: &str) {
+        self.line(format!(
+            "br i1 {condition}, label %{success}, label %{failure}"
+        ));
+        self.terminated = true;
+    }
+
+    fn guard(&mut self, condition: &str, kind: FailureKind, span: Span) {
+        let success = self.fresh_label();
+        let failure = self.fresh_label();
+        self.conditional(condition, &success, &failure);
+        self.label(&failure);
+        let message = kind.diagnostic(span);
+        let global = self.globals.text(&message);
+        self.line(format!(
+            "call void @__vita_fail(ptr {global}, i64 {})",
+            message.len()
+        ));
+        self.line("unreachable");
+        self.terminated = true;
+        self.label(&success);
+    }
+
+    fn function(mut self, index: usize) -> String {
+        let parameters = self
+            .function
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(ordinal, &local)| {
+                format!(
+                    "{} %argument.{ordinal}",
+                    ty(&self.function.locals[local].ty)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            self.output,
+            "define internal {} @__vita_function_{index}({parameters}) {{",
+            abi_result(self.function)
+        )
+        .unwrap();
+        self.label("entry");
+        let text_entry = self.output.len();
+        for (local, info) in self.function.locals.iter().enumerate() {
+            self.line(format!("%slot.{local} = alloca {}", ty(&info.ty)));
+            self.globals.cells |= matches!(info.ty, Type::Cell(_));
+            self.globals.cell_arrays |= is_cell_map(&info.ty);
+            if is_owned_cell(&info.ty) {
+                self.line(format!(
+                    "store {{ ptr, i1 }} zeroinitializer, ptr %slot.{local}"
+                ));
+            }
+            if info.ty == Type::Scalar(Scalar::Str) {
+                self.line(format!("store i128 0, ptr %slot.{local}"));
+            }
+            if info.drop.is_some() {
+                self.line(format!("%flag.{local} = alloca i1"));
+                self.line(format!("store i1 false, ptr %flag.{local}"));
+            }
+        }
+        for (ordinal, &local) in self.function.parameters.iter().enumerate() {
+            self.line(format!(
+                "store {} %argument.{ordinal}, ptr %slot.{local}",
+                ty(&self.function.locals[local].ty)
+            ));
+            if self.function.locals[local].drop.is_some() {
+                self.line(format!("store i1 true, ptr %flag.{local}"));
+            }
+        }
+        self.block(&self.function.body);
+        assert!(self.terminated, "checked function must return");
+        let mut text_initializers = String::new();
+        for (index, literal) in self.text_slots.iter().enumerate() {
+            let size = literal.len() + 1;
+            let encoded = encode_text(literal);
+            writeln!(
+                text_initializers,
+                "  %text.slot.{index} = alloca [{size} x i8], align 1"
+            )
+            .unwrap();
+            writeln!(
+                text_initializers,
+                "  store [{size} x i8] c\"{encoded}\", ptr %text.slot.{index}, align 1"
+            )
+            .unwrap();
+        }
+        self.output.insert_str(text_entry, &text_initializers);
+        self.output.push_str("}\n\n");
+        self.output
+    }
+
+    /// Runs the destructor of `local` if its drop flag is set, clearing the flag first.
+    fn drop(&mut self, local: usize) {
+        let destructor = self.function.locals[local].drop.unwrap();
+        let flag = self.value(format!("load i1, ptr %flag.{local}"));
+        let live = self.fresh_label();
+        let done = self.fresh_label();
+        self.conditional(&flag, &live, &done);
+        self.label(&live);
+        self.line(format!("store i1 false, ptr %flag.{local}"));
+        let layout = ty(&self.function.locals[local].ty);
+        let value = self.value(format!("load {layout}, ptr %slot.{local}"));
+        self.line(format!(
+            "call void @__vita_function_{destructor}({layout} {value})"
+        ));
+        self.branch(&done);
+        self.label(&done);
+    }
+
+    fn cell_pointer(&mut self, cell: &str) -> String {
+        self.value(format!("extractvalue {{ ptr, i1 }} {cell}, 0"))
+    }
+
+    fn cell_pointer_and_grant(&mut self, cell: &str) -> (String, String) {
+        let pointer = self.cell_pointer(cell);
+        let grant = self.value(format!("extractvalue {{ ptr, i1 }} {cell}, 1"));
+        (pointer, grant)
+    }
+
+    fn release_reference(&mut self, pointer: &str, ty: &Type) {
+        let target = if is_cell_map(ty) { "array" } else { "cell" };
+        self.line(format!("call void @__vita_{target}_release(ptr {pointer})"));
+    }
+
+    fn release_cell(&mut self, cell: &str, ty: &Type) {
+        let pointer = self.cell_pointer(cell);
+        self.release_reference(&pointer, ty);
+    }
+
+    fn release_slot(&mut self, local: usize) {
+        if self.function.locals[local].ty == Type::Scalar(Scalar::Str) {
+            let value = self.value(format!("load i128, ptr %slot.{local}"));
+            self.release_text(&value);
+            self.line(format!("store i128 0, ptr %slot.{local}"));
+            return;
+        }
+        let cell = self.value(format!("load {{ ptr, i1 }}, ptr %slot.{local}"));
+        self.release_cell(&cell, &self.function.locals[local].ty);
+        self.line(format!(
+            "store {{ ptr, i1 }} zeroinitializer, ptr %slot.{local}"
+        ));
+    }
+
+    fn release_cells<'a>(&mut self, locals: impl IntoIterator<Item = &'a usize>) {
+        for &local in locals {
+            if owns_local(&self.function.locals[local].ty) {
+                self.release_slot(local);
+            }
+        }
+    }
+
+    fn return_value(&mut self, value: &str) {
+        let result_layout = abi_result(self.function);
+        let result = if self.function.receiver {
+            let receiver = self.load_owned_cell(self.function.parameters[0]);
+            if self.function.result == Type::Unit {
+                receiver
+            } else {
+                let layout = ty(&self.function.result);
+                let pair = self.value(format!(
+                    "insertvalue {result_layout} zeroinitializer, {layout} {value}, 0"
+                ));
+                self.value(format!(
+                    "insertvalue {result_layout} {pair}, {{ ptr, i1 }} {receiver}, 1"
+                ))
+            }
+        } else {
+            value.to_string()
+        };
+        self.release_function_cells();
+        if result_layout == "void" {
+            self.line("ret void");
+        } else {
+            self.line(format!("ret {result_layout} {result}"));
+        }
+        self.terminated = true;
+    }
+
+    fn release_function_cells(&mut self) {
+        for (local, info) in self.function.locals.iter().enumerate().rev() {
+            if owns_local(&info.ty) {
+                self.release_slot(local);
+            }
+        }
+    }
+
+    fn release_loop_cells(&mut self, depth: usize) {
+        let locals: Vec<_> = self.cell_scopes[depth..]
+            .iter()
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        self.release_cells(&locals);
+    }
+
+    fn load_owned_cell(&mut self, local: usize) -> String {
+        let value = self.value(format!("load {{ ptr, i1 }}, ptr %slot.{local}"));
+        let pointer = self.cell_pointer(&value);
+        self.line(format!("call void @__vita_cell_retain(ptr {pointer})"));
+        value
+    }
+
+    fn wrap_cell(&mut self, pointer: &str) -> String {
+        self.value(format!(
+            "insertvalue {{ ptr, i1 }} zeroinitializer, ptr {pointer}, 0"
+        ))
+    }
+
+    fn store_cell(&mut self, local: usize, pointer: &str) {
+        self.store_cell_with_grant(local, pointer, "false");
+    }
+
+    fn store_cell_with_grant(&mut self, local: usize, pointer: &str, grant: &str) {
+        let value = self.wrap_cell(pointer);
+        let value = self.value(format!("insertvalue {{ ptr, i1 }} {value}, i1 {grant}, 1"));
+        self.line(format!("store {{ ptr, i1 }} {value}, ptr %slot.{local}"));
+    }
+
+    fn read_cell_data(&mut self, pointer: &str, bits: u32) -> String {
+        let address = self.value(format!(
+            "getelementptr inbounds %vita.cell, ptr {pointer}, i32 0, i32 1"
+        ));
+        let data = self.value(format!("load i128, ptr {address}, align 8"));
+        if bits == 128 {
+            data
+        } else {
+            self.value(format!("trunc i128 {data} to i{bits}"))
+        }
+    }
+
+    fn write_cell_data(&mut self, pointer: &str, data: &str) {
+        self.line(format!(
+            "call void @__vita_cell_write(ptr {pointer}, i128 {data})"
+        ));
+    }
+
+    fn retain_text(&mut self, text: &str) {
+        self.globals.text_storage = true;
+        self.line(format!("call void @__vita_text_retain(i128 {text})"));
+    }
+
+    fn release_text(&mut self, text: &str) {
+        self.globals.text_storage = true;
+        self.line(format!("call void @__vita_text_release(i128 {text})"));
+    }
+
+    fn text_literal(&mut self, text: &str) -> String {
+        let existing = self.text_slots.iter().position(|slot| slot == text);
+        let size = text.len() + 1;
+        // No returned reference or borrowed text-bearing parameter can outlive
+        // this frame and reach one of its literals. Immutable literal bytes may
+        // therefore be reused for every evaluation within this activation.
+        if self.text_can_stay_in_frame
+            && (existing.is_some() || self.text_stack_bytes + size <= 65536)
+        {
+            let index = existing.unwrap_or_else(|| {
+                self.text_stack_bytes += size;
+                self.text_slots.push(text.to_owned());
+                self.text_slots.len() - 1
+            });
+            let address = self.value(format!("ptrtoint ptr %text.slot.{index} to i128"));
+            let length = (text.len() as u128) << 64;
+            return self.value(format!("or i128 {address}, {length}"));
+        }
+        self.globals.text_storage = true;
+        let data = self.globals.text(text);
+        self.value(format!(
+            "call i128 @__vita_text_copy(ptr {data}, i64 {})",
+            text.len()
+        ))
+    }
+
+    fn check_array_index(&mut self, pointer: &str, index: &str, span: Span) {
+        let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
+        let valid = self.value(format!("icmp ult i64 {index}, {length}"));
+        self.guard(&valid, FailureKind::Bounds, span);
+    }
+
+    fn checked_array_at(&mut self, pointer: &str, index: &str, span: Span) -> String {
+        self.check_array_index(pointer, index, span);
+        self.value(format!(
+            "call ptr @__vita_array_at(ptr {pointer}, i64 {index})"
+        ))
+    }
+
+    fn packed_i32_array(&mut self, elements: &[Expression]) -> Option<String> {
+        if elements.is_empty() {
+            return None;
+        }
+        let values = elements
+            .iter()
+            .map(|element| {
+                let ExpressionKind::CellNew(value) = &element.kind else {
+                    return None;
+                };
+                if value.ty == Type::Scalar(PACKED_I32)
+                    && let ExpressionKind::Integer(integer) = value.kind
+                {
+                    i32::try_from(integer).ok()
+                } else {
+                    None
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let literal = self
+            .globals
+            .packed_i32
+            .iter()
+            .position(|previous| previous == &values)
+            .unwrap_or_else(|| {
+                let index = self.globals.packed_i32.len();
+                self.globals.packed_i32.push(values);
+                index
+            });
+        let array = self.value(format!(
+            "call ptr @__vita_packed_array_new(ptr @.vita.packed.{literal}, i64 {})",
+            elements.len()
+        ));
+        Some(self.wrap_cell(&array))
+    }
+
+    fn read_array_i32(&mut self, cell: &Expression) -> Option<String> {
+        match &cell.kind {
+            ExpressionKind::CellArrayIndex { array, index } => {
+                let value = self.expression(array);
+                let pointer = self.cell_pointer(&value);
+                let at = self.expression(index);
+                self.check_array_index(&pointer, &at, index.span);
+                let result = self.value(format!(
+                    "call i32 @__vita_array_read_i32(ptr {pointer}, i64 {at})"
+                ));
+                self.release_reference(&pointer, &array.ty);
+                Some(result)
+            }
+            ExpressionKind::ReleaseCells { value, locals } => {
+                let result = self.read_array_i32(value)?;
+                self.release_cells(locals);
+                Some(result)
+            }
+            _ => None,
+        }
+    }
+
+    fn project_path<'a>(
+        &mut self,
+        pointer: &str,
+        path: impl IntoIterator<Item = PathProjection<'a>>,
+    ) -> (String, Vec<String>) {
+        let (parent, offsets) = self.path_coordinates(pointer, path);
+        let index = offsets.last().expect("checked nonempty path");
+        (self.array_cell(&parent, index), offsets)
+    }
+
+    fn array_cell(&mut self, pointer: &str, index: &str) -> String {
+        let slot = self.value(format!(
+            "call ptr @__vita_array_at(ptr {pointer}, i64 {index})"
+        ));
+        self.value(format!("load ptr, ptr {slot}"))
+    }
+
+    // A retained root keeps its mapping stable while indices and RHS effects
+    // execute. Resolve the final coordinate without materializing a packed cell.
+    fn path_coordinates<'a>(
+        &mut self,
+        pointer: &str,
+        path: impl IntoIterator<Item = PathProjection<'a>>,
+    ) -> (String, Vec<String>) {
+        let mut parent = pointer.to_string();
+        let mut offsets = Vec::new();
+        let mut path = path.into_iter().peekable();
+        while let Some(projection) = path.next() {
+            let index = match projection {
+                PathProjection::Field(field) => field.to_string(),
+                PathProjection::Index(index) => {
+                    let at = self.expression(index);
+                    self.check_array_index(&parent, &at, index.span);
+                    at
+                }
+            };
+            if path.peek().is_some() {
+                parent = self.array_cell(&parent, &index);
+            }
+            offsets.push(index);
+        }
+        (parent, offsets)
+    }
+
+    fn update_path<'a>(
+        &mut self,
+        local: usize,
+        path: impl IntoIterator<Item = PathProjection<'a>>,
+        value: &Expression,
+        compound: Option<Binary>,
+        shared: bool,
+        span: Span,
+    ) {
+        let array = self.load_owned_cell(local);
+        let pointer = self.cell_pointer(&array);
+        let (parent, offsets) = self.path_coordinates(&pointer, path);
+        let index = offsets.last().expect("checked nonempty path");
+        let scalar = value.ty.scalar().unwrap();
+        let left = compound.map(|_| {
+            if scalar == PACKED_I32 {
+                self.value(format!(
+                    "call i32 @__vita_array_read_i32(ptr {parent}, i64 {index})"
+                ))
+            } else {
+                let cell = self.array_cell(&parent, index);
+                self.read_cell_data(&cell, scalar.bits())
+            }
+        });
+        let right = self.expression(value);
+        let result = match compound {
+            Some(operation) => self.arithmetic(operation, &left.unwrap(), &right, scalar, span),
+            None => right,
+        };
+        let data = self.widen_cell_data(result, scalar.bits());
+        let layout = self.function.locals[local].ty.clone();
+        self.commit_update(
+            local,
+            &array,
+            shared,
+            |emitter| {
+                let cell = emitter.array_cell(&parent, index);
+                emitter.write_cell_data(&cell, &data);
+                emitter.release_reference(&pointer, &layout);
+            },
+            |emitter| {
+                let updated = emitter.detach_path(&pointer, &offsets, &mut |emitter, child| {
+                    if scalar == PACKED_I32 {
+                        emitter.value(format!(
+                            "call ptr @__vita_cell_update_i32_path(ptr {child}, i128 {data})"
+                        ))
+                    } else {
+                        emitter.value(format!(
+                            "call ptr @__vita_cell_update(ptr {child}, i1 false, i128 {data})"
+                        ))
+                    }
+                });
+                emitter.store_cell(local, &updated);
+            },
+        );
+    }
+
+    fn detach_path(
+        &mut self,
+        current: &str,
+        offsets: &[String],
+        replace: &mut impl FnMut(&mut Self, &str) -> String,
+    ) -> String {
+        let updated = self.value(format!("call ptr @__vita_map_unique(ptr {current})"));
+        let (first, rest) = offsets.split_first().expect("checked nonempty path");
+        let slot = self.value(format!(
+            "call ptr @__vita_map_unique_at(ptr {updated}, i64 {first})"
+        ));
+        let child = self.value(format!("load ptr, ptr {slot}"));
+        let replacement = if rest.is_empty() {
+            replace(self, &child)
+        } else {
+            self.detach_path(&child, rest, replace)
+        };
+        self.line(format!("store ptr {replacement}, ptr {slot}"));
+        updated
+    }
+
+    fn commit_update(
+        &mut self,
+        local: usize,
+        reference: &str,
+        shared: bool,
+        write_shared: impl FnOnce(&mut Self),
+        write_ordinary: impl FnOnce(&mut Self),
+    ) {
+        if shared {
+            write_shared(self);
+            return;
+        }
+        let permission = self.value(format!("extractvalue {{ ptr, i1 }} {reference}, 1"));
+        let update_shared = self.fresh_label();
+        let update_ordinary = self.fresh_label();
+        let done = self.fresh_label();
+        self.conditional(&permission, &update_shared, &update_ordinary);
+        self.label(&update_shared);
+        write_shared(self);
+        self.branch(&done);
+        self.label(&update_ordinary);
+        self.release_slot(local);
+        write_ordinary(self);
+        self.branch(&done);
+        self.label(&done);
+    }
+
+    fn widen_cell_data(&mut self, value: String, bits: u32) -> String {
+        if bits == 128 {
+            value
+        } else {
+            self.value(format!("zext i{bits} {value} to i128"))
+        }
+    }
+
+    fn push_cell_scope(&mut self, block: &Block) {
+        self.cell_scopes.push(
+            block
+                .locals
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&local| owns_local(&self.function.locals[local].ty))
+                .collect(),
+        );
+    }
+
+    fn pop_cell_scope(&mut self) {
+        let locals = self.cell_scopes.pop().unwrap();
+        if !self.terminated {
+            self.release_cells(&locals);
+        }
+    }
+
+    fn block(&mut self, block: &Block) {
+        self.push_cell_scope(block);
+        self.block_statements(block);
+        self.pop_cell_scope();
+    }
+
+    fn block_statements(&mut self, block: &Block) {
+        for statement in &block.statements {
+            match statement {
+                Statement::Drop(local) => self.drop(*local),
+                Statement::ReleaseCell(local) => self.release_slot(*local),
+                Statement::Initialize { local, value } | Statement::Assign { local, value } => {
+                    let result = self.expression(value);
+                    if owns_local(&value.ty) {
+                        self.release_slot(*local);
+                    }
+                    self.line(format!(
+                        "store {} {result}, ptr %slot.{local}",
+                        ty(&value.ty)
+                    ));
+                    if self.function.locals[*local].drop.is_some() {
+                        self.line(format!("store i1 true, ptr %flag.{local}"));
+                    }
+                }
+                Statement::CellUpdate {
+                    local,
+                    value,
+                    shared,
+                } => {
+                    let cell = self.load_owned_cell(*local);
+                    let pointer = self.cell_pointer(&cell);
+                    let result = self.expression(value);
+                    let data = self.widen_cell_data(result, value.ty.scalar().unwrap().bits());
+                    let layout = self.function.locals[*local].ty.clone();
+                    self.commit_update(
+                        *local,
+                        &cell,
+                        *shared,
+                        |emitter| {
+                            emitter.write_cell_data(&pointer, &data);
+                            emitter.release_reference(&pointer, &layout);
+                        },
+                        |emitter| {
+                            let updated = emitter.value(format!(
+                                "call ptr @__vita_cell_update(ptr {pointer}, i1 false, i128 {data})"
+                            ));
+                            emitter.store_cell(*local, &updated);
+                        },
+                    );
+                }
+                Statement::CellArrayUpdate {
+                    local,
+                    index,
+                    value,
+                    compound,
+                    shared,
+                    span,
+                } => {
+                    self.update_path(
+                        *local,
+                        [PathProjection::Index(index)],
+                        value,
+                        *compound,
+                        *shared,
+                        *span,
+                    );
+                }
+                Statement::CellPathRebind {
+                    local,
+                    path,
+                    value,
+                    span,
+                } => {
+                    let root = self.load_owned_cell(*local);
+                    let pointer = self.cell_pointer(&root);
+                    let (parent, offsets) =
+                        self.path_coordinates(&pointer, path.iter().map(path_projection));
+                    let index = offsets.last().expect("checked nonempty rebind path");
+                    if is_cell_map(&value.ty) {
+                        let granted = self.value(format!("extractvalue {{ ptr, i1 }} {root}, 1"));
+                        let valid = self.value(format!("xor i1 {granted}, true"));
+                        self.guard(&valid, FailureKind::SharedAggregateRebind, *span);
+                    }
+                    let replacement = self.expression(value);
+                    let new = self.cell_pointer(&replacement);
+                    let store_replacement = |emitter: &mut Self| {
+                        let updated =
+                            emitter.detach_path(&pointer, &offsets, &mut |emitter, child| {
+                                emitter.release_reference(child, &value.ty);
+                                new.clone()
+                            });
+                        emitter.store_cell(*local, &updated);
+                    };
+                    if let Type::Cell(scalar) = value.ty {
+                        self.commit_update(
+                            *local,
+                            &root,
+                            false,
+                            |emitter| {
+                                let data = emitter.read_cell_data(&new, scalar.bits());
+                                if scalar == Scalar::Str {
+                                    emitter.retain_text(&data);
+                                }
+                                let data = emitter.widen_cell_data(data, scalar.bits());
+                                let old = emitter.array_cell(&parent, index);
+                                emitter.write_cell_data(&old, &data);
+                                emitter.release_reference(&new, &value.ty);
+                                emitter.release_reference(
+                                    &pointer,
+                                    &emitter.function.locals[*local].ty,
+                                );
+                            },
+                            store_replacement,
+                        );
+                    } else {
+                        self.release_slot(*local);
+                        store_replacement(self);
+                    }
+                }
+                Statement::CellPathUpdate {
+                    local,
+                    path,
+                    value,
+                    compound,
+                    shared,
+                    span,
+                } => {
+                    self.update_path(
+                        *local,
+                        path.iter().map(path_projection),
+                        value,
+                        *compound,
+                        *shared,
+                        *span,
+                    );
+                }
+                Statement::Store {
+                    slice,
+                    index,
+                    value,
+                    compound,
+                    span,
+                } => {
+                    let slice_value = self.expression(slice);
+                    let index = self.expression(index);
+                    let length =
+                        self.value(format!("extractvalue {{ ptr, i64 }} {slice_value}, 1"));
+                    let valid = self.value(format!("icmp ult i64 {index}, {length}"));
+                    self.guard(&valid, FailureKind::Bounds, slice.span);
+                    let pointer =
+                        self.value(format!("extractvalue {{ ptr, i64 }} {slice_value}, 0"));
+                    let element = ty(&value.ty);
+                    let address = self.value(format!(
+                        "getelementptr {element}, ptr {pointer}, i64 {index}"
+                    ));
+                    let right = self.expression(value);
+                    let stored = match compound {
+                        None => right,
+                        Some(operation) => {
+                            let left = self.value(format!("load {element}, ptr {address}"));
+                            self.arithmetic(
+                                *operation,
+                                &left,
+                                &right,
+                                value.ty.scalar().unwrap(),
+                                *span,
+                            )
+                        }
+                    };
+                    self.line(format!("store {element} {stored}, ptr {address}"));
+                }
+                Statement::SetField {
+                    local,
+                    field,
+                    value,
+                    compound,
+                    span,
+                } => {
+                    let right = self.expression(value);
+                    let aggregate = ty(&self.function.locals[*local].ty);
+                    let element = ty(&value.ty);
+                    let address = self.value(format!(
+                        "getelementptr inbounds {aggregate}, ptr %slot.{local}, i32 0, i32 {field}"
+                    ));
+                    let stored = match compound {
+                        None => right,
+                        Some(operation) => {
+                            let left = self.value(format!("load {element}, ptr {address}"));
+                            self.arithmetic(
+                                *operation,
+                                &left,
+                                &right,
+                                value.ty.scalar().unwrap(),
+                                *span,
+                            )
+                        }
+                    };
+                    self.line(format!("store {element} {stored}, ptr {address}"));
+                }
+                Statement::Return(value) => {
+                    let result = self.expression(value);
+                    self.return_value(&result);
+                }
+                Statement::Evaluate(value) => {
+                    let result = self.expression(value);
+                    if is_owned_cell(&value.ty) {
+                        self.release_cell(&result, &value.ty);
+                    } else if value.ty == Type::Scalar(Scalar::Str) {
+                        self.release_text(&result);
+                    }
+                }
+                Statement::Match { value, arms } => {
+                    let aggregate = self.expression(value);
+                    let map = matches!(value.ty, Type::CellEnum { .. });
+                    let (layout, slots, offsets, tag_type, tag) = if map {
+                        let pointer = self.cell_pointer(&aggregate);
+                        let tag_slot =
+                            self.value(format!("call ptr @__vita_array_at(ptr {pointer}, i64 0)"));
+                        let tag_cell = self.value(format!("load ptr, ptr {tag_slot}"));
+                        let tag = self.read_cell_data(&tag_cell, 64);
+                        (pointer, Vec::new(), Vec::new(), "i64", tag)
+                    } else {
+                        let layout = ty(&value.ty);
+                        let (slots, offsets) = value.ty.enum_layout();
+                        let tag = self.value(format!("extractvalue {layout} {aggregate}, 0"));
+                        (layout, slots, offsets, "i32", tag)
+                    };
+                    let merge = self.fresh_label();
+                    let labels = arms.iter().map(|_| self.fresh_label()).collect::<Vec<_>>();
+                    let default = arms
+                        .iter()
+                        .position(|arm| arm.variant.is_none())
+                        .map_or_else(
+                            || labels[arms.len() - 1].clone(),
+                            |index| labels[index].clone(),
+                        );
+                    let cases = arms
+                        .iter()
+                        .zip(&labels)
+                        .filter_map(|(arm, label)| {
+                            arm.variant
+                                .map(|variant| format!("{tag_type} {variant}, label %{label}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.line(format!(
+                        "switch {tag_type} {tag}, label %{default} [ {cases} ]"
+                    ));
+                    self.terminated = true;
+                    let mut all_return = true;
+                    for (arm, label) in arms.iter().zip(&labels) {
+                        self.label(label);
+                        if map {
+                            if let [Some(local)] = arm.bindings.as_slice() {
+                                let field = self.value(format!(
+                                    "call ptr @__vita_array_at(ptr {layout}, i64 1)"
+                                ));
+                                let field = self.value(format!("load ptr, ptr {field}"));
+                                self.line(format!("call void @__vita_cell_retain(ptr {field})"));
+                                self.store_cell(*local, &field);
+                            }
+                            self.release_reference(&layout, &value.ty);
+                        } else if let Some(variant) = arm.variant {
+                            for (position, binding) in arm.bindings.iter().enumerate() {
+                                if let Some(local) = binding {
+                                    let slot = offsets[variant] + position;
+                                    let field = self.value(format!(
+                                        "extractvalue {layout} {aggregate}, {}",
+                                        slot + 1
+                                    ));
+                                    self.line(format!(
+                                        "store i{} {field}, ptr %slot.{local}",
+                                        slots[slot].bits()
+                                    ));
+                                }
+                            }
+                        }
+                        self.block(&arm.body);
+                        if !self.terminated {
+                            all_return = false;
+                            self.branch(&merge);
+                        }
+                    }
+                    if all_return {
+                        self.terminated = true;
+                    } else {
+                        self.label(&merge);
+                    }
+                }
+                Statement::Print { value, newline } => {
+                    let result = self.expression(value);
+                    let Type::Scalar(scalar) = value.ty else {
+                        unreachable!("checked print operand")
+                    };
+                    if let Some(printer) = self.globals.scalar_printer(scalar) {
+                        self.line(format!("call void {printer}(i{} {result})", scalar.bits()));
+                        if scalar == Scalar::Str {
+                            self.release_text(&result);
+                        }
+                    } else if self.globals.freestanding {
+                        if scalar == Scalar::Bool {
+                            self.line(format!("call void @__vita_print_bool(i1 {result})"));
+                        } else {
+                            let bits = scalar.bits();
+                            let wide = if bits < 64 {
+                                let extension = if scalar.signed() { "sext" } else { "zext" };
+                                self.value(format!("{extension} i{bits} {result} to i64"))
+                            } else {
+                                result
+                            };
+                            self.line(format!(
+                                "call void @__vita_print_integer(i64 {wide}, i1 {})",
+                                scalar.signed()
+                            ));
+                        }
+                    } else if scalar == Scalar::Bool {
+                        let true_text = self.globals.text("true");
+                        let false_text = self.globals.text("false");
+                        let text = self.value(format!(
+                            "select i1 {result}, ptr {true_text}, ptr {false_text}"
+                        ));
+                        let format = self.globals.text("%s");
+                        self.value(format!(
+                            "call i32 (ptr, ...) @printf(ptr {format}, ptr {text})"
+                        ));
+                    } else {
+                        let bits = scalar.bits();
+                        let wide = if bits < 64 {
+                            let extension = if scalar.signed() { "sext" } else { "zext" };
+                            self.value(format!("{extension} i{bits} {result} to i64"))
+                        } else {
+                            result
+                        };
+                        let format =
+                            self.globals
+                                .text(if scalar.signed() { "%lld" } else { "%llu" });
+                        self.value(format!(
+                            "call i32 (ptr, ...) @printf(ptr {format}, i64 {wide})"
+                        ));
+                    }
+                    if *newline {
+                        if self.globals.freestanding {
+                            let lf = self.globals.text("\n");
+                            self.line(format!("call void @vita_platform_write(ptr {lf}, i64 1)"));
+                        } else {
+                            self.line("call i32 @putchar(i32 10)");
+                        }
+                    }
+                }
+                Statement::Block(block) => self.block(block),
+                Statement::If {
+                    condition,
+                    then_block,
+                    else_block,
+                } => {
+                    let condition = self.expression(condition);
+                    let then_label = self.fresh_label();
+                    let else_label = self.fresh_label();
+                    let merge_label = self.fresh_label();
+                    self.conditional(&condition, &then_label, &else_label);
+                    self.label(&then_label);
+                    self.block(then_block);
+                    let then_returns = self.terminated;
+                    if !then_returns {
+                        self.branch(&merge_label);
+                    }
+                    self.label(&else_label);
+                    self.block(else_block);
+                    let else_returns = self.terminated;
+                    if !else_returns {
+                        self.branch(&merge_label);
+                    }
+                    if then_returns && else_returns {
+                        self.terminated = true;
+                    } else {
+                        self.label(&merge_label);
+                    }
+                }
+                Statement::For {
+                    index,
+                    start,
+                    end,
+                    body,
+                    span,
+                } => {
+                    let start = self.expression(start);
+                    let end = self.expression(end);
+                    self.line(format!("store i64 {start}, ptr %slot.{index}"));
+                    let header = self.fresh_label();
+                    let body_label = self.fresh_label();
+                    let step = self.fresh_label();
+                    let exit = self.fresh_label();
+                    self.branch(&header);
+                    self.label(&header);
+                    let current = self.value(format!("load i64, ptr %slot.{index}"));
+                    let condition = self.value(format!("icmp ult i64 {current}, {end}"));
+                    self.conditional(&condition, &body_label, &exit);
+                    self.label(&body_label);
+                    self.loops
+                        .push((step.clone(), exit.clone(), self.cell_scopes.len()));
+                    self.block(body);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.branch(&step);
+                    }
+                    self.label(&step);
+                    {
+                        let current = self.value(format!("load i64, ptr %slot.{index}"));
+                        let next =
+                            self.arithmetic(Binary::Add, &current, "1", Scalar::Usize, *span);
+                        self.line(format!("store i64 {next}, ptr %slot.{index}"));
+                        self.branch(&header);
+                    }
+                    self.label(&exit);
+                }
+                Statement::While {
+                    condition, body, ..
+                } => {
+                    let header = self.fresh_label();
+                    let body_label = self.fresh_label();
+                    let exit = self.fresh_label();
+                    self.branch(&header);
+                    self.label(&header);
+                    let condition = self.expression(condition);
+                    self.conditional(&condition, &body_label, &exit);
+                    self.label(&body_label);
+                    self.loops
+                        .push((header.clone(), exit.clone(), self.cell_scopes.len()));
+                    self.block(body);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.branch(&header);
+                    }
+                    self.label(&exit);
+                }
+                Statement::Loop { body, breaks, .. } => {
+                    let header = self.fresh_label();
+                    let exit = self.fresh_label();
+                    self.branch(&header);
+                    self.label(&header);
+                    self.loops
+                        .push((header.clone(), exit.clone(), self.cell_scopes.len()));
+                    self.block(body);
+                    self.loops.pop();
+                    if !self.terminated {
+                        self.branch(&header);
+                    }
+                    if *breaks {
+                        self.label(&exit);
+                    }
+                }
+                Statement::Break => {
+                    let (_, exit, depth) = self.loops.last().unwrap().clone();
+                    self.release_loop_cells(depth);
+                    self.branch(&exit);
+                }
+                Statement::Continue => {
+                    let (next, _, depth) = self.loops.last().unwrap().clone();
+                    self.release_loop_cells(depth);
+                    self.branch(&next);
+                }
+            }
+        }
+    }
+
+    fn arithmetic(
+        &mut self,
+        operation: Binary,
+        left: &str,
+        right: &str,
+        scalar: Scalar,
+        span: Span,
+    ) -> String {
+        let bits = scalar.bits();
+        if scalar.floating() {
+            let float = scalars::float_type(bits);
+            let left = self.value(format!("bitcast i{bits} {left} to {float}"));
+            let right = self.value(format!("bitcast i{bits} {right} to {float}"));
+            let instruction = match operation {
+                Binary::Add => "fadd",
+                Binary::Subtract => "fsub",
+                Binary::Multiply => "fmul",
+                Binary::Divide => "fdiv",
+                _ => unreachable!("checked floating-point operation"),
+            };
+            let result = self.value(format!("{instruction} {float} {left}, {right}"));
+            return self.value(format!("bitcast {float} {result} to i{bits}"));
+        }
+        if matches!(operation, Binary::Divide | Binary::Remainder) {
+            let nonzero = self.value(format!("icmp ne i{bits} {right}, 0"));
+            self.guard(&nonzero, FailureKind::DivisionByZero, span);
+            if scalar.signed() {
+                let minimum = self.value(format!("icmp eq i{bits} {left}, {}", scalar.bounds().0));
+                let minus_one = self.value(format!("icmp eq i{bits} {right}, -1"));
+                let overflow = self.value(format!("and i1 {minimum}, {minus_one}"));
+                let valid = self.value(format!("xor i1 {overflow}, true"));
+                self.guard(&valid, FailureKind::Overflow, span);
+            }
+            let prefix = if scalar.signed() { "s" } else { "u" };
+            let operation = if operation == Binary::Divide {
+                "div"
+            } else {
+                "rem"
+            };
+            return self.value(format!("{prefix}{operation} i{bits} {left}, {right}"));
+        }
+        let operation = match operation {
+            Binary::Add => "add",
+            Binary::Subtract => "sub",
+            Binary::Multiply => "mul",
+            _ => unreachable!(),
+        };
+        let prefix = if scalar.signed() { "s" } else { "u" };
+        let pair_type = format!("{{ i{bits}, i1 }}");
+        let pair = self.value(format!("call {pair_type} @llvm.{prefix}{operation}.with.overflow.i{bits}(i{bits} {left}, i{bits} {right})"));
+        let result = self.value(format!("extractvalue {pair_type} {pair}, 0"));
+        let overflow = self.value(format!("extractvalue {pair_type} {pair}, 1"));
+        let valid = self.value(format!("xor i1 {overflow}, true"));
+        self.guard(&valid, FailureKind::Overflow, span);
+        result
+    }
+
+    fn call_arguments<'a>(
+        &mut self,
+        arguments: &'a [Expression],
+        args: &mut Vec<String>,
+    ) -> Vec<(String, &'a Type)> {
+        let mut leases = Vec::new();
+        for argument in arguments {
+            let value = self.expression(argument);
+            if is_owned_cell(&argument.ty) {
+                let pointer = self.cell_pointer(&value);
+                self.line(format!("call void @__vita_cell_retain(ptr {pointer})"));
+                leases.push((pointer, &argument.ty));
+            }
+            args.push(format!("{} {value}", ty(&argument.ty)));
+        }
+        leases
+    }
+
+    fn release_leases(&mut self, leases: Vec<(String, &Type)>) {
+        for (pointer, layout) in leases.into_iter().rev() {
+            self.release_reference(&pointer, layout);
+        }
+    }
+
+    fn block_value(&mut self, block: &Block, value: &Expression) -> String {
+        self.push_cell_scope(block);
+        self.block_statements(block);
+        assert!(!self.terminated, "checked value block completes");
+        let result = self.expression(value);
+        self.pop_cell_scope();
+        result
+    }
+
+    fn expression(&mut self, expression: &Expression) -> String {
+        match &expression.kind {
+            ExpressionKind::Integer(value) => value.to_string(),
+            ExpressionKind::Text(value) => self.text_literal(value),
+            ExpressionKind::ReadInput { line } => {
+                self.globals.read_input = true;
+                self.globals.cell_arrays = true;
+                let reader = if *line {
+                    "__vita_read_line"
+                } else {
+                    "__vita_read_character"
+                };
+                let map = self.value(format!("call ptr @{reader}()"));
+                self.wrap_cell(&map)
+            }
+            ExpressionKind::Boolean(value) => value.to_string(),
+            ExpressionKind::Unit => String::new(),
+            ExpressionKind::Local(local) => {
+                if is_owned_cell(&expression.ty) {
+                    self.load_owned_cell(*local)
+                } else {
+                    let value =
+                        self.value(format!("load {}, ptr %slot.{local}", ty(&expression.ty)));
+                    if expression.ty == Type::Scalar(Scalar::Str) {
+                        self.retain_text(&value);
+                    }
+                    value
+                }
+            }
+            ExpressionKind::ReleaseCells { value, locals } => {
+                let result = self.expression(value);
+                self.release_cells(locals);
+                result
+            }
+            ExpressionKind::CellNew(payload) => {
+                self.globals.cells = true;
+                let value = self.expression(payload);
+                let data = self.widen_cell_data(value, payload.ty.scalar().unwrap().bits());
+                let text = payload.ty == Type::Scalar(Scalar::Str);
+                let cell = self.value(format!("call ptr @__vita_cell_new(i128 {data}, i1 {text})"));
+                self.value(format!(
+                    "insertvalue {{ ptr, i1 }} zeroinitializer, ptr {cell}, 0"
+                ))
+            }
+            ExpressionKind::CellRead(cell) => {
+                if expression.ty == Type::Scalar(PACKED_I32)
+                    && let Some(value) = self.read_array_i32(cell)
+                {
+                    return value;
+                }
+                let reference = self.expression(cell);
+                let pointer = self.cell_pointer(&reference);
+                let result = self.read_cell_data(&pointer, expression.ty.scalar().unwrap().bits());
+                if expression.ty == Type::Scalar(Scalar::Str) {
+                    self.retain_text(&result);
+                }
+                self.release_reference(&pointer, &cell.ty);
+                result
+            }
+            ExpressionKind::CellArrayNew(elements) | ExpressionKind::CellRecordNew(elements) => {
+                self.globals.cell_arrays = true;
+                if matches!(expression.kind, ExpressionKind::CellArrayNew(_))
+                    && let Some(array) = self.packed_i32_array(elements)
+                {
+                    return array;
+                }
+                let array = self.value(format!(
+                    "call ptr @__vita_array_new(i64 {})",
+                    elements.len()
+                ));
+                for (index, element) in elements.iter().enumerate() {
+                    let result = self.expression(element);
+                    let pointer = self.cell_pointer(&result);
+                    let slot = self.value(format!(
+                        "call ptr @__vita_array_at(ptr {array}, i64 {index})"
+                    ));
+                    let tag = is_cell_map(&element.ty);
+                    let tagged = self.wrap_cell(&pointer);
+                    let entry =
+                        self.value(format!("insertvalue {{ ptr, i1 }} {tagged}, i1 {tag}, 1"));
+                    self.line(format!("store {{ ptr, i1 }} {entry}, ptr {slot}"));
+                }
+                self.wrap_cell(&array)
+            }
+            ExpressionKind::CellRecordField { receiver, field } => {
+                let value = self.expression(receiver);
+                let pointer = self.cell_pointer(&value);
+                let slot = self.value(format!(
+                    "call ptr @__vita_array_at(ptr {pointer}, i64 {field})"
+                ));
+                let result = self.value(format!("load ptr, ptr {slot}"));
+                self.line(format!("call void @__vita_cell_retain(ptr {result})"));
+                self.release_reference(&pointer, &receiver.ty);
+                self.wrap_cell(&result)
+            }
+            ExpressionKind::CheckArrayLength { array, length } => {
+                let value = self.expression(array);
+                let pointer = self.cell_pointer(&value);
+                let actual = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
+                let valid = self.value(format!("icmp eq i64 {actual}, {length}"));
+                self.guard(&valid, FailureKind::ArrayLength, expression.span);
+                value
+            }
+            ExpressionKind::CellArrayLength(array) => {
+                let value = self.expression(array);
+                let pointer = self.cell_pointer(&value);
+                let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
+                self.release_reference(&pointer, &array.ty);
+                length
+            }
+            ExpressionKind::CellArrayIndex { array, index } => {
+                let value = self.expression(array);
+                let pointer = self.cell_pointer(&value);
+                let index_value = self.expression(index);
+                let slot = self.checked_array_at(&pointer, &index_value, index.span);
+                let result = self.value(format!("load ptr, ptr {slot}"));
+                self.line(format!("call void @__vita_cell_retain(ptr {result})"));
+                self.release_reference(&pointer, &array.ty);
+                self.wrap_cell(&result)
+            }
+            ExpressionKind::CellArraySlice { array, start, end } => {
+                let value = self.expression(array);
+                let pointer = self.cell_pointer(&value);
+                let start = self.expression(start);
+                let end = self.expression(end);
+                let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
+                let valid_start = self.value(format!("icmp ule i64 {start}, {end}"));
+                let valid_end = self.value(format!("icmp ule i64 {end}, {length}"));
+                let valid = self.value(format!("and i1 {valid_start}, {valid_end}"));
+                self.guard(&valid, FailureKind::Bounds, expression.span);
+                let result = self.value(format!(
+                    "call ptr @__vita_array_slice(ptr {pointer}, i64 {start}, i64 {end})"
+                ));
+                self.release_reference(&pointer, &array.ty);
+                self.wrap_cell(&result)
+            }
+            ExpressionKind::CellAccess { cell, shared } => {
+                let cell = self.expression(cell);
+                self.value(format!("insertvalue {{ ptr, i1 }} {cell}, i1 {shared}, 1"))
+            }
+            ExpressionKind::BlockValue { block, value } => self.block_value(block, value),
+            ExpressionKind::IfValue {
+                condition,
+                then_block,
+                then_value,
+                else_block,
+                else_value,
+            } => {
+                let condition = self.expression(condition);
+                let then_label = self.fresh_label();
+                let else_label = self.fresh_label();
+                let merge = self.fresh_label();
+                self.conditional(&condition, &then_label, &else_label);
+
+                let mut arms = Vec::new();
+                for (label, block, value) in [
+                    (&then_label, then_block, then_value),
+                    (&else_label, else_block, else_value),
+                ] {
+                    self.label(label);
+                    let result = self.block_value(block, value);
+                    arms.push(format!("[ {result}, %{} ]", self.current_label));
+                    self.branch(&merge);
+                }
+                self.label(&merge);
+                if expression.ty == Type::Unit {
+                    String::new()
+                } else {
+                    self.value(format!("phi {} {}", ty(&expression.ty), arms.join(", ")))
+                }
+            }
+            ExpressionKind::Move(local) => {
+                self.line(format!("store i1 false, ptr %flag.{local}"));
+                self.value(format!("load {}, ptr %slot.{local}", ty(&expression.ty)))
+            }
+            ExpressionKind::IncrementProven(local) => {
+                let value = self.value(format!("load i64, ptr %slot.{local}"));
+                self.value(format!("add nuw i64 {value}, 1"))
+            }
+            ExpressionKind::Array(elements) | ExpressionKind::Construct(elements) => {
+                let mut aggregate = "zeroinitializer".to_string();
+                for (index, element) in elements.iter().enumerate() {
+                    let value = self.expression(element);
+                    aggregate = self.value(format!(
+                        "insertvalue {} {aggregate}, {} {value}, {index}",
+                        ty(&expression.ty),
+                        ty(&element.ty)
+                    ));
+                }
+                aggregate
+            }
+            ExpressionKind::Field { base, field } => {
+                let aggregate = self.expression(base);
+                self.value(format!(
+                    "extractvalue {} {aggregate}, {field}",
+                    ty(&base.ty)
+                ))
+            }
+            ExpressionKind::Variant { variant, values } => {
+                let layout = ty(&expression.ty);
+                let (slots, offsets) = expression.ty.enum_layout();
+                let mut aggregate = self.value(format!(
+                    "insertvalue {layout} zeroinitializer, i32 {variant}, 0"
+                ));
+                for (position, value) in values.iter().enumerate() {
+                    let result = self.expression(value);
+                    let slot = offsets[*variant] + position;
+                    aggregate = self.value(format!(
+                        "insertvalue {layout} {aggregate}, i{} {result}, {}",
+                        slots[slot].bits(),
+                        slot + 1
+                    ));
+                }
+                aggregate
+            }
+            ExpressionKind::Try(value, cleanups) => {
+                let aggregate = self.expression(value);
+                let layout = ty(&value.ty);
+                let tag = self.value(format!("extractvalue {layout} {aggregate}, 0"));
+                let is_ok = self.value(format!("icmp eq i32 {tag}, 0"));
+                let ok = self.fresh_label();
+                let error = self.fresh_label();
+                self.conditional(&is_ok, &ok, &error);
+                self.label(&error);
+                let (source_slots, source_offsets) = value.ty.enum_layout();
+                let result_type = &self.function.result;
+                let result_layout = ty(result_type);
+                let (target_slots, target_offsets) = result_type.enum_layout();
+                let mut converted = self.value(format!(
+                    "insertvalue {result_layout} zeroinitializer, i32 1, 0"
+                ));
+                for position in 0..source_slots.len() - source_offsets[1] {
+                    let from = source_offsets[1] + position;
+                    let to = target_offsets[1] + position;
+                    let field =
+                        self.value(format!("extractvalue {layout} {aggregate}, {}", from + 1));
+                    converted = self.value(format!(
+                        "insertvalue {result_layout} {converted}, i{} {field}, {}",
+                        target_slots[to].bits(),
+                        to + 1
+                    ));
+                }
+                for &local in cleanups {
+                    self.drop(local);
+                }
+                self.return_value(&converted);
+                self.label(&ok);
+                if expression.ty == Type::Unit {
+                    String::new()
+                } else {
+                    self.value(format!("extractvalue {layout} {aggregate}, 1"))
+                }
+            }
+            ExpressionKind::SharedSlice(local) | ExpressionKind::MutableSlice(local) => {
+                let Type::Array(_, length) = self.function.locals[*local].ty else {
+                    unreachable!()
+                };
+                let pointer = self.value(format!(
+                    "getelementptr {}, ptr %slot.{local}, i64 0, i64 0",
+                    ty(&self.function.locals[*local].ty)
+                ));
+                let aggregate = self.value(format!(
+                    "insertvalue {{ ptr, i64 }} zeroinitializer, ptr {pointer}, 0"
+                ));
+                self.value(format!(
+                    "insertvalue {{ ptr, i64 }} {aggregate}, i64 {length}, 1"
+                ))
+            }
+            ExpressionKind::Length(slice) => {
+                let slice = self.expression(slice);
+                self.value(format!("extractvalue {{ ptr, i64 }} {slice}, 1"))
+            }
+            ExpressionKind::IndexChecked { slice, index } => {
+                let slice = self.expression(slice);
+                let index = self.expression(index);
+                let length = self.value(format!("extractvalue {{ ptr, i64 }} {slice}, 1"));
+                let valid = self.value(format!("icmp ult i64 {index}, {length}"));
+                self.guard(&valid, FailureKind::Bounds, expression.span);
+                let pointer = self.value(format!("extractvalue {{ ptr, i64 }} {slice}, 0"));
+                let address = self.value(format!(
+                    "getelementptr {}, ptr {pointer}, i64 {index}",
+                    ty(&expression.ty)
+                ));
+                self.value(format!("load {}, ptr {address}", ty(&expression.ty)))
+            }
+            ExpressionKind::IndexProven { slice, index } => {
+                let slice = self.expression(slice);
+                let index = self.expression(index);
+                let pointer = self.value(format!("extractvalue {{ ptr, i64 }} {slice}, 0"));
+                let address = self.value(format!(
+                    "getelementptr inbounds {}, ptr {pointer}, i64 {index}",
+                    ty(&expression.ty)
+                ));
+                self.value(format!("load {}, ptr {address}", ty(&expression.ty)))
+            }
+            ExpressionKind::CheckedNegate(value) => {
+                let value = self.expression(value);
+                let scalar = expression.ty.scalar().unwrap();
+                if scalar.floating() {
+                    let bits = scalar.bits();
+                    let sign = 1u128 << (bits - 1);
+                    return self.value(format!("xor i{bits} {value}, {sign}"));
+                }
+                self.arithmetic(
+                    Binary::Subtract,
+                    "0",
+                    &value,
+                    expression.ty.scalar().unwrap(),
+                    expression.span,
+                )
+            }
+            ExpressionKind::Not(value) => {
+                let value = self.expression(value);
+                self.value(format!("xor i1 {value}, true"))
+            }
+            ExpressionKind::CheckedBinary {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left);
+                let right = self.expression(right);
+                self.arithmetic(
+                    *operation,
+                    &left,
+                    &right,
+                    expression.ty.scalar().unwrap(),
+                    expression.span,
+                )
+            }
+            ExpressionKind::Compare {
+                operation,
+                left,
+                right,
+            } => {
+                let left_value = self.expression(left);
+                let right_value = self.expression(right);
+                let scalar = left.ty.scalar().unwrap();
+                if scalar == Scalar::Str {
+                    self.globals.text_scalar = true;
+                    let equals = self.value(format!(
+                        "call i1 @__vita_str_eq(i128 {left_value}, i128 {right_value})"
+                    ));
+                    self.release_text(&left_value);
+                    self.release_text(&right_value);
+                    return if *operation == Binary::NotEqual {
+                        self.value(format!("xor i1 {equals}, true"))
+                    } else {
+                        equals
+                    };
+                }
+                if scalar.floating() {
+                    let bits = scalar.bits();
+                    let float = scalars::float_type(bits);
+                    let left = self.value(format!("bitcast i{bits} {left_value} to {float}"));
+                    let right = self.value(format!("bitcast i{bits} {right_value} to {float}"));
+                    let predicate = match operation {
+                        Binary::Equal => "oeq",
+                        Binary::NotEqual => "une",
+                        Binary::Less => "olt",
+                        Binary::LessEqual => "ole",
+                        Binary::Greater => "ogt",
+                        Binary::GreaterEqual => "oge",
+                        _ => unreachable!("checked floating-point comparison"),
+                    };
+                    return self.value(format!("fcmp {predicate} {float} {left}, {right}"));
+                }
+                let signed = scalar.signed();
+                let predicate = match (operation, signed) {
+                    (Binary::Equal, _) => "eq",
+                    (Binary::NotEqual, _) => "ne",
+                    (Binary::Less, true) => "slt",
+                    (Binary::Less, false) => "ult",
+                    (Binary::LessEqual, true) => "sle",
+                    (Binary::LessEqual, false) => "ule",
+                    (Binary::Greater, true) => "sgt",
+                    (Binary::Greater, false) => "ugt",
+                    (Binary::GreaterEqual, true) => "sge",
+                    (Binary::GreaterEqual, false) => "uge",
+                    _ => unreachable!(),
+                };
+                self.value(format!(
+                    "icmp {predicate} {} {left_value}, {right_value}",
+                    ty(&left.ty)
+                ))
+            }
+            ExpressionKind::Logical {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left);
+                let predecessor = self.current_label.clone();
+                let right_label = self.fresh_label();
+                let merge_label = self.fresh_label();
+                let shortcut = if *operation == Binary::And {
+                    self.conditional(&left, &right_label, &merge_label);
+                    "false"
+                } else {
+                    self.conditional(&left, &merge_label, &right_label);
+                    "true"
+                };
+                self.label(&right_label);
+                let right = self.expression(right);
+                let right_predecessor = self.current_label.clone();
+                self.branch(&merge_label);
+                self.label(&merge_label);
+                self.value(format!(
+                    "phi i1 [ {shortcut}, %{predecessor} ], [ {right}, %{right_predecessor} ]"
+                ))
+            }
+            ExpressionKind::CellMethodCall {
+                function,
+                receiver,
+                arguments,
+                shared,
+            } => {
+                let method = &self.program.functions[*function];
+                let receiver_type = &method.locals[method.parameters[0]].ty;
+                let (original, grant, target) = match receiver {
+                    CellReceiver::Place { local, path } => {
+                        let root = self.load_owned_cell(*local);
+                        let root = self.cell_pointer_and_grant(&root);
+                        if path.is_empty() {
+                            (
+                                root.0.clone(),
+                                root.1.clone(),
+                                Some((*local, root.0, Vec::new())),
+                            )
+                        } else {
+                            let (selected, offsets) =
+                                self.project_path(&root.0, path.iter().map(path_projection));
+                            self.line(format!("call void @__vita_cell_retain(ptr {selected})"));
+                            (selected, root.1, Some((*local, root.0, offsets)))
+                        }
+                    }
+                    CellReceiver::Value(value) => {
+                        let value = self.expression(value);
+                        let (pointer, grant) = self.cell_pointer_and_grant(&value);
+                        (pointer, grant, None)
+                    }
+                };
+                self.line(format!("call void @__vita_cell_retain(ptr {original})"));
+                let permission = if *shared { "true" } else { &grant };
+                let argument = self.wrap_cell(&original);
+                let argument = self.value(format!(
+                    "insertvalue {{ ptr, i1 }} {argument}, i1 {permission}, 1"
+                ));
+                let mut args = vec![format!("{{ ptr, i1 }} {argument}")];
+                let leases = self.call_arguments(arguments, &mut args);
+                let layout = abi_result(method);
+                let pair = self.value(format!(
+                    "call {layout} @__vita_function_{function}({})",
+                    args.join(", ")
+                ));
+                let (result, returned) = if expression.ty == Type::Unit {
+                    (String::new(), pair)
+                } else {
+                    let result = self.value(format!("extractvalue {layout} {pair}, 0"));
+                    let returned = self.value(format!("extractvalue {layout} {pair}, 1"));
+                    (result, returned)
+                };
+                let changed = self.cell_pointer(&returned);
+                if let Some((local, root, offsets)) = target {
+                    let root_type = &self.function.locals[local].ty;
+                    let different = self.value(format!("icmp ne ptr {original}, {changed}"));
+                    let writeback = self.fresh_label();
+                    let forget = self.fresh_label();
+                    let done = self.fresh_label();
+                    self.conditional(&different, &writeback, &forget);
+                    self.label(&writeback);
+                    self.release_slot(local);
+                    if offsets.is_empty() {
+                        self.store_cell_with_grant(local, &changed, &grant);
+                    } else {
+                        let updated = self.detach_path(&root, &offsets, &mut |emitter, child| {
+                            emitter.release_reference(child, receiver_type);
+                            changed.clone()
+                        });
+                        self.store_cell_with_grant(local, &updated, &grant);
+                    }
+                    self.branch(&done);
+                    self.label(&forget);
+                    self.release_reference(&changed, receiver_type);
+                    if !offsets.is_empty() {
+                        self.release_reference(&root, root_type);
+                    }
+                    self.branch(&done);
+                    self.label(&done);
+                } else {
+                    self.release_reference(&changed, receiver_type);
+                }
+                self.release_leases(leases);
+                self.release_reference(&original, receiver_type);
+                result
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+            } => {
+                let mut args = Vec::new();
+                let leases = self.call_arguments(arguments, &mut args);
+                let layout = ty(&self.program.functions[*function].result);
+                let call = format!(
+                    "call {layout} @__vita_function_{function}({})",
+                    args.join(", ")
+                );
+                let result = if layout == "void" {
+                    self.line(call);
+                    String::new()
+                } else {
+                    self.value(call)
+                };
+                self.release_leases(leases);
+                result
+            }
+        }
+    }
+}
+
+fn entry(program: &Program, globals: &mut Globals) -> String {
+    let result = &program.functions[program.entry].result;
+    if globals.freestanding {
+        let ty = ty(result);
+        let mut output = format!("define {ty} @vita_main() {{\nentry:\n");
+        if *result == Type::Unit {
+            writeln!(
+                output,
+                "  call void @__vita_function_{}()\n  ret void",
+                program.entry
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                output,
+                "  %result = call {ty} @__vita_function_{}()\n  ret {ty} %result",
+                program.entry
+            )
+            .unwrap();
+        }
+        output.push_str("}\n");
+        return output;
+    }
+    let mut output = "define i32 @main() {\nentry:\n".to_string();
+    match result {
+        Type::Unit => {
+            writeln!(output, "  call void @__vita_function_{}()", program.entry).unwrap();
+        }
+        Type::Scalar(Scalar::Bool) => {
+            let true_text = globals.text("true");
+            let false_text = globals.text("false");
+            writeln!(output, "  %result = call i1 @__vita_function_{}()\n  %text = select i1 %result, ptr {true_text}, ptr {false_text}\n  %printed = call i32 @puts(ptr %text)", program.entry).unwrap();
+        }
+        Type::Scalar(scalar) => {
+            let bits = scalar.bits();
+            writeln!(
+                output,
+                "  %result = call i{bits} @__vita_function_{}()",
+                program.entry
+            )
+            .unwrap();
+            if let Some(printer) = globals.scalar_printer(*scalar) {
+                writeln!(
+                    output,
+                    "  call void {printer}(i{bits} %result)\n  call i32 @putchar(i32 10)"
+                )
+                .unwrap();
+                if *scalar == Scalar::Str {
+                    globals.text_storage = true;
+                    output.push_str("  call void @__vita_text_release(i128 %result)\n");
+                }
+                output.push_str("  ret i32 0\n}\n");
+                return output;
+            }
+            let value = if bits < 64 {
+                let extension = if scalar.signed() { "sext" } else { "zext" };
+                writeln!(output, "  %wide = {extension} i{bits} %result to i64").unwrap();
+                "%wide"
+            } else {
+                "%result"
+            };
+            let format = globals.text(if scalar.signed() { "%lld\n" } else { "%llu\n" });
+            writeln!(
+                output,
+                "  %printed = call i32 (ptr, ...) @printf(ptr {format}, i64 {value})"
+            )
+            .unwrap();
+        }
+        _ => unreachable!("checked entry return type"),
+    }
+    output.push_str("  ret i32 0\n}\n");
+    output
+}
