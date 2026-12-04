@@ -51,9 +51,9 @@ impl FailureKind {
             Self::ArrayLength => "array length mismatch",
             Self::Bounds => "index out of bounds",
             Self::SharedAggregateRebind => {
-                "a shared receiver cannot rebind an aggregate field or element"
+                "a shared receiver cannot replace a record or enum as a whole"
             }
-            Self::CyclicRowRebind => "shared row assignment would create an ownership cycle",
+            Self::CyclicRowRebind => "shared array assignment would create an ownership cycle",
         }
     }
 

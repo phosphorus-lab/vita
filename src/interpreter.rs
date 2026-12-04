@@ -498,19 +498,17 @@ impl Interpreter<'_, '_> {
                     path,
                     value,
                     dynamic_shape_depth,
-                    shared_row,
+                    shared_array,
                     span,
                 } => {
                     let Some(Value::CellMap(mut root, granted)) = locals[*local].clone() else {
                         unreachable!("checked rebind target")
                     };
-                    let shared_row = *shared_row
-                        || (granted
-                            && matches!(path.last(), Some(CellProjection::Index(_)))
-                            && matches!(value.ty, Type::CellArray(..)));
+                    let shared_array =
+                        *shared_array || (granted && matches!(value.ty, Type::CellArray(..)));
                     let (selected, snapshot) =
-                        self.project_path(&root, path, locals, !granted && !shared_row)?;
-                    if granted && !shared_row && !matches!(selected, Value::Cell(..)) {
+                        self.project_path(&root, path, locals, !granted && !shared_array)?;
+                    if granted && !shared_array && !matches!(selected, Value::Cell(..)) {
                         return Err(RuntimeError::Failure {
                             kind: FailureKind::SharedAggregateRebind,
                             span: *span,
@@ -520,13 +518,13 @@ impl Interpreter<'_, '_> {
                     if *dynamic_shape_depth != 0 {
                         check_array_shape(&selected, &replacement, *dynamic_shape_depth, *span)?;
                     }
-                    if shared_row {
+                    if shared_array {
                         let (Value::CellMap(destination, _), Value::CellMap(source, _)) =
                             (selected, replacement)
                         else {
-                            unreachable!("checked shared row rebind")
+                            unreachable!("checked shared array rebind")
                         };
-                        rebind_shared_row(
+                        rebind_shared_array(
                             &destination,
                             &source,
                             value.ty.contains_recursive_map(),
@@ -1320,7 +1318,7 @@ fn dimensions(root: CellMap) -> impl Iterator<Item = usize> {
     })
 }
 
-fn rebind_shared_row(
+fn rebind_shared_array(
     destination: &CellMap,
     source: &CellMap,
     check_cycle: bool,

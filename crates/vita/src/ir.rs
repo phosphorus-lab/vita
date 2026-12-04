@@ -324,7 +324,7 @@ pub enum Statement {
         local: usize,
         path: Vec<CellProjection>,
         value: Expression,
-        shared_row: bool,
+        shared_array: bool,
         dynamic_shape_depth: usize,
         span: Span,
     },

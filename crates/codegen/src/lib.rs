@@ -284,7 +284,7 @@ fn is_cell_map(ty: &Type) -> bool {
     )
 }
 
-fn may_replace_row(expression: &Expression) -> bool {
+fn may_replace_array(expression: &Expression) -> bool {
     use ExpressionKind::*;
     match &expression.kind {
         Call { .. } | CellMethodCall { .. } | BlockValue { .. } | IfValue { .. } => true,
@@ -301,12 +301,12 @@ fn may_replace_row(expression: &Expression) -> bool {
             receiver: value, ..
         }
         | Field { base: value, .. }
-        | CheckArrayLength { array: value, .. } => may_replace_row(value),
+        | CheckArrayLength { array: value, .. } => may_replace_array(value),
         CellArrayNew(values)
         | CellRecordNew(values)
         | Array(values)
         | Construct(values)
-        | Variant { values, .. } => values.iter().any(may_replace_row),
+        | Variant { values, .. } => values.iter().any(may_replace_array),
         CellArrayIndex {
             array: left,
             index: right,
@@ -321,9 +321,9 @@ fn may_replace_row(expression: &Expression) -> bool {
         }
         | CheckedBinary { left, right, .. }
         | Compare { left, right, .. }
-        | Logical { left, right, .. } => may_replace_row(left) || may_replace_row(right),
+        | Logical { left, right, .. } => may_replace_array(left) || may_replace_array(right),
         CellArraySlice { array, start, end } => {
-            may_replace_row(array) || may_replace_row(start) || may_replace_row(end)
+            may_replace_array(array) || may_replace_array(start) || may_replace_array(end)
         }
         Integer(_)
         | Text(_)
@@ -932,7 +932,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let path: Vec<_> = path.into_iter().collect();
         let snapshot = snapshot
             || path.iter().skip(1).any(|projection| match projection {
-                PathProjection::Index(index) => may_replace_row(index),
+                PathProjection::Index(index) => may_replace_array(index),
                 PathProjection::Field(_) => false,
             });
         let mut path = path.into_iter().peekable();
@@ -1029,7 +1029,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     ) {
         let array = self.load_owned_cell(local);
         let pointer = self.cell_pointer(&array);
-        let rhs_effect = may_replace_row(value);
+        let rhs_effect = may_replace_array(value);
         let projected = self.path_coordinates(&pointer, path, rhs_effect && !shared);
         let parent = &projected.parent;
         let index = projected.offsets.last().expect("checked nonempty path");
@@ -1237,29 +1237,28 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     path,
                     value,
                     dynamic_shape_depth,
-                    shared_row,
+                    shared_array,
                     span,
                 } => {
                     let root = self.load_owned_cell(*local);
                     let (pointer, granted) = self.cell_pointer_and_grant(&root);
-                    let indexed_row = matches!(path.last(), Some(CellProjection::Index(_)))
-                        && matches!(value.ty, Type::CellArray(..));
-                    let rhs_effect = may_replace_row(value);
+                    let array_target = matches!(value.ty, Type::CellArray(..));
+                    let rhs_effect = may_replace_array(value);
                     let projected = self.path_coordinates(
                         &pointer,
                         path.iter().map(path_projection),
-                        rhs_effect && !shared_row,
+                        rhs_effect && !shared_array,
                     );
                     let parent = &projected.parent;
                     let index = projected
                         .offsets
                         .last()
                         .expect("checked nonempty rebind path");
-                    if is_cell_map(&value.ty) && !indexed_row {
+                    if is_cell_map(&value.ty) && !array_target {
                         let valid = self.value(format!("xor i1 {granted}, true"));
                         self.guard(&valid, FailureKind::SharedAggregateRebind, *span);
                     }
-                    let selected = (indexed_row
+                    let selected = (array_target
                         || *dynamic_shape_depth != 0
                         || (rhs_effect && matches!(value.ty, Type::Cell(_))))
                     .then(|| self.pin_path_cell(parent, index));
@@ -1284,11 +1283,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                         );
                         emitter.store_cell(*local, &updated);
                     };
-                    if indexed_row || matches!(value.ty, Type::Cell(_)) {
+                    if array_target || matches!(value.ty, Type::Cell(_)) {
                         self.commit_update(
                             *local,
                             &root,
-                            *shared_row,
+                            *shared_array,
                             |emitter| {
                                 let old = selected
                                     .clone()

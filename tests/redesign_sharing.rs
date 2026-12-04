@@ -671,14 +671,112 @@ fn projected_call_checks_bounds_before_evaluating_arguments() {
 }
 
 #[test]
-fn shared_receiver_rejects_aggregate_rebinding_before_evaluating_rhs() {
+fn shared_array_field_replacement_preserves_aliases_and_escaped_cells() {
+    assert_output(
+        r#"
+        struct Data { $i32[2] items }
+        $Data data = .{items = [1, 2]};
+        $alias = data;
+        $items = data.items;
+        $element = items[0];
+        $window = items[0..2];
+        $source = [7, 8];
+        &data.items = source;
+        &source[0] += 1;
+        print(alias.items[0]);
+        print(items[1]);
+        &element += 2;
+        print(window[0]);
+        print(window[1]);
+        items[0] = 9;
+        source[0] = 10;
+        print(items[0]);
+        print(source[0]);
+        print(alias.items[0]);
+        data.items = [11, 12];
+        print(alias.items[1]);
+        data.items[0]
+        "#,
+        "8\n8\n3\n2\n9\n10\n8\n8\n11\n",
+    );
+}
+
+#[test]
+fn shared_receiver_replaces_nested_array_fields() {
+    assert_output(
+        r#"
+        struct Data { $i32[2][2] items }
+        struct Outer { $Data data }
+        impl Outer {
+            fn replace($i32[2][2] items) {
+                .data.items = items;
+                .data.items = .data.items;
+            }
+        }
+        $Data data = .{items = [[1, 2], [3, 4]]};
+        $Outer outer = .{data = data};
+        $alias = outer;
+        $items = data.items;
+        $old_row = items[0];
+        $source = [[7, 8], [9, 10]];
+        (&alias).replace(source);
+        &source[1][1] += 1;
+        print(outer.data.items[0][1]);
+        print(items[1][1]);
+        old_row[0]
+        "#,
+        "8\n11\n1\n",
+    );
+}
+
+#[test]
+fn shared_array_field_replacement_checks_fixed_and_runtime_shapes() {
+    for source in [
+        "struct Data { $i32[2] items }
+         $Data data = .{items = [1, 2]}; &data.items = [3];",
+        "struct Data { $i32[] items }
+         $Data data = .{items = [1, 2]}; &data.items = [3u32, 4u32];",
+    ] {
+        redesign_support::assert_error(source);
+    }
+    assert_failure(
+        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
+         struct Data { $i32[2] items }
+         $Data data = .{items = [1, 2]}; &data.items = prefix(data.items, 1);",
+        FailureKind::ArrayLength,
+    );
+    assert_failure(
+        "fn matrix($i32[] xs, $usize n) -> i32[][] { [xs[0..n]] }
+         struct Data { $i32[][] items }
+         $source = [1, 2, 3];
+         $Data data = .{items = matrix(source, 2)}; &data.items = matrix(source, 3);",
+        FailureKind::ArrayLength,
+    );
+}
+
+#[test]
+fn shared_array_field_replacement_rejects_a_cycle_in_recursive_data() {
     assert_failure(
         r#"
-        struct Data { $i32[2] samples, }
-        fn effect() { print(1); [7, 8] }
+        struct Tree { $Tree[] children }
+        $Tree leaf = .{children = []};
+        $Tree branch = .{children = [leaf]};
+        &branch.children = [branch];
+        "#,
+        FailureKind::CyclicRowRebind,
+    );
+}
+
+#[test]
+fn shared_receiver_rejects_record_rebinding_before_evaluating_rhs() {
+    assert_failure(
+        r#"
+        struct Item { $i32 value }
+        struct Data { $Item item }
+        fn effect() -> Item { print(1); .{value = 7} }
         impl Data {
-            fn init() { .{samples = [10, 20]} }
-            fn reset() { .samples = effect(); }
+            fn init() { .{item = .{value = 10}} }
+            fn reset() { .item = effect(); }
         }
         $data = Data::init();
         (&data).reset();
@@ -686,8 +784,8 @@ fn shared_receiver_rejects_aggregate_rebinding_before_evaluating_rhs() {
         FailureKind::SharedAggregateRebind,
     );
     redesign_support::assert_error(
-        "struct Data { $i32[2] samples, }
-         $Data data = .{samples = [10, 20]}; &data.samples = [7, 8];",
+        "struct Item { $i32 value } struct Data { $Item item }
+         $Item item = .{value = 10}; $Data data = .{item = item}; &data.item = item;",
     );
 }
 
