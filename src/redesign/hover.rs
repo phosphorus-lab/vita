@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 /// A resolved variable type and its half-open UTF-8 byte range in the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,10 +64,22 @@ fn without_module_prefix(name: &str) -> &str {
 fn source_type_name(ty: &Type) -> String {
     match ty {
         Type::Cell(scalar) => scalar.to_string(),
-        Type::CellArray(element, Some(length)) => {
-            format!("{}[{length}]", source_type_name(element))
+        Type::CellArray(..) => {
+            let mut dimensions = Vec::new();
+            let mut element = ty;
+            while let Type::CellArray(inner, length) = element {
+                dimensions.push(*length);
+                element = inner;
+            }
+            let mut name = source_type_name(element);
+            for length in dimensions {
+                match length {
+                    Some(length) => write!(name, "[{length}]").expect("writing to a String"),
+                    None => name.push_str("[]"),
+                }
+            }
+            name
         }
-        Type::CellArray(element, None) => format!("{}[]", source_type_name(element)),
         Type::CellRecord { name, .. } if name.starts_with("#closure") => "closure".into(),
         Type::CellRecord { name, .. } | Type::CellEnum { name, .. } => nominal_name(name),
         _ => ty.to_string(),
@@ -187,6 +200,26 @@ mod tests {
                 ("selected", "Case<i32[2]>"),
                 ("items", "i32[2]"),
                 ("items", "i32[2]"),
+            ]
+        );
+    }
+
+    #[test]
+    fn displays_rectangular_array_dimensions_in_source_order() {
+        let (checked, facts) =
+            facts("$grid = [[1, 2, 3], [4, 5, 6]]; $row = grid[1]; print(row[2]);");
+        checked.unwrap();
+        let facts: Vec<_> = facts
+            .iter()
+            .map(|(name, ty)| (*name, ty.as_str()))
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                ("grid", "i32[2][3]"),
+                ("row", "i32[3]"),
+                ("grid", "i32[2][3]"),
+                ("row", "i32[3]"),
             ]
         );
     }

@@ -1,7 +1,7 @@
 use crate::diagnostic::{FailureKind, Span};
 use crate::ir::{
     Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Program, Scalar,
-    Statement,
+    Statement, Type,
 };
 use std::cell::RefCell;
 use std::fmt;
@@ -9,7 +9,48 @@ use std::io::{self, BufRead};
 use std::rc::Rc;
 
 type Cell = Rc<RefCell<Value>>;
-type CellMap = Rc<Vec<Value>>;
+type CellMap = Rc<CellMapStorage>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellMapStorage {
+    Entries(Vec<Value>),
+    /// An empty axis has no first child from which to read the remaining extents.
+    EmptyArray {
+        inner_lengths: Box<[usize]>,
+    },
+}
+
+impl std::ops::Deref for CellMapStorage {
+    type Target = [Value];
+
+    fn deref(&self) -> &[Value] {
+        match self {
+            Self::Entries(entries) => entries,
+            Self::EmptyArray { .. } => &[],
+        }
+    }
+}
+
+impl CellMapStorage {
+    fn dimensions(&self) -> impl Iterator<Item = usize> {
+        let mut current = Some(self);
+        let mut trailing = [].iter();
+        std::iter::from_fn(move || {
+            let Some(map) = current.take() else {
+                return trailing.next().copied();
+            };
+            match map {
+                Self::EmptyArray { inner_lengths } => trailing = inner_lengths.iter(),
+                Self::Entries(entries) => {
+                    if let Some(Value::CellMap(child, _)) = entries.first() {
+                        current = Some(child.as_ref());
+                    }
+                }
+            }
+            Some(map.len())
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -448,6 +489,20 @@ impl Interpreter<'_, '_> {
                         });
                     }
                     let replacement = self.expression(value, locals)?;
+                    if matches!(selected, Value::CellMap(..))
+                        && matches!(path.last(), Some(CellProjection::Index(_)))
+                    {
+                        let mut target = &self.program.functions[self.current].locals[*local].ty;
+                        for projection in path {
+                            target = projection.projected_type(target);
+                        }
+                        check_array_shape(
+                            selected,
+                            &replacement,
+                            target.dynamic_shape_depth(),
+                            *span,
+                        )?;
+                    }
                     if granted {
                         let (Value::Cell(destination, _), Value::Cell(source, _)) =
                             (selected, replacement)
@@ -754,10 +809,10 @@ impl Interpreter<'_, '_> {
                     Err(message) => (1, Value::Text(Rc::from(message))),
                 };
                 Value::CellMap(
-                    Rc::new(vec![
+                    Rc::new(CellMapStorage::Entries(vec![
                         Value::Cell(Rc::new(RefCell::new(Value::Integer(tag))), false),
                         Value::Cell(Rc::new(RefCell::new(payload)), false),
-                    ]),
+                    ])),
                     false,
                 )
             }
@@ -795,14 +850,33 @@ impl Interpreter<'_, '_> {
                 _ => unreachable!("checked cell access operand"),
             },
             ExpressionKind::CellArrayNew(elements) | ExpressionKind::CellRecordNew(elements) => {
-                let cells = elements
-                    .iter()
-                    .map(|element| {
-                        self.expression(element, locals)
-                            .map(|value| value.with_grant(false))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Value::CellMap(Rc::new(cells), false)
+                let depth = match &expression.ty {
+                    Type::CellArray(element, _) => element.dynamic_shape_depth(),
+                    _ => 0,
+                };
+                let mut cells = Vec::with_capacity(elements.len());
+                for element in elements {
+                    let value = self.expression(element, locals)?.with_grant(false);
+                    if depth != 0
+                        && let Some(first) = cells.first()
+                    {
+                        check_array_shape(first, &value, depth, element.span)?;
+                    }
+                    cells.push(value);
+                }
+                let storage = if cells.is_empty() && matches!(expression.ty, Type::CellArray(..)) {
+                    CellMapStorage::EmptyArray {
+                        inner_lengths: expression
+                            .ty
+                            .array_dimensions()
+                            .skip(1)
+                            .map(Option::unwrap_or_default)
+                            .collect(),
+                    }
+                } else {
+                    CellMapStorage::Entries(cells)
+                };
+                Value::CellMap(Rc::new(storage), false)
             }
             ExpressionKind::CellRecordField { receiver, field } => {
                 let Value::CellMap(record, _) = self.expression(receiver, locals)? else {
@@ -810,12 +884,16 @@ impl Interpreter<'_, '_> {
                 };
                 record[*field].clone()
             }
-            ExpressionKind::CheckArrayLength { array, length } => {
+            ExpressionKind::CheckArrayLength {
+                array,
+                axis,
+                length,
+            } => {
                 let value = self.expression(array, locals)?;
-                let Value::CellMap(elements, _) = &value else {
+                let Value::CellMap(map, _) = &value else {
                     unreachable!("checked array length operand")
                 };
-                if elements.len() != *length {
+                if map.dimensions().nth(*axis) != Some(*length) {
                     return Err(RuntimeError::Failure {
                         kind: FailureKind::ArrayLength,
                         span,
@@ -846,7 +924,18 @@ impl Interpreter<'_, '_> {
                     kind: FailureKind::Bounds,
                     span,
                 })?;
-                Value::CellMap(Rc::new(slice.to_vec()), false)
+                let storage = if slice.is_empty() {
+                    CellMapStorage::EmptyArray {
+                        inner_lengths: array
+                            .dimensions()
+                            .take(expression.ty.array_dimensions().count())
+                            .skip(1)
+                            .collect(),
+                    }
+                } else {
+                    CellMapStorage::Entries(slice.to_vec())
+                };
+                Value::CellMap(Rc::new(storage), false)
             }
             ExpressionKind::BlockValue { block, value } => {
                 self.block_value(block, value, locals)?
@@ -1137,7 +1226,10 @@ fn mutable_leaf<'a>(map: &'a mut CellMap, indices: &[usize]) -> &'a mut Value {
     let (index, remaining) = indices
         .split_first()
         .expect("checked update path is nonempty");
-    let selected = &mut Rc::make_mut(map)[*index];
+    let CellMapStorage::Entries(entries) = Rc::make_mut(map) else {
+        unreachable!("checked write to empty array")
+    };
+    let selected = &mut entries[*index];
     if remaining.is_empty() {
         return selected;
     }
@@ -1145,6 +1237,25 @@ fn mutable_leaf<'a>(map: &'a mut CellMap, indices: &[usize]) -> &'a mut Value {
         unreachable!("checked intermediate projection")
     };
     mutable_leaf(nested, remaining)
+}
+
+// The operands are rectangular, so one branch determines their dimensions.
+fn check_array_shape(
+    left: &Value,
+    right: &Value,
+    depth: usize,
+    span: Span,
+) -> Result<(), RuntimeError> {
+    let (Value::CellMap(a, _), Value::CellMap(b, _)) = (left, right) else {
+        unreachable!("checked array shape operands")
+    };
+    if a.dimensions().take(depth).ne(b.dimensions().take(depth)) {
+        return Err(RuntimeError::Failure {
+            kind: FailureKind::ArrayLength,
+            span,
+        });
+    }
+    Ok(())
 }
 
 fn detach_path(map: &mut CellMap, indices: &[usize], result: Value) {

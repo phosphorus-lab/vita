@@ -234,7 +234,7 @@ impl Parser {
     }
 
     fn ty_inner(&mut self) -> Parsed<Type> {
-        let mut ty = if self.eat("(") {
+        let ty = if self.eat("(") {
             self.expect(")")?;
             Type::Unit
         } else {
@@ -246,10 +246,9 @@ impl Parser {
             };
             Type::Named { path, args }
         };
-        let mut dimensions = 0;
+        let mut dimensions = Vec::new();
         while self.eat("[") {
-            dimensions += 1;
-            self.check_limit(dimensions, "array type")?;
+            self.check_limit(dimensions.len() + 1, "array type")?;
             let len = if self.eat("]") {
                 None
             } else {
@@ -264,12 +263,15 @@ impl Parser {
                 self.expect("]")?;
                 Some(len)
             };
-            ty = Type::Array {
-                element: Box::new(ty),
-                len,
-            };
+            dimensions.push(len);
         }
-        Ok(ty)
+        Ok(dimensions
+            .into_iter()
+            .rev()
+            .fold(ty, |element, len| Type::Array {
+                element: Box::new(element),
+                len,
+            }))
     }
 
     fn block(&mut self) -> Parsed<Block> {
@@ -784,5 +786,26 @@ impl Parser {
 
     fn error(&self, message: impl Into<String>) -> ParseError {
         ParseError::new(self.span(), message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_array_dimension_is_outermost() {
+        let program = parse("fn shape($i32[2][3] grid) {}").unwrap();
+        let Item::Function(function) = &program.items[0] else {
+            panic!("expected a function");
+        };
+        let Some(Type::Array {
+            element,
+            len: Some(2),
+        }) = &function.params[0].ty
+        else {
+            panic!("expected an outer dimension of length 2");
+        };
+        assert!(matches!(**element, Type::Array { len: Some(3), .. }));
     }
 }

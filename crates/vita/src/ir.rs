@@ -126,6 +126,26 @@ pub enum Type {
 }
 
 impl Type {
+    pub fn array_dimensions(&self) -> impl Iterator<Item = Option<usize>> {
+        let mut ty = self;
+        std::iter::from_fn(move || {
+            let Self::CellArray(element, length) = ty else {
+                return None;
+            };
+            ty = element;
+            Some(*length)
+        })
+    }
+
+    /// Number of leading axes to visit when comparing shapes at run time.
+    pub fn dynamic_shape_depth(&self) -> usize {
+        self.array_dimensions()
+            .enumerate()
+            .filter_map(|(i, length)| length.is_none().then_some(i + 1))
+            .last()
+            .unwrap_or(0)
+    }
+
     pub fn is_result(&self) -> bool {
         matches!(self, Self::Enum { name, .. } if name.starts_with("Result<"))
     }
@@ -159,8 +179,22 @@ impl fmt::Display for Type {
             Self::CellRecord { name, .. } | Self::CellEnum { name, .. } => {
                 formatter.write_str(name)
             }
-            Self::CellArray(scalar, Some(length)) => write!(formatter, "{scalar}[{length}]"),
-            Self::CellArray(scalar, None) => write!(formatter, "{scalar}[]"),
+            Self::CellArray(..) => {
+                let mut dimensions = Vec::new();
+                let mut element = self;
+                while let Self::CellArray(inner, length) = element {
+                    dimensions.push(*length);
+                    element = inner;
+                }
+                write!(formatter, "{element}")?;
+                for length in dimensions {
+                    match length {
+                        Some(length) => write!(formatter, "[{length}]")?,
+                        None => formatter.write_str("[]")?,
+                    }
+                }
+                Ok(())
+            }
             Self::Cell(scalar) => write!(formatter, "cell<{scalar}>"),
             Self::Scalar(scalar) => write!(formatter, "{scalar}"),
             Self::Array(scalar, length) => write!(formatter, "[{scalar}; {length}]"),
@@ -353,6 +387,16 @@ pub enum CellProjection {
     Index(Box<Expression>),
 }
 
+impl CellProjection {
+    pub fn projected_type<'a>(&self, parent: &'a Type) -> &'a Type {
+        match (self, parent) {
+            (Self::Field(index), Type::CellRecord { fields, .. }) => &fields[*index].1,
+            (Self::Index(_), Type::CellArray(element, _)) => element,
+            _ => unreachable!("invalid projection in checked IR"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Arm {
     /// `None` is the wildcard arm.
@@ -398,6 +442,7 @@ pub enum ExpressionKind {
     CellArrayLength(Box<Expression>),
     CheckArrayLength {
         array: Box<Expression>,
+        axis: usize,
         length: usize,
     },
     CellArrayIndex {

@@ -838,6 +838,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         self.value(format!("load ptr, ptr {slot}"))
     }
 
+    fn check_array_shape(&mut self, left: &str, right: &str, depth: usize, span: Span) {
+        let valid = self.value(format!(
+            "call i1 @__vita_array_same_shape(ptr {left}, ptr {right}, i64 {depth})"
+        ));
+        self.guard(&valid, FailureKind::ArrayLength, span);
+    }
+
     // A retained root keeps its mapping stable while indices and RHS effects
     // execute. Resolve the final coordinate without materializing a packed cell.
     fn path_coordinates<'a>(
@@ -1082,6 +1089,17 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     }
                     let replacement = self.expression(value);
                     let new = self.cell_pointer(&replacement);
+                    if matches!(path.last(), Some(CellProjection::Index(_))) {
+                        let mut target = &self.function.locals[*local].ty;
+                        for projection in path {
+                            target = projection.projected_type(target);
+                        }
+                        let depth = target.dynamic_shape_depth();
+                        if depth != 0 {
+                            let old = self.array_cell(&parent, index);
+                            self.check_array_shape(&old, &new, depth, *span);
+                        }
+                    }
                     let store_replacement = |emitter: &mut Self| {
                         let updated =
                             emitter.detach_path(&pointer, &offsets, &mut |emitter, child| {
@@ -1618,13 +1636,41 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 {
                     return array;
                 }
-                let array = self.value(format!(
-                    "call ptr @__vita_array_new(i64 {})",
-                    elements.len()
-                ));
+                let array = if elements.is_empty()
+                    && let Type::CellArray(element, _) = &expression.ty
+                    && matches!(element.as_ref(), Type::CellArray(..))
+                {
+                    let extents = element.array_dimensions();
+                    let rank = element.array_dimensions().count();
+                    let empty = self.value(format!("call ptr @__vita_empty_array_new(i64 {rank})"));
+                    for (axis, extent) in extents.enumerate() {
+                        let slot = self.value(format!(
+                            "call ptr @__vita_empty_extent_at(ptr {empty}, i64 {axis})"
+                        ));
+                        self.line(format!("store i64 {}, ptr {slot}", extent.unwrap_or(0)));
+                    }
+                    empty
+                } else {
+                    self.value(format!(
+                        "call ptr @__vita_array_new(i64 {})",
+                        elements.len()
+                    ))
+                };
+                let depth = match &expression.ty {
+                    Type::CellArray(element, _) => element.dynamic_shape_depth(),
+                    _ => 0,
+                };
+                let mut first: Option<String> = None;
                 for (index, element) in elements.iter().enumerate() {
                     let result = self.expression(element);
                     let pointer = self.cell_pointer(&result);
+                    if depth != 0 {
+                        if let Some(first) = &first {
+                            self.check_array_shape(first, &pointer, depth, element.span);
+                        } else {
+                            first = Some(pointer.clone());
+                        }
+                    }
                     let slot = self.value(format!(
                         "call ptr @__vita_array_at(ptr {array}, i64 {index})"
                     ));
@@ -1647,11 +1693,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.release_reference(&pointer, &receiver.ty);
                 self.wrap_cell(&result)
             }
-            ExpressionKind::CheckArrayLength { array, length } => {
+            ExpressionKind::CheckArrayLength {
+                array,
+                axis,
+                length,
+            } => {
                 let value = self.expression(array);
                 let pointer = self.cell_pointer(&value);
-                let actual = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
-                let valid = self.value(format!("icmp eq i64 {actual}, {length}"));
+                let valid = self.value(format!(
+                    "call i1 @__vita_array_axis_length(ptr {pointer}, i64 {axis}, i64 {length})"
+                ));
                 self.guard(&valid, FailureKind::ArrayLength, expression.span);
                 value
             }
@@ -1682,8 +1733,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let valid_end = self.value(format!("icmp ule i64 {end}, {length}"));
                 let valid = self.value(format!("and i1 {valid_start}, {valid_end}"));
                 self.guard(&valid, FailureKind::Bounds, expression.span);
+                let rank = expression.ty.array_dimensions().skip(1).count();
                 let result = self.value(format!(
-                    "call ptr @__vita_array_slice(ptr {pointer}, i64 {start}, i64 {end})"
+                    "call ptr @__vita_array_slice(ptr {pointer}, i64 {start}, i64 {end}, i64 {rank})"
                 ));
                 self.release_reference(&pointer, &array.ty);
                 self.wrap_cell(&result)

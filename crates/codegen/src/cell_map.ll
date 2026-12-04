@@ -1,5 +1,6 @@
 ; A map owns a persistent tree of slot chunks. Branches reuse unchanged subtrees.
 %vita.map = type { i64, i64, ptr }
+%vita.empty.map = type { %vita.map, [0 x i64] }
 %vita.node = type { i64, i64, ptr, ptr, [0 x { ptr, i1 }] }
 
 define internal ptr @__vita_map_alloc(i64 %bytes) {
@@ -72,6 +73,25 @@ wrap:
   %node = phi ptr [ null, %entry ], [ %root, %create ]
   %map = call ptr @__vita_map_wrap(i64 %length, ptr %node)
   ret ptr %map
+}
+
+; Empty arrays have no child map to carry the remaining shape.
+define internal ptr @__vita_empty_array_new(i64 %trailing.rank) {
+entry:
+  %extra = mul i64 %trailing.rank, 8
+  %size = add i64 %extra, 24
+  %map = call ptr @__vita_map_alloc(i64 %size)
+  %size.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 1
+  %root.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
+  store i64 0, ptr %size.slot
+  store ptr null, ptr %root.slot
+  ret ptr %map
+}
+
+define internal ptr @__vita_empty_extent_at(ptr %map, i64 %index) {
+entry:
+  %slot = getelementptr inbounds %vita.empty.map, ptr %map, i32 0, i32 1, i64 %index
+  ret ptr %slot
 }
 
 define internal i64 @__vita_array_length(ptr %map) {
@@ -150,6 +170,81 @@ materialize:
 dense:
   %slot = call ptr @__vita_chunk_at(ptr %node, i64 %at)
   ret ptr %slot
+}
+
+; Rectangular operands need only one branch inspected at each dimension.
+define internal i1 @__vita_array_same_shape(ptr %left, ptr %right, i64 %depth) {
+entry:
+  br label %compare
+compare:
+  %a = phi ptr [ %left, %entry ], [ %a.child, %descend ]
+  %b = phi ptr [ %right, %entry ], [ %b.child, %descend ]
+  %remaining = phi i64 [ %depth, %entry ], [ %next, %descend ]
+  %a.length = call i64 @__vita_array_length(ptr %a)
+  %b.length = call i64 @__vita_array_length(ptr %b)
+  %same = icmp eq i64 %a.length, %b.length
+  br i1 %same, label %matched, label %mismatch
+matched:
+  %last = icmp eq i64 %remaining, 1
+  br i1 %last, label %success, label %inspect
+inspect:
+  %empty = icmp eq i64 %a.length, 0
+  %next = sub i64 %remaining, 1
+  br i1 %empty, label %compare.extent, label %descend
+descend:
+  %a.slot = call ptr @__vita_array_at(ptr %a, i64 0)
+  %b.slot = call ptr @__vita_array_at(ptr %b, i64 0)
+  %a.child = load ptr, ptr %a.slot
+  %b.child = load ptr, ptr %b.slot
+  br label %compare
+compare.extent:
+  %index = phi i64 [ 0, %inspect ], [ %following, %matched.extent ]
+  %a.extent.slot = call ptr @__vita_empty_extent_at(ptr %a, i64 %index)
+  %b.extent.slot = call ptr @__vita_empty_extent_at(ptr %b, i64 %index)
+  %a.extent = load i64, ptr %a.extent.slot
+  %b.extent = load i64, ptr %b.extent.slot
+  %same.extent = icmp eq i64 %a.extent, %b.extent
+  br i1 %same.extent, label %matched.extent, label %mismatch
+matched.extent:
+  %following = add i64 %index, 1
+  %done = icmp eq i64 %following, %next
+  br i1 %done, label %success, label %compare.extent
+success:
+  ret i1 true
+mismatch:
+  ret i1 false
+}
+
+define internal i1 @__vita_array_axis_length(ptr %map, i64 %axis, i64 %expected) {
+entry:
+  %actual = call i64 @__vita_array_extent(ptr %map, i64 %axis)
+  %same = icmp eq i64 %actual, %expected
+  ret i1 %same
+}
+
+define internal i64 @__vita_array_extent(ptr %map, i64 %axis) {
+entry:
+  br label %inspect
+inspect:
+  %current = phi ptr [ %map, %entry ], [ %child, %descend ]
+  %remaining = phi i64 [ %axis, %entry ], [ %next, %descend ]
+  %length = call i64 @__vita_array_length(ptr %current)
+  %at.axis = icmp eq i64 %remaining, 0
+  br i1 %at.axis, label %found, label %before.axis
+before.axis:
+  %empty = icmp eq i64 %length, 0
+  %next = sub i64 %remaining, 1
+  br i1 %empty, label %read.extent, label %descend
+descend:
+  %slot = call ptr @__vita_array_at(ptr %current, i64 0)
+  %child = load ptr, ptr %slot
+  br label %inspect
+found:
+  ret i64 %length
+read.extent:
+  %extent.slot = call ptr @__vita_empty_extent_at(ptr %current, i64 %next)
+  %extent = load i64, ptr %extent.slot
+  ret i64 %extent
 }
 
 define internal i32 @__vita_array_read_i32(ptr %map, i64 %index) {
@@ -320,22 +415,35 @@ split:
   ret ptr %joined
 }
 
-define internal ptr @__vita_array_slice(ptr %map, i64 %start, i64 %end) {
+define internal ptr @__vita_array_slice(ptr %map, i64 %start, i64 %end, i64 %trailing.rank) {
 entry:
   %length = sub i64 %end, %start
   %empty = icmp eq i64 %length, 0
-  br i1 %empty, label %wrap, label %slice
+  br i1 %empty, label %make.empty, label %slice
 slice:
   %slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
   %root = load ptr, ptr %slot
   %sliced = call ptr @__vita_node_slice(ptr %root, i64 %start, i64 %end)
-  br label %wrap
-wrap:
-  %node = phi ptr [ null, %entry ], [ %sliced, %slice ]
-  %result = call ptr @__vita_map_wrap(i64 %length, ptr %node)
+  %result = call ptr @__vita_map_wrap(i64 %length, ptr %sliced)
   ret ptr %result
+make.empty:
+  %result.empty = call ptr @__vita_empty_array_new(i64 %trailing.rank)
+  br label %test.extent
+test.extent:
+  %index = phi i64 [ 0, %make.empty ], [ %axis, %copy.extent ]
+  %done = icmp eq i64 %index, %trailing.rank
+  br i1 %done, label %return.empty, label %copy.extent
+copy.extent:
+  %axis = add i64 %index, 1
+  %extent = call i64 @__vita_array_extent(ptr %map, i64 %axis)
+  %extent.slot = call ptr @__vita_empty_extent_at(ptr %result.empty, i64 %index)
+  store i64 %extent, ptr %extent.slot
+  br label %test.extent
+return.empty:
+  ret ptr %result.empty
 }
 
+; A checked indexed write can only detach a nonempty map.
 define internal ptr @__vita_map_unique(ptr %map) {
 entry:
   %references = load i64, ptr %map
@@ -345,7 +453,7 @@ reuse:
   ret ptr %map
 detach:
   %length = call i64 @__vita_array_length(ptr %map)
-  %copy = call ptr @__vita_array_slice(ptr %map, i64 0, i64 %length)
+  %copy = call ptr @__vita_array_slice(ptr %map, i64 0, i64 %length, i64 0)
   call void @__vita_array_release(ptr %map)
   ret ptr %copy
 }

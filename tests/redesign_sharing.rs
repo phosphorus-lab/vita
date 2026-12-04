@@ -36,6 +36,148 @@ fn runtime_length_is_checked_when_rebinding_a_fixed_array() {
 }
 
 #[test]
+fn rectangular_array_literals_reject_unequal_rows_and_element_types() {
+    for source in [
+        "$matrix = [[1, 2], [3]];",
+        "$i32[][] matrix = [[1, 2], [3]];",
+        "$i32[][][] cube = [[[1, 2]], [[3]]];",
+        "$i32[3][2] matrix = [[1, 2, 3], [4, 5, 6]];",
+        "$matrix = [[1i32, 2i32], [3u32, 4u32]];",
+    ] {
+        redesign_support::assert_error(source);
+    }
+}
+
+#[test]
+fn rectangular_arrays_use_outermost_dimension_first_and_preserve_sharing() {
+    assert_output(
+        r#"
+        fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
+        $i32[2][3] fixed = [[1, 2, 3], [4, 5, 6]];
+        print(fixed.len());
+        print(fixed[1].len());
+        $row = prefix(fixed[0], 2);
+        $i32[][] matrix = [row, prefix(fixed[1], 2)];
+        $saved = matrix;
+        matrix[1] = prefix(fixed[0], 2);
+        &matrix[1][0] += 9;
+        print(fixed[0][0]);
+        print(matrix[0][0]);
+        print(saved[1][0]);
+        print(matrix[1][1]);
+        $i32[1][2][3] cube = [fixed];
+        print(cube.len());
+        print(cube[0].len());
+        print(cube[0][0].len());
+        matrix = [prefix(fixed[1], 3)];
+        print(matrix.len());
+        matrix[0].len()
+        "#,
+        "2\n3\n10\n10\n4\n2\n1\n2\n3\n1\n3\n",
+    );
+}
+
+#[test]
+fn rectangular_array_construction_checks_runtime_dimensions_recursively() {
+    for source in [
+        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
+         $a = [1, 2, 3];
+         $i32[][] matrix = [prefix(a, 2), prefix(a, 3)];",
+        "fn square($i32[] xs, $usize n) -> i32[][] { [xs[0..n], xs[0..n]] }
+         $a = [1, 2, 3];
+         $i32[][][] cube = [square(a, 2), square(a, 3)];",
+    ] {
+        assert_failure(source, FailureKind::ArrayLength);
+    }
+}
+
+#[test]
+fn ordinary_row_replacement_checks_the_existing_runtime_shape() {
+    assert_failure(
+        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
+         $a = [1, 2, 3];
+         $i32[][] matrix = [prefix(a, 2), prefix(a, 2)];
+         matrix[0] = prefix(a, 3);",
+        FailureKind::ArrayLength,
+    );
+}
+
+#[test]
+fn rectangular_array_narrowing_checks_fixed_inner_dimensions() {
+    let source = "fn matrix($i32[] xs, $usize n) -> i32[][] { [xs[0..n], xs[0..n]] }
+                  $a = [1, 2, 3];";
+    assert_output(
+        &format!("{source} $i32[2][3] fixed = matrix(a, 3); &fixed[1][2] += 1; a[2]"),
+        "4\n",
+    );
+    assert_failure(
+        &format!("{source} $i32[2][3] fixed = matrix(a, 2);"),
+        FailureKind::ArrayLength,
+    );
+}
+
+#[test]
+fn branch_results_keep_the_selected_inner_dimensions() {
+    for choice in [
+        "flag ? { [[1, 2]] }! { [[3]] }",
+        "flag => { true => [[1, 2]], false => [[3]] }",
+    ] {
+        let source = format!(
+            "fn choose($bool flag) -> i32[1][] {{ {choice} }}
+             $i32[1][1] fitted = choose(false); fitted[0][0]"
+        );
+        assert_output(&source, "3\n");
+        assert_failure(
+            &source.replace("choose(false)", "choose(true)"),
+            FailureKind::ArrayLength,
+        );
+    }
+}
+
+#[test]
+fn rectangular_arrays_accept_empty_axes() {
+    assert_output(
+        "$i32[2][0] rows = [[], []];
+         $i32[0][3] no_rows = [];
+         print(rows.len()); print(rows[1].len()); no_rows.len()",
+        "2\n0\n0\n",
+    );
+}
+
+#[test]
+fn empty_matrix_shapes_survive_slicing_and_dynamic_annotations() {
+    let source = "fn empty($i32[] xs, $usize n) -> i32[][] {
+                      $i32[][] matrix = [xs[0..n], xs[0..n]];
+                      matrix[1..1]
+                  }
+                  $a = [1, 2, 3];";
+    assert_output(
+        &format!(
+            "{source}
+             $i32[0][3] sliced = empty(a, 3);
+             $i32[][] erased = sliced;
+             $i32[0][3] narrowed = erased;
+             $i32[0][][] no_witness = [];
+             $i32[0][0][0] zeros = no_witness;
+             print(narrowed.len()); zeros.len()"
+        ),
+        "0\n0\n",
+    );
+    assert_failure(
+        &format!("{source} $i32[0][2] wrong = empty(a, 3);"),
+        FailureKind::ArrayLength,
+    );
+    assert_failure(
+        &format!("{source} $i32[][][] cube = [empty(a, 2), empty(a, 3)];"),
+        FailureKind::ArrayLength,
+    );
+    assert_failure(
+        "$i32[0][][] no_witness = []; $i32[0][0][3] wrong = no_witness;",
+        FailureKind::ArrayLength,
+    );
+}
+
+#[test]
 fn scalar_binding_and_call_sharing() {
     assert_output(
         r#"

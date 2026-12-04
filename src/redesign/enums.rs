@@ -1,6 +1,6 @@
 use super::{
     Checker, Tail, annotation, array_type, block_value, cell, empty_block, expression, integer,
-    number, origin, read, require_type, source_type, unconstrained, unit,
+    number, origin, read, require_type, return_abi, source_type, unconstrained, unit,
 };
 use super::{records::Records, scalars};
 use crate::diagnostic::{Diagnostic, Span};
@@ -659,9 +659,14 @@ impl Checker<'_, '_> {
                     ));
                 }
                 let (_, local) = result.get_or_insert_with(|| {
-                    let ty = source_type(&value.ty);
-                    let local = (ty != Type::Unit)
-                        .then(|| self.temporary(value.ty.clone(), true, "<match result>"));
+                    let ty = expected
+                        .as_ref()
+                        .filter(|ty| ty.dynamic_shape_depth() > 0)
+                        .cloned()
+                        .unwrap_or_else(|| source_type(&value.ty));
+                    let local = (ty != Type::Unit).then(|| {
+                        self.temporary(return_abi(ty.clone(), false), true, "<match result>")
+                    });
                     (ty, local)
                 });
                 block.statements.push(if let Some(local) = local {

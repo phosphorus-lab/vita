@@ -1065,7 +1065,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                         (then_block, then_value, else_block, else_value)
                     };
                 let ty = expected
-                    .filter(|ty| matches!(ty, Type::CellArray(_, None)))
+                    .filter(|ty| ty.dynamic_shape_depth() > 0)
                     .cloned()
                     .unwrap_or_else(|| then_value.ty.clone());
                 expression(
@@ -1315,7 +1315,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         expected: Option<&Type>,
         span: Span,
     ) -> Result<Expression, Diagnostic> {
-        let (element, mut sample) = match expected {
+        let (mut element, mut sample) = match expected {
             Some(Type::CellArray(element, _)) => (source_type(element), None),
             _ => {
                 let (index, sample) = elements
@@ -1330,22 +1330,34 @@ impl<'a, 'b> Checker<'a, 'b> {
                 (source_type(&lowered.ty), Some((index, lowered)))
             }
         };
-        let array = array_type(element.clone(), Some(elements.len()), span)?;
-        let values = elements
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let value = if sample
-                    .as_ref()
-                    .is_some_and(|(position, _)| *position == index)
-                {
-                    sample.take().unwrap().1
-                } else {
-                    self.expr(value, Some(&element))?
-                };
-                Ok(cell(value, false))
-            })
-            .collect::<Result<_, Diagnostic>>()?;
+        let mut values = Vec::with_capacity(elements.len());
+        for (index, value) in elements.iter().enumerate() {
+            let value = if sample
+                .as_ref()
+                .is_some_and(|(position, _)| *position == index)
+            {
+                let value = sample.take().unwrap().1;
+                let span = value.span;
+                expression_type(value, Some(&element), span)?
+            } else {
+                self.expr(value, Some(&element))?
+            };
+            if matches!(element, Type::CellArray(..)) {
+                // Keep fixed dimensions discovered in any row, including later rows.
+                element = value.ty.clone();
+            }
+            values.push(cell(value, false));
+        }
+        if matches!(element, Type::CellArray(..)) && values.iter().any(|v| v.ty != element) {
+            values = values
+                .into_iter()
+                .map(|row| {
+                    let span = row.span;
+                    expression_type(row, Some(&element), span)
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        let array = array_type(element, Some(elements.len()), span)?;
         Ok(expression(array, IrExpr::CellArrayNew(values), span))
     }
 
@@ -1934,22 +1946,29 @@ fn source_type(ty: &Type) -> Type {
 }
 
 fn expression_type(
-    lowered: Expression,
+    mut lowered: Expression,
     expected: Option<&Type>,
     span: Span,
 ) -> Result<Expression, Diagnostic> {
-    if let (Some(fixed @ Type::CellArray(element, Some(length))), Type::CellArray(actual, None)) =
-        (expected, &lowered.ty)
-        && element == actual
-    {
-        return Ok(expression(
-            fixed.clone(),
-            IrExpr::CheckArrayLength {
-                array: Box::new(lowered),
-                length: *length,
-            },
-            span,
-        ));
+    if let Some(expected @ Type::CellArray(..)) = expected {
+        if expected == &lowered.ty {
+            return Ok(lowered);
+        }
+        let mut checks = Vec::new();
+        let ty = merge_shape(expected, &lowered.ty, 0, &mut checks)
+            .ok_or_else(|| type_mismatch(expected, &lowered.ty, span))?;
+        for (axis, length) in checks {
+            lowered = expression(
+                ty.clone(),
+                IrExpr::CheckArrayLength {
+                    array: Box::new(lowered),
+                    axis,
+                    length,
+                },
+                span,
+            );
+        }
+        return Ok(lowered);
     }
     require_type(expected, &source_type(&lowered.ty), span)?;
     Ok(lowered)
@@ -1958,14 +1977,39 @@ fn expression_type(
 fn require_type(expected: Option<&Type>, actual: &Type, span: Span) -> Result<(), Diagnostic> {
     if let Some(expected) = expected
         && expected != actual
-        && !matches!((expected, actual), (Type::CellArray(a, None), Type::CellArray(b, _)) if a == b)
     {
-        return Err(Diagnostic::new(
-            span,
-            format!("expected {expected}, got {actual}"),
-        ));
+        let mut checks = Vec::new();
+        if merge_shape(expected, actual, 0, &mut checks).is_none() || !checks.is_empty() {
+            return Err(type_mismatch(expected, actual, span));
+        }
     }
     Ok(())
+}
+
+fn type_mismatch(expected: &Type, actual: &Type, span: Span) -> Diagnostic {
+    Diagnostic::new(span, format!("expected {expected}, got {actual}"))
+}
+
+/// Merge compatible dimensions and record which ones need a runtime witness.
+fn merge_shape(
+    expected: &Type,
+    actual: &Type,
+    axis: usize,
+    checks: &mut Vec<(usize, usize)>,
+) -> Option<Type> {
+    match (expected, actual) {
+        (Type::CellArray(left, wanted), Type::CellArray(right, found)) => {
+            match (wanted, found) {
+                (Some(a), Some(b)) if a != b => return None,
+                (Some(length), None) => checks.push((axis, *length)),
+                _ => (),
+            }
+            let element = merge_shape(left, right, axis + 1, checks)?;
+            Some(Type::CellArray(Box::new(element), wanted.or(*found)))
+        }
+        _ if expected == actual => Some(actual.clone()),
+        _ => None,
+    }
 }
 
 fn cell(value: Expression, shared: bool) -> Expression {
