@@ -241,6 +241,10 @@ In an array declaration, empty brackets take the length from the initializer. Th
 
 `$a = [10, 20, 30];` infers `i32[3]` because the elements default to `i32` and the literal contains three elements.
 
+Dimensions in a multidimensional array type are written outermost first. The declaration `$i32[2][3] a = [[10, 20, 30], [40, 50, 60]];` creates an array with two rows of three `i32` values. `a[1][2]` selects `60`. Every axis can have its own length, and every sibling subarray must have the same shape. This rule applies recursively, so two planes in a three-dimensional array must agree in both their row count and their row length. All leaf elements have the same type. A dimension can be zero, as in `$i32[2][0] a = [[], []];`.
+
+Empty brackets allow an axis to take its length from the value. For example, `$i32[][3]` accepts any row count and requires three elements per row. `$i32[][]` accepts any rectangular two-dimensional `i32` array. A whole-array rebind can change lengths on the axes declared with empty brackets. An ordinary assignment through an index that replaces a subarray must match the selected subarray's shape. A statically known mismatch is a compile error. A mismatch discovered while constructing a value or attempting an assignment is an array length failure. Successful assignments preserve the usual element sharing.
+
 An array element follows the same sharing rule as a record field. An ordinary write separates the selected element if it is shared. A write through `&` updates the current cell of that element, and every reference to that cell sees the update. Other elements keep their existing references.
 
 ```text
@@ -256,6 +260,8 @@ A slice such as `a[0..2]` initially shares the current cells of elements `0` and
 Both endpoints of `a[start..end]` have type `usize`. The range is valid when `start <= end <= len`, where `len` is the length of the view being sliced. Equal endpoints give an empty slice, including `a[len..len]`. A reversed range or an endpoint beyond the view's length is a bounds failure.
 
 For a three-element array, `a[1..1]` and `a[3..3]` are empty. The ranges `a[2..1]` and `a[1..4]` fail the bounds check. For an empty array, `a[0..0]` is valid.
+
+A slice changes the length of its outermost axis and preserves the lengths of all inner axes. An empty slice of a matrix with three columns therefore has shape `[0][3]`, including when three was determined at runtime. Assigning it to an `i32[][]` binding preserves that shape. Two zero-row matrices with different column counts have different shapes and cannot appear together as sibling planes in a rectangular array. A typed empty literal uses the inner dimensions specified by its type, and trailing `[]` dimensions default to zero when the literal provides no length for them.
 
 ### Logical indices and backing storage
 

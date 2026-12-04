@@ -73,13 +73,17 @@ cargo build --offline -p vita-cli
 
 An array binding declared with `$i32[]` takes its current length from the assigned value and can be rebound to another `i32` array of a different length. A binding declared with `$i32[3]` or inferred from a three-element array literal requires length three. When the source length is known only at runtime, Vita checks it before rebinding. A successful check preserves element sharing. A statically known length mismatch is a compile error.
 
+Multidimensional arrays are rectangular and have one element type. Dimensions are written outermost first, so `$i32[2][3] samples = [[1, 2, 3], [4, 5, 6]];` declares two rows of three integers. Each `[]` takes its length from the assigned value. Sibling subarrays must have the same shape, including their inner dimensions. Vita rejects statically known mismatches and checks runtime shapes when constructing arrays, assigning to fixed dimensions, or replacing a subarray. Whole-array assignment can change dimensions declared with `[]`. Ordinary replacement of a subarray must preserve its existing shape. Zero-length dimensions are allowed.
+
+An empty slice changes only the sliced axis. Taking zero rows from a matrix with three columns gives a shape of zero rows and three columns, even through an `i32[][]` annotation. In a typed empty literal, trailing `[]` dimensions default to zero when the literal provides no length for them.
+
 The example prints `20`, `25` and `65` on separate lines. It passes an array to a function, adjusts one reading, and matches a `Result<i32[], str>`. The caller can still read the original value at that index. Use `ir` to inspect Checked IR, `emit-llvm` for LLVM IR and `proofs` to see verified scalar allocation elision.
 
 | Area | Executable redesign behavior |
 | --- | --- |
 | Scalars and text | Signed 32/64/128-bit integers, unsigned 32/64-bit integers, `usize`, `f32`, `f64`, `f128`, `bool`, Unicode `char` and UTF-8 `str`. Numeric defaults are `i32`, `u32` and `f32`. Checked integer arithmetic and bounds checks survive native optimization. Floating arithmetic uses IEEE semantics. |
 | Sharing | Declarations share a logical cell. Rebinding changes the binding. An ordinary update detaches its written location, and a shared update through `&` reaches other aliases. Calls and returned references preserve these rules. |
-| Aggregates | Fixed-size and length-inferred arrays, checked runtime slices, element iteration, nested field/index updates, generic structs, `impl`, implicit receivers and constructors. Native slices reuse backing chunks. Constant `i32` arrays use packed data with sparse entries for materialized element references and detached writes. |
+| Aggregates | Fixed-size and length-inferred rectangular arrays, checked runtime slices, element iteration, nested field/index updates, generic structs, `impl`, implicit receivers and constructors. Native slices reuse backing chunks. Constant `i32` arrays use packed data with sparse entries for materialized element references and detached writes. |
 | Functions | Typed or inferred parameters, function specialization from argument types, trailing-expression returns and closures with pipe-delimited parameters. A closure can capture, escape its declaring function, and be passed to another function. |
 | Control flow | `?`/ `!?`/ `!` branches, conditional expressions, infinite and conditional loops, array iteration, `break`, `continue`, qualified enum patterns and literal patterns. A value-producing match must cover all inputs. |
 | Errors | `Result<D, E>` with `Result::Ok` and `Result::Err`. A function can handle a payload or return an error using `match`. |
