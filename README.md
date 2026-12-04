@@ -83,7 +83,7 @@ The example prints `20`, `25` and `65` on separate lines. It passes an array to 
 | --- | --- |
 | Scalars and text | Signed 32/64/128-bit integers, unsigned 32/64-bit integers, `usize`, `f32`, `f64`, `f128`, `bool`, Unicode `char` and UTF-8 `str`. Numeric defaults are `i32`, `u32` and `f32`. Checked integer arithmetic and bounds checks survive native optimization. Floating arithmetic uses IEEE semantics. |
 | Sharing | Declarations share a logical cell. Rebinding changes the binding. An ordinary update detaches its written location, and a shared update through `&` reaches other aliases. Calls and returned references preserve these rules. |
-| Aggregates | Fixed-size and length-inferred rectangular arrays, checked runtime slices, element iteration, nested field/index updates, generic structs, `impl`, implicit receivers and constructors. Native slices reuse backing chunks. Constant `i32` arrays use packed data with sparse entries for materialized element references and detached writes. |
+| Aggregates | Fixed-size and length-inferred rectangular arrays, checked runtime slices, element iteration, nested field/index updates, generic structs and enums, recursive data, `impl`, implicit receivers and constructors. Native slices reuse backing chunks. Constant `i32` arrays use packed data with sparse entries for materialized element references and detached writes. |
 | Functions | Typed or inferred parameters, function specialization from argument types, trailing-expression returns and closures with pipe-delimited parameters. A closure can capture, escape its declaring function, and be passed to another function. |
 | Control flow | `?`/ `!?`/ `!` branches, conditional expressions, infinite and conditional loops, array iteration, `break`, `continue`, qualified enum patterns and literal patterns. A value-producing match must cover all inputs. |
 | Errors | `Result<D, E>` with `Result::Ok` and `Result::Err`. A function can handle a payload or return an error using `match`. |
@@ -92,7 +92,7 @@ The example prints `20`, `25` and `65` on separate lines. It passes an array to 
 
 The hosted redesign target is x86-64 GNU/Linux. Building the compiler uses a C compiler and archiver for the interpreter’s binary128 operations and host stack query. Native builds use Clang, and native tests also use LLVM `opt`. Building is offline and requires no third-party Rust crates.
 
-Recursive type layouts, floating-point remainder and user-defined resource cleanup are outside this implementation. A generic enum constructor needs enough context to determine every type parameter. Shared assignment of an entire aggregate through a projection currently reports an error. Compiler nesting and specialization limits produce diagnostics. Logical indexing and slicing work on noncontiguous storage. Source syntax for a general logical pointer and a mutable native-buffer interface remain open in the language draft. The [implementation plan](docs/redesign-implementation.md) tracks the design milestones.
+Floating-point remainder and user-defined resource cleanup are outside this implementation. A generic enum constructor needs enough context to determine every type parameter. Shared assignment of an entire aggregate through a projection currently reports an error. Compiler nesting and specialization limits produce diagnostics. Logical indexing and slicing work on noncontiguous storage. Source syntax for a general logical pointer and a mutable native-buffer interface remain open in the language draft. The [implementation plan](docs/redesign-implementation.md) tracks the design milestones.
 
 ### Standard input and output
 
@@ -130,6 +130,23 @@ $Pair<str> names = .{ first = "Ada", second = "Lin" };
 ```
 
 Generic struct fields require type annotations. A constructor can infer type arguments from the values passed to it or from the expected result type. In `impl Pair<T>`, the header declares a fresh type parameter for that block. Parameters correspond to the struct’s slots by position, so `impl Pair<U>` also works. A same-named struct outside the block is shadowed in type-parameter uses. Concrete records follow the usual field-sharing rules.
+
+### Recursive data in `vitac`
+
+An enum payload or record field can refer to its own type or to another type in the same recursive group, including generic types. Every type in the group needs a way to construct a finite value. An enum variant can end the recursion, as can an empty array of children. Recursion that grows the type arguments at each step is rejected. Fields and payloads follow the usual cell-sharing rules.
+
+```vita
+enum List { End, Next(List) }
+
+fn length($List list) -> i32 {
+    list => {
+        List::End => 0,
+        List::Next($tail) => 1 + length(tail),
+    }
+}
+
+length(List::Next(List::Next(List::End)))  // 2
+```
 
 ### Recursive functions in `vitac`
 

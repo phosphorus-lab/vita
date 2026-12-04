@@ -100,6 +100,10 @@ $value = reading => {
 };
 ```
 
+### Recursive aggregates
+
+Records and enums can refer to themselves or each other through fields and payloads. A recursive type must admit a finite value. An enum with a terminating variant can represent a list, and a record with an array of children that can be empty can represent a tree. A cycle of mandatory fields or payloads with no finite base is rejected. Generic recursion must reach a finite set of concrete type instances. Fields and payloads use the ordinary sharing and update rules.
+
 ### Result
 
 `Result<D, E>` carries either a successful value of type `D` or an error of type `E`. Match patterns use the qualified `Enum::Variant` form even when the matched value's type is known.
