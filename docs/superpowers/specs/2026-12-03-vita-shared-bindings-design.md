@@ -1,0 +1,388 @@
+# Vita shared bindings
+
+**Status** Design decision for the next Vita language draft. The [README](../../../README.md) describes the implemented subset.
+
+## Intent
+
+For effortless efficiency, bindings can reuse an existing value. The programmer chooses whether a value update affects one binding or every binding that currently shares the value. The examples here cover local bindings in a single thread.
+
+## Approaches
+
+- **Independent values at declaration.** Each name has independent value semantics. Shared mutation would need a separate alias declaration. Small scalar copies are cheap.
+- **Ordinary shared writes.** A declaration from a name shares its storage and a plain write changes every alias. A reader needs to account for aliases even at ordinary writes.
+- **Share on binding and choose at the update.** The redesign adopts this approach. An ordinary update affects one binding. The `&` marker makes a shared update visible at the point where it can occur.
+
+## Fundamental primitive types
+
+The first version of the redesign has this primitive type set.
+
+| Group | Names |
+| --- | --- |
+| Signed integers | `i32`, `i64`, `i128` |
+| Unsigned integers | `usize`, `u32`, `u64` |
+| Floating-point numbers | `f32`, `f64`, `f128` |
+| Boolean values | `bool` |
+| Text | `char`, `str` |
+
+### String storage
+
+The compiler chooses the backing storage for the text bytes of a `str`. A string literal uses stack storage when the compiler can establish that its bytes stay unchanged through all aliases and that the chosen stack frame covers the last use of every reference. Other strings use heap storage.
+
+A string returned by reference needs backing storage that covers the caller's uses. The rule uses heap storage when the compiler cannot establish a suitable stack frame. At last use, the stack space becomes reusable or the heap allocation is freed.
+
+## Local declarations
+
+In `$name = expression;`, the compiler infers the binding's type from the initializer and the available type context.
+
+When the context leaves the numeric type open, an ordinary integer literal defaults to `i32`, a floating-point literal to `f32`, and an unsigned integer literal to `u32`. For example, `$n = 10;` infers `i32`, while `$i64 n = 10;` uses the declared `i64`.
+
+An explicit type follows `$`, then the declaration gives the binding name and initializer. `$i32 count = 10;` declares `count` as a signed 32-bit integer initialized to `10`.
+
+```text
+$i32 a = 5;
+$i32 b = a;
+b += 1; // a = 5, b = 6
+```
+
+A typed declaration uses the same sharing rules as the other binding examples. Here `b` starts by sharing the cell of `a` and detaches when written.
+
+## Conditionals
+
+A conditional expression places `?` after the condition. The selected block supplies the value of the expression.
+
+```text
+$grade = score >= 50 ? {
+    "pass"
+}! {
+    "fail"
+};
+```
+
+A conditional statement places `?` before the first condition. Each `!?` introduces another condition. Conditions are tested in order until one is true. The final `!` introduces the fallback block.
+
+```text
+? score >= 50 {
+    passed.add(1);
+}!? score >= 40 {
+    review.add(1);
+}! {
+    failed.add(1);
+}
+```
+
+## Match
+
+`value => { ... }` evaluates the value once and selects the first matching case in source order. Only that case runs. The wildcard `_` matches any remaining value.
+
+```text
+$score = grade => {
+    'A' => 90,
+    'B' => 80,
+    _   => 0,
+};
+```
+
+As an expression, the match yields the selected case's value and must cover every possible input. Cases for both `true` and `false` cover a `bool`. A standalone match runs the selected case for its effects.
+
+### Enum variants and payloads
+
+An enum variant can carry a value. In a match pattern, `$n` binds the variant's payload for use within that case. Matching both variants of `Reading` covers every possible value.
+
+```text
+enum Reading {
+    Ready(i32),
+    Pending,
+}
+
+$value = reading => {
+    Reading::Ready($n) => n,
+    Reading::Pending   => 0,
+};
+```
+
+### Result
+
+`Result<D, E>` carries either a successful value of type `D` or an error of type `E`. Match patterns use the qualified `Enum::Variant` form even when the matched value's type is known.
+
+```text
+enum Result<D, E> {
+    Ok(D),
+    Err(E),
+}
+
+parse_int(input) => {
+    Result::Ok($n)    => counter.add(n),
+    Result::Err($err) => report_error(err),
+}
+```
+
+Vita has no `try` keyword. A function can pass an error to its caller by returning the value of a match expression.
+
+```text
+fn parse_double($str input) {
+    parse_int(input) => {
+        Result::Ok($n)    => Result::Ok(n * 2),
+        Result::Err($err) => Result::Err(err),
+    }
+}
+```
+
+## Loops
+
+All three loop forms start with `*`. The header determines how the loop runs.
+
+| Form | Behavior |
+| --- | --- |
+| `* { ... }` | Repeat the block unconditionally. |
+| `* expression { ... }` | Evaluate the condition before each iteration. Run the block while the condition is true. |
+| `* statement { ... }` | The header specifies a `for` loop, as in the iteration binding below. |
+
+For example, `* n < 3 { n += 1; }` increments `n` while it is below three. The array example defines the behavior of the `$n:items` header. Which other statements may serve as loop headers is open.
+
+`* $n:items { ... }` visits the elements of an array in index order. Each iteration binds `n` to the current element and executes the block.
+
+```text
+$sum = 0;
+* $n:[10, 20, 30] {
+    sum += n;
+}
+```
+
+After the loop, `sum` is `60`.
+
+## Binding and update rules
+
+1. `$a = 5;` initializes a new binding. `$b = a;` joins `b` to the same logical cell as `a`. A later declaration from either name joins the cell that name refers to at that point.
+2. `b = c;` rebinds `b` to the logical cell that `c` currently refers to. The assignment reuses that cell and changes only the reference held by `b`.
+3. `b += 1;` updates only `b`. If the cell is shared, `b` leaves that cell and receives its own value. This applies symmetrically to every binding in the group.
+4. `&b += 1;` updates the cell that `b` currently refers to. Every binding to that cell sees the new value.
+5. Passing `&b` to a function, as in `increment(&b)`, gives its parameter shared-write access to the cell of `b`.
+
+An arithmetic update computes the checked result before changing a cell or moving a binding to another cell. Two independently declared values can be equal and still belong to different cells. In the shared-write examples, `&` grants access to a logical cell. The compiler chooses its physical representation.
+
+## Examples
+
+Each row starts with `$a = 5;` followed by `$b = a;`.
+
+| Further operations | `a` | `b` |
+| --- | ---: | ---: |
+| `b += 1;` | 5 | 6 |
+| `a += 1;` | 6 | 5 |
+| `&b += 1;` | 6 | 6 |
+| `b += 1;` then `&b += 1;` | 5 | 7 |
+
+After the same declarations, adding `$c = b;` and then running `&b += 1;` makes `a`, `b`, and `c` all read `6`. With independent declarations `$a = 5;` and `$b = 5;`, `&b += 1;` produces `a = 5` and `b = 6`.
+
+After `$a = 5;`, `$b = a;`, and `$c = 20;`, running `b = c;` and then `&b += 1;` gives `a = 5`, `b = 21`, and `c = 21`.
+
+## Methods with an implicit receiver
+
+A `struct` defines a data type that can be used on its own. An `impl` block adds functions and methods for that type. `Counter::init()` is called on the type, and `.{ ... }` constructs a fresh value of the enclosing type. An instance method receives the instance implicitly, and a leading dot accesses one of its fields. The parameter list contains only the explicit arguments.
+
+```text
+struct Counter {
+    $value,
+}
+
+impl Counter {
+    fn init() {
+        .{
+            value = 10,
+        }
+    }
+
+    fn get() {
+        .value
+    }
+
+    fn add($n) {
+        .value += n;
+    }
+}
+```
+
+For a generic struct, the impl header declares one type parameter per struct parameter in order. Given `struct Box<Item>`, a header of `impl Box<T>` binds `T` throughout the block, including method signatures and bodies. A struct named `T` in the surrounding module stays available outside that scope.
+
+In `b.get()`, `.value` reads the field on `b`. The receiver's access stays live through the call.
+
+## Field updates on shared records
+
+An ordinary write to a shared field creates separate storage for the new field value and changes the field reference for the receiver binding. Untouched shared fields keep their shared storage. If the bindings share a record's field mapping, the receiver needs its own mapping or an override for the updated field. The compiler can update a field in place when it can establish that the receiver is the only live way to access it.
+
+```text
+$counter = Counter::init();
+$other = counter;
+other.add(4);
+counter.get(); // 10
+other.get();   // 14
+```
+
+The write in `add` gives `other.value` its own storage. If both records also had a `limit` field, their references to `limit` would still point to the same field storage.
+
+### Shared writes through a receiver
+
+Shared receiver calls follow the same `&` rule as `&b += 1;`. For each write, the target is the current logical cell of the field selected by the method. Every live reference to that cell sees the update. If an earlier ordinary write gave the field a separate cell, the shared write reaches that cell.
+
+For a two-field `Counter`, start with `value = 10` and `limit = 20`, then create `$other = counter;`. In this example, `raise_limit(n)` adds to `.limit`, and the draft spelling `(&other).method()` denotes a call with shared-write permission. The rows show consecutive operations with both bindings available for inspection.
+
+| Operation | `counter.value` | `other.value` | `counter.limit` | `other.limit` |
+| --- | ---: | ---: | ---: | ---: |
+| `other.add(4);` | 10 | 14 | 20 | 20 |
+| `(&other).raise_limit(1);` | 10 | 14 | 21 | 21 |
+| `(&other).add(1);` | 10 | 15 | 21 | 21 |
+
+The first write gives `other.value` a new cell. The next write reaches the `limit` cell that both records still share. The final write reaches the separate `value` cell now held by `other`.
+
+## Fixed arrays and slices
+
+An array type such as `i32[3]` stores exactly three `i32` elements. Array indices have type `usize`. An index must be less than the array length. An out-of-range index is a bounds failure.
+
+In an array declaration, empty brackets take the length from the initializer. The element count must be known when the value is created and may be determined at runtime. For example, `$i32[] a = [10, 20, 30];` declares an array of length three. Given a runtime `usize` value `n` within the slice bounds, `$i32[] middle = a[0..n];` declares an array of length `n` that initially shares the selected element cells.
+
+`$a = [10, 20, 30];` infers `i32[3]` because the elements default to `i32` and the literal contains three elements.
+
+An array element follows the same sharing rule as a record field. An ordinary write separates the selected element if it is shared. A write through `&` updates the current cell of that element, and every reference to that cell sees the update. Other elements keep their existing references.
+
+```text
+$i32[3] a = [10, 20, 30];
+$i32[3] b = a;
+
+b[1] += 5;   // a[1] = 20, b[1] = 25
+&b[0] += 1;  // a[0] = 11, b[0] = 11
+```
+
+A slice such as `a[0..2]` initially shares the current cells of elements `0` and `1`. The range excludes its upper endpoint. A write through a slice uses the same ordinary and shared update rules as array indexing.
+
+Both endpoints of `a[start..end]` have type `usize`. The range is valid when `start <= end <= len`, where `len` is the length of the view being sliced. Equal endpoints give an empty slice, including `a[len..len]`. A reversed range or an endpoint beyond the view's length is a bounds failure.
+
+For a three-element array, `a[1..1]` and `a[3..3]` are empty. The ranges `a[2..1]` and `a[1..4]` fail the bounds check. For an empty array, `a[0..0]` is valid.
+
+### Logical indices and backing storage
+
+Each array or slice view presents a contiguous logical index range. The compiler chooses how to lay out or share the backing storage. The mapping can use a base address and element stride, with exceptions for detached elements. A single range rule can describe consecutive elements with a common stride. A provable contiguous layout can use direct addressing.
+
+Immediately after `b[1] += 5;` in the example above, `b` can use the original buffer as its base rule and one exception that maps index `1` to the new cell containing `25`.
+
+A logical pointer into an array or slice identifies its captured view and an index. Advancing the pointer changes the logical index within that view. Dereferencing resolves the index using the view's mapping and observes the same bounds rule as indexing. A pointer advanced from `b[0]` to `b[1]` in the example reads `25`.
+
+A native interface that requires a contiguous span needs consecutive addresses in logical index order. A read-only call can borrow an existing contiguous span or use a temporary buffer assembled in that order.
+
+## Logical storage for compound values
+
+A compound type defines its logical positions. A record selects a position by field name, while an array or slice selects by index. The compiler resolves each selection to its backing cell. It can use direct addressing or compact mapping rules where sharing changes the layout. Nested paths such as `b.samples[1]` compose field and index selections.
+
+### Nested writes
+
+An ordinary write through a nested path detaches the selected leaf cell when it is shared. The receiving binding then resolves that path to the new cell. The compiler can represent the change with a mapping override. Unchanged fields and elements keep sharing their existing cells.
+
+Suppose `a` and `b` initially share a record whose `samples` array contains `[10, 20, 30]`. The binding `$saved = b.samples;` captures the current array reference. The following operations run in sequence.
+
+| Operation | `a.samples[1]` | `b.samples[1]` | `saved[1]` |
+| --- | ---: | ---: | ---: |
+| `b.samples[1] += 5;` | 20 | 25 | 20 |
+| `&saved[1] += 1;` | 21 | 25 | 21 |
+
+The first write detaches the path through `b`. The second writes the cell that `saved[1]` and `a.samples[1]` still share.
+
+## Function arguments and returned references
+
+An ordinary argument such as `a` initializes a local parameter binding to the same cell. An ordinary write through that parameter uses the detach-on-write rule. An argument marked `&a` grants the callee shared-write access to that cell, as with shared receiver access.
+
+```text
+fn inc($x) {
+    x += 1;
+    x
+}
+
+$a = 5;
+$b = inc(a);  // a = 5, b = 6
+$c = inc(&a); // a = 6, c = 6
+```
+
+The callee can also explicitly write through `&x` when `x` is an ordinary parameter. This writes to the cell that `x` currently refers to. The caller sees the update if its binding still refers to that cell.
+
+```text
+fn bump($x) {
+    &x += 1;
+}
+
+$a = 5;
+bump(a);
+a; // 6
+```
+
+A function result passes the current reference to the caller. A getter that returns a field passes the current reference to that field. The return establishes the caller's access before the callee releases its bindings, so a returned cell stays live through later uses in the caller.
+
+```text
+$counter = Counter::init();
+$n = counter.get();
+&n += 1;
+counter.get(); // 11
+```
+
+In the same example, an ordinary `n += 1;` would detach `n` on write. If a later ordinary field update instead detaches `counter.value`, `n` still refers to the cell that the first `get()` returned.
+
+## Anonymous functions
+
+An anonymous function encloses its parameters in vertical bars and takes the following expression as its body. Calling the function evaluates that expression with the supplied arguments and returns its value.
+
+```text
+$double = |$i32 n| n * 2;
+$result = double(5); // 10
+```
+
+A function automatically captures the outer local bindings its body uses when the anonymous function is created. For example, in `$advance = |$i32 n| n + step;`, the captured binding initially shares the current cell of `step`. Rebinding the outer `step` leaves the captured binding on its original cell. A shared write through `&step` reaches the captured binding while both still share that cell.
+
+## Module visibility and imports
+
+A `fn` declaration is accessible within its module. `@fn` makes the function public to other modules. An `@fn` inside an `impl` makes that method public on an accessible type.
+
+```text
+#stdlib::io;
+#network::{http, https};
+```
+
+An import starts with `#` and uses `::` between path segments. `#stdlib::io;` binds the name `io` in the importing module. When the imported name is a module, its public items can be reached through that name, as in `io::print(...)`.
+
+A brace group imports several names from the same path. `#network::{http, https};` has the same effect as `#network::http;` followed by `#network::https;`.
+
+## Automatic free at last use
+
+During normal execution, Vita frees a value once, when the last live reference to its cell ends. A reference remains live while a later operation can use it to read or update the value, pass access to a call, or form another reference. A call keeps the access it receives live through its return. In `b = c;`, the source reference is the current one held by `c`, and subsequent uses of `b` apply to its new cell.
+
+Vita runs `free` as soon as the final use completes. A newly created value with no uses is freed immediately after its initializer completes successfully. If a branch decision rules out all remaining uses, `free` runs on the selected edge after the condition has finished evaluating.
+
+```text
+$a = create();
+$b = a;
+inspect(a);
+inspect(b);
+next();
+```
+
+Here `inspect` uses its argument for the duration of the call. Vita frees the shared value once after `inspect(b)` returns and before `next()` starts. In `$unused = create();`, with no later use of `unused`, Vita frees the value as soon as initialization completes.
+
+When a record's lifetime ends, its references to field storage end with it. Shared field storage follows the last-use rule across all records that still refer to it. A shared element follows the same rule across its arrays and slices. Any backing allocation must stay live while it holds storage for a field or element with a live reference.
+
+## Compiler responsibilities
+
+Logical cells describe which writes each binding sees. The compiler chooses the representation, including registers and stack slots, as long as it preserves those results. A local update can reuse storage when the compiler can establish that only the updated binding can observe the change. The first performance comparison should check the cost of tracking shared cells against ordinary scalar copies.
+
+Code generation preserves reference lifetimes and the ordering of any observable effects of `free`. For a scalar held in a register, `free` can be represented by the end of its live range.
+
+When implemented, the examples should agree in the Checked IR interpreter and in native builds at `-O0` and `-O2`.
+
+## Open decisions
+
+- How module paths map to source files and how imports handle name collisions.
+- Type annotation syntax for fields and parameters.
+- Call syntax for shared receivers, forwarding shared-write permissions, and the lifetime of those permissions.
+- Slice type syntax.
+- Logical pointer syntax and lifetime, and native address exposure for shared layouts.
+- Custom cleanup on `free`, ordering when several values reach `free` at the same point, and cleanup on recoverable errors or fatal failures.
+
+## Deferred numeric types
+
+Narrow integers and floats, `u128`, and the unsigned floating-point family are candidates for later revisions.
+
+The earlier unsigned floating-point design gave finite `uf32`, `uf64`, and `uf128` values a nonnegative domain. Its goal for `uf128` was the exponent range of `uf64` with more precision. For finite `uf64` subtraction, it selected `f64` for the nonnegative `f64` representation and `f128` for the representation with an extra fraction bit. Subtraction would convert both operands to the selected result type first. Concrete formats and their remaining arithmetic rules are deferred with these types.
