@@ -247,7 +247,11 @@ In an array declaration, empty brackets take the length from the initializer. Th
 
 Dimensions in a multidimensional array type are written outermost first. The declaration `$i32[2][3] a = [[10, 20, 30], [40, 50, 60]];` creates an array with two rows of three `i32` values. `a[1][2]` selects `60`. Every axis can have its own length, and every sibling subarray must have the same shape. This rule applies recursively, so two planes in a three-dimensional array must agree in both their row count and their row length. All leaf elements have the same type. A dimension can be zero, as in `$i32[2][0] a = [[], []];`.
 
-Empty brackets allow an axis to take its length from the value. For example, `$i32[][3]` accepts any row count and requires three elements per row. `$i32[][]` accepts any rectangular two-dimensional `i32` array. A whole-array rebind can change lengths on the axes declared with empty brackets. An ordinary assignment through an index that replaces a subarray must match the selected subarray's shape. A statically known mismatch is a compile error. A mismatch discovered while constructing a value or attempting an assignment is an array length failure. Successful assignments preserve the usual element sharing.
+Empty brackets allow an axis to take its length from the value. For example, `$i32[][3]` accepts any row count and requires three elements per row. `$i32[][]` accepts any rectangular two-dimensional `i32` array. A whole-array rebind can change lengths on the axes declared with empty brackets. Assignment through an index that replaces a subarray must match the selected subarray's shape. A statically known mismatch is a compile error. A mismatch discovered while constructing a value or attempting an assignment is an array length failure. Successful assignments preserve the usual element sharing.
+
+A shared assignment such as `&a[0] = source;` replaces the element mapping in the captured subarray cell. An indexed assignment through a parameter with shared-write access follows the same rule. The target and its bounds are resolved before the right-hand expression runs. Aliases of the subarray, including slices containing its cell, see the new mapping. References to former elements and slices within the subarray retain their selected cells. The destination and source share the replacement's element cells and use independent mappings for ordinary writes. Self-assignment leaves the mapping intact. An assignment that would make the destination cell reachable through its new contents fails before it changes the mapping.
+
+An ordinary assignment such as `a[0] = source;` changes the indexed location through the receiving binding. Existing aliases to the previously selected subarray keep that subarray.
 
 An array element follows the same sharing rule as a record field. An ordinary write separates the selected element if it is shared. A write through `&` updates the current cell of that element, and every reference to that cell sees the update. Other elements keep their existing references.
 
@@ -293,6 +297,8 @@ Suppose `a` and `b` initially share a record whose `samples` array contains `[10
 | `&saved[1] += 1;` | 21 | 25 | 21 |
 
 The first write detaches the path through `b`. The second writes the cell that `saved[1]` and `a.samples[1]` still share.
+
+An ordinary nested write captures the selected path before evaluating the right-hand side. A projected method call captures the receiver path before evaluating arguments. If evaluation replaces the contents of an ancestor subarray through shared assignment, an ordinary write or method writeback rebuilds its destination using the captured path. Other aliases to that subarray observe the shared replacement.
 
 ## Function arguments and returned references
 
