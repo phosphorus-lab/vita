@@ -143,6 +143,7 @@ fn children(expression: &Expression) -> Vec<&Expression> {
             receiver: value, ..
         }
         | ExpressionKind::CheckArrayLength { array: value, .. }
+        | ExpressionKind::UnwrapResult(value)
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
         | ExpressionKind::CellRead(value)
@@ -403,6 +404,7 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
             receiver: value, ..
         }
         | ExpressionKind::CheckArrayLength { array: value, .. }
+        | ExpressionKind::UnwrapResult(value)
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
         | ExpressionKind::CellRead(value)

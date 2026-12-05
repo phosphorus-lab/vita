@@ -412,6 +412,7 @@ fn may_replace_map(expression: &Expression) -> bool {
         CellNew(value)
         | CellRead(value)
         | CTextCall { value, .. }
+        | UnwrapResult(value)
         | CellArrayLength(value)
         | Length(value)
         | CheckedNegate(value)
@@ -998,6 +999,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let value = self.wrap_cell(pointer);
         let value = self.value(format!("insertvalue {{ ptr, i1 }} {value}, i1 {grant}, 1"));
         self.line(format!("store {{ ptr, i1 }} {value}, ptr %slot.{local}"));
+    }
+
+    fn map_field_cell(&mut self, map: &str, field: usize) -> String {
+        let slot = self.value(format!("call ptr @__vita_array_at(ptr {map}, i64 {field})"));
+        self.value(format!("load ptr, ptr {slot}"))
+    }
+
+    fn enum_tag(&mut self, map: &str) -> String {
+        let tag_cell = self.map_field_cell(map, 0);
+        self.read_cell_data(&tag_cell, 64)
     }
 
     fn read_cell_data(&mut self, pointer: &str, bits: u32) -> String {
@@ -1691,10 +1702,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let map = matches!(value.ty, Type::CellEnum { .. } | Type::CellNominal(_));
                 let (layout, slots, offsets, tag_type, tag) = if map {
                     let pointer = self.cell_pointer(&aggregate);
-                    let tag_slot =
-                        self.value(format!("call ptr @__vita_array_at(ptr {pointer}, i64 0)"));
-                    let tag_cell = self.value(format!("load ptr, ptr {tag_slot}"));
-                    let tag = self.read_cell_data(&tag_cell, 64);
+                    let tag = self.enum_tag(&pointer);
                     (pointer, Vec::new(), Vec::new(), "i64", tag)
                 } else {
                     let layout = ty(&value.ty);
@@ -1729,9 +1737,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     self.label(label);
                     if map {
                         if let [Some(local)] = arm.bindings.as_slice() {
-                            let field = self
-                                .value(format!("call ptr @__vita_array_at(ptr {layout}, i64 1)"));
-                            let field = self.value(format!("load ptr, ptr {field}"));
+                            let field = self.map_field_cell(&layout, 1);
                             self.line(format!("call void @__vita_cell_retain(ptr {field})"));
                             self.store_cell(*local, &field);
                         }
@@ -2290,10 +2296,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             ExpressionKind::CellRecordField { receiver, field } => {
                 let value = self.expression(receiver)?;
                 let pointer = self.cell_pointer(&value);
-                let slot = self.value(format!(
-                    "call ptr @__vita_array_at(ptr {pointer}, i64 {field})"
-                ));
-                let result = self.value(format!("load ptr, ptr {slot}"));
+                let result = self.map_field_cell(&pointer, *field);
                 self.line(format!("call void @__vita_cell_retain(ptr {result})"));
                 self.release_reference(&pointer, &receiver.ty);
                 self.wrap_cell(&result)
@@ -2310,6 +2313,17 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 ));
                 self.guard(&valid, FailureKind::ArrayLength, expression.span);
                 value
+            }
+            ExpressionKind::UnwrapResult(result) => {
+                let aggregate = self.expression(result)?;
+                let map = self.cell_pointer(&aggregate);
+                let tag = self.enum_tag(&map);
+                let ok = self.value(format!("icmp eq i64 {tag}, 0"));
+                self.guard(&ok, FailureKind::UnwrapErr, expression.span);
+                let payload = self.map_field_cell(&map, 1);
+                self.line(format!("call void @__vita_cell_retain(ptr {payload})"));
+                self.release_reference(&map, &result.ty);
+                self.wrap_cell(&payload)
             }
             ExpressionKind::CellArrayLength(array) => {
                 let value = self.expression(array)?;

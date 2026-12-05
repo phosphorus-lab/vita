@@ -1034,6 +1034,23 @@ impl Interpreter<'_, '_> {
                 }
                 value
             }
+            ExpressionKind::UnwrapResult(result) => {
+                let Value::CellMap(map, _) = self.expression(result, locals)? else {
+                    unreachable!("checked Result receiver")
+                };
+                let entries = map.borrow();
+                let Value::Cell(tag, _) = &entries[0] else {
+                    unreachable!("checked Result discriminator")
+                };
+                if tag.borrow().integer() != 0 {
+                    return Err(RuntimeError::Failure {
+                        kind: FailureKind::UnwrapErr,
+                        span,
+                    }
+                    .into());
+                }
+                entries[1].clone()
+            }
             ExpressionKind::CellArrayLength(array) => {
                 let Value::CellMap(array, _) = self.expression(array, locals)? else {
                     unreachable!("checked array length operand")

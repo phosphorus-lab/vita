@@ -314,6 +314,7 @@ impl Pass<'_> {
             | ExpressionKind::CTextCall { value: inner, .. }
             | ExpressionKind::CellRead(inner)
             | ExpressionKind::CheckArrayLength { array: inner, .. }
+            | ExpressionKind::UnwrapResult(inner)
             | ExpressionKind::CellArrayLength(inner)
             | ExpressionKind::CheckedNegate(inner)
             | ExpressionKind::Not(inner)

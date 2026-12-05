@@ -615,6 +615,8 @@ pub enum ExpressionKind {
         field: usize,
     },
     CellArrayLength(Box<Expression>),
+    /// Return the existing Ok payload cell, failing at the call site on Err.
+    UnwrapResult(Box<Expression>),
     CheckArrayLength {
         array: Box<Expression>,
         axis: usize,

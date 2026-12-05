@@ -48,11 +48,13 @@ pub enum FailureKind {
     InvalidUnicodeScalar,
     InvalidUtf8Slice,
     InvalidSearchOffset,
+    UnwrapErr,
 }
 
 impl FailureKind {
     pub fn message(self) -> &'static str {
         match self {
+            Self::UnwrapErr => "called Result.unwrap() on Err",
             Self::ClockRead => "cannot read clock",
             Self::ClockRange => "clock reading cannot fit in an i64",
             Self::InvalidAscii => "invalid ASCII byte",

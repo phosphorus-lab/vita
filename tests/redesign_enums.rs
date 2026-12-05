@@ -197,3 +197,31 @@ fn wide_scalar_matches_keep_flat_control_flow_and_evaluate_the_scrutinee_once() 
     source.push_str("_ => 1 / 0, }; print(value); count");
     assert_output(&source, "9\n1\n");
 }
+
+#[test]
+fn unwrap_returns_the_ok_payload_and_evaluates_the_receiver_once() {
+    assert_output(
+        r#"
+        fn parse_once(input: str, calls: i32) {
+            &calls += 1;
+            i32::parse(input)
+        }
+        $calls = 0;
+        print(parse_once("95", calls).unwrap());
+        print(calls);
+        $n = 7;
+        $result: Result<i32, bool> = Result::Ok(n);
+        $value = result.unwrap();
+        &value += 1;
+        print(n);
+        $array: Result<i32[], str> = Result::Ok([3, 4]);
+        print(array.unwrap()[1]);
+        $inner: Result<str, bool> = Result::Ok("hello");
+        $outer: Result<Result<str, bool>, i32> = Result::Ok(inner);
+        print(outer.unwrap().unwrap());
+        "#,
+        "95\n1\n8\n4\nhello\n",
+    );
+    assert_error(r#"i32::parse("7").unwrap(0)"#);
+    assert_error(r#"enum Other { Ok(i32), Err(str) } Other::Ok(3).unwrap()"#);
+}

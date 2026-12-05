@@ -1034,3 +1034,12 @@ fn signed_minimum_abs_fails_before_a_result_is_observable() {
         assert_failure(source, FailureKind::Overflow);
     }
 }
+
+#[test]
+fn unwrap_err_stops_at_the_call_site() {
+    assert_failure_after_output(
+        r#"print(1); print(i32::parse("oops").unwrap()); print(2);"#,
+        FailureKind::UnwrapErr,
+        "1\n",
+    );
+}

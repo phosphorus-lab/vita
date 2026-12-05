@@ -120,6 +120,8 @@ parse_int(input) => {
 }
 ```
 
+`result.unwrap()` evaluates the receiver once and returns the same payload binding as matching `Result::Ok(value)`. On `Result::Err` it stops execution with a checked failure at the call site.
+
 Vita has no `try` keyword. A function can pass an error to its caller by returning the value of a match expression.
 
 An explicit `return` inside a block, conditional expression or match arm exits the current function, method or closure. Its operand must match that function's result type. Only arms that reach the end of the expression must agree on the expression's type. For example, in `$n = ready ? { 4 }! { return "unavailable"; };` the binding receives an integer on the first path, and the function returns a string immediately on the second. Already evaluated effects are preserved and pending operands and assignments are skipped.

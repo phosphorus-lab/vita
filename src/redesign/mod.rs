@@ -1551,6 +1551,47 @@ impl<'a, 'b> Checker<'a, 'b> {
                     }
                     Self::method_receiver(value, shared)
                 };
+                if name == "unwrap"
+                    && let Type::CellEnum {
+                        name: enum_name,
+                        variants,
+                    } = &resolved.ty
+                    && enum_name.starts_with("Result<")
+                {
+                    let span = self
+                        .compiler
+                        .locations
+                        .span(callee.span.end.saturating_sub(name.len()));
+                    if shared || !arguments.is_empty() {
+                        return Err(Diagnostic::new(
+                            span,
+                            "Result.unwrap() takes no arguments and needs no shared access",
+                        ));
+                    }
+                    let [(ok, Some(payload)), (err, Some(_))] = variants.as_slice() else {
+                        return Err(Diagnostic::new(
+                            span,
+                            "unwrap requires Result with Ok(T) and Err(E) variants",
+                        ));
+                    };
+                    if ok != "Ok" || err != "Err" {
+                        return Err(Diagnostic::new(
+                            span,
+                            "unwrap requires Result with Ok(T) followed by Err(E)",
+                        ));
+                    }
+                    let payload = self
+                        .compiler
+                        .records
+                        .expand_edge(payload)
+                        .unwrap_or_else(|| payload.clone());
+                    let result = self.read_receiver(resolved, span);
+                    return Ok(expression(
+                        return_abi(payload, false),
+                        IrExpr::UnwrapResult(Box::new(result)),
+                        span,
+                    ));
+                }
                 if let Type::Scalar(scalar) | Type::Cell(scalar) = resolved.ty {
                     return self.primitive_method(resolved, scalar, name, arguments, span);
                 }
@@ -2226,6 +2267,7 @@ fn expression_terminates(value: &Expression) -> bool {
         | IrExpr::CellNew(value)
         | IrExpr::CellRead(value)
         | IrExpr::CTextCall { value, .. }
+        | IrExpr::UnwrapResult(value)
         | IrExpr::CellArrayLength(value)
         | IrExpr::CheckArrayLength { array: value, .. }
         | IrExpr::CellRecordField {

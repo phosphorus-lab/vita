@@ -416,6 +416,7 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
             receiver: value, ..
         }
         | ExpressionKind::CheckArrayLength { array: value, .. }
+        | ExpressionKind::UnwrapResult(value)
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
         | ExpressionKind::CellRead(value)

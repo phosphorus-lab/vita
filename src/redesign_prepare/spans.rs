@@ -157,6 +157,7 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
             receiver: value, ..
         }
         | ExpressionKind::CheckArrayLength { array: value, .. }
+        | ExpressionKind::UnwrapResult(value)
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
         | ExpressionKind::CellRead(value)
