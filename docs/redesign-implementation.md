@@ -32,6 +32,10 @@ On x86-64 GNU/Linux, linking the emitted module with wrappers on `malloc` and `f
 
 The array layout tests check that constant `i32` arrays emit packed data and direct indexed loads, and exercise escaped element references and ordinary and shared writes through overlapping slices against the reference interpreter.
 
+For local literal arrays of `i32` and `usize`, native codegen audits index operations and element identity before choosing a stack allocation. It keeps full-width arithmetic and can store each element in one byte when every possible store is a literal between 0 and 255. The combined dense storage budget is 64 KiB in the entry function and 1 KiB per callable frame. Escaped arrays and accesses that depend on preserving a snapshot use the managed representation.
+
+A count of elements equal or unequal to a literal can use a vectorizable loop when the end is in bounds and the counter has enough room for every possible match. The checked loop handles any other range and preserves which source operation fails first.
+
 ### Native packed array sharing
 
 Build the compiler and run the benchmark from the repository root. The harness uses Python 3, Clang and a GNU-compatible linker on x86-64 Linux.

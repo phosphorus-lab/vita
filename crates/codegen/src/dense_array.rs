@@ -1,0 +1,442 @@
+//! Dense storage for frame-local integer arrays whose element cells are never exposed.
+
+use super::PACKED_I32;
+use std::collections::BTreeMap;
+use vita_core::ir::{
+    Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Scalar, Statement,
+    Type,
+};
+
+const ENTRY_STACK_BUDGET: usize = 64 * 1024;
+const CALLABLE_STACK_BUDGET: usize = 1024;
+
+pub(super) struct DenseArray {
+    pub(super) scalar: Scalar,
+    pub(super) values: Vec<i128>,
+    byte_sized: bool,
+}
+
+impl DenseArray {
+    pub(super) fn storage_bits(&self) -> u32 {
+        if self.byte_sized {
+            8
+        } else {
+            self.scalar.bits()
+        }
+    }
+}
+
+pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usize, DenseArray> {
+    let mut arrays = BTreeMap::new();
+    let mut initializers = BTreeMap::new();
+    // The language prevents calls back into the entry function. A callable
+    // function, including a worker, can be entered recursively.
+    let budget = if is_entry {
+        ENTRY_STACK_BUDGET
+    } else {
+        CALLABLE_STACK_BUDGET
+    };
+    // Only a top-level literal initialization can introduce a candidate. Any
+    // later whole-array assignment, even another literal, rejects the slot.
+    for (ordinal, statement) in function.body.statements.iter().enumerate() {
+        let Statement::Initialize { local, value } = statement else {
+            continue;
+        };
+        if arrays.contains_key(local)
+            || function.parameters.contains(local)
+            || function.locals[*local].drop.is_some()
+        {
+            continue;
+        }
+        let Type::CellArray(element, _) = &function.locals[*local].ty else {
+            continue;
+        };
+        let Type::Cell(scalar @ (PACKED_I32 | Scalar::Usize)) = **element else {
+            continue;
+        };
+        let value = match &value.kind {
+            ExpressionKind::CellAccess {
+                cell,
+                shared: false,
+            } => cell,
+            _ => value,
+        };
+        let ExpressionKind::CellArrayNew(elements) = &value.kind else {
+            continue;
+        };
+        if elements.is_empty() || elements.len() > budget {
+            continue;
+        }
+        let values = elements.iter().map(|element| literal(element, scalar));
+        if let Some(values) = values.collect::<Option<Vec<_>>>() {
+            let byte_sized = values.iter().all(|&value| is_byte(value));
+            arrays.insert(
+                *local,
+                DenseArray {
+                    scalar,
+                    values,
+                    byte_sized,
+                },
+            );
+            initializers.insert(*local, ordinal);
+        }
+    }
+    if !arrays.is_empty() {
+        let mut audit = Audit {
+            arrays,
+            captures: Vec::new(),
+        };
+        for (ordinal, statement) in function.body.statements.iter().enumerate() {
+            if let Statement::Initialize { local, .. } = statement
+                && initializers.get(local) == Some(&ordinal)
+            {
+                continue;
+            }
+            audit.statement(statement);
+        }
+        // Select in slot order. Use physical width after the write audit:
+        // no later phase can enlarge the chosen representation.
+        let mut remaining = budget;
+        audit.arrays.retain(|_, array| {
+            let bytes = array.values.len() * (array.storage_bits() as usize / 8);
+            if bytes > remaining {
+                return false;
+            }
+            remaining -= bytes;
+            true
+        });
+        return audit.arrays;
+    }
+    arrays
+}
+
+pub(super) fn fresh_element(expression: &Expression) -> Option<&Expression> {
+    if let Type::Cell(scalar @ (PACKED_I32 | Scalar::Usize)) = expression.ty
+        && let ExpressionKind::CellNew(value) = &expression.kind
+        && value.ty == Type::Scalar(scalar)
+    {
+        return Some(value);
+    }
+    None
+}
+
+pub(super) fn byte_literal(expression: &Expression) -> bool {
+    matches!(expression.kind, ExpressionKind::Integer(value) if is_byte(value))
+}
+
+fn is_byte(value: i128) -> bool {
+    (0..=255).contains(&value)
+}
+
+fn literal(expression: &Expression, scalar: Scalar) -> Option<i128> {
+    let value = fresh_element(expression)?;
+    if value.ty == Type::Scalar(scalar)
+        && let ExpressionKind::Integer(value) = value.kind
+    {
+        return Some(value);
+    }
+    None
+}
+
+pub(super) fn direct_read(cell: &Expression) -> Option<(usize, &Expression, &Expression)> {
+    let ExpressionKind::CellArrayIndex { array, index } = &cell.kind else {
+        return None;
+    };
+    if matches!(cell.ty, Type::Cell(PACKED_I32 | Scalar::Usize))
+        && let Some(local) = direct_local(array)
+    {
+        return Some((local, array, index));
+    }
+    None
+}
+
+// A last-use annotation releases the slot after acquiring its value.
+fn direct_local(array: &Expression) -> Option<usize> {
+    match &array.kind {
+        ExpressionKind::Local(local) => Some(*local),
+        ExpressionKind::ReleaseCells { value, .. } => direct_local(value),
+        _ => None,
+    }
+}
+
+struct Audit {
+    arrays: BTreeMap<usize, DenseArray>,
+    captures: Vec<usize>,
+}
+
+impl Audit {
+    fn reject(&mut self, local: usize) {
+        self.arrays.remove(&local);
+    }
+
+    // A candidate starts narrow only if its complete literal fits. Such an
+    // array stays narrow only when every write in the function is a byte
+    // literal. Checked arithmetic on loaded elements still uses their type.
+    fn write(&mut self, local: usize, value: &Expression, compound: bool) {
+        if self.captures.contains(&local) {
+            self.reject(local);
+        }
+        if let Some(array) = self.arrays.get_mut(&local)
+            && (compound || !byte_literal(value))
+        {
+            array.byte_sized = false;
+        }
+    }
+
+    // Managed indexed access captures the original base before evaluating
+    // operands. A write to that same local inside an operand can detach its
+    // live map or selected cell from the captured one.
+    fn captured(&mut self, local: usize, visit: impl FnOnce(&mut Self)) {
+        self.captures.push(local);
+        visit(self);
+        self.captures.pop();
+    }
+
+    fn block(&mut self, block: &Block) {
+        for statement in &block.statements {
+            self.statement(statement);
+        }
+    }
+
+    fn path(&mut self, path: &[CellProjection]) {
+        for projection in path {
+            if let CellProjection::Index(index) = projection {
+                self.expression(index);
+            }
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement) {
+        match statement {
+            Statement::Initialize { local, value }
+            | Statement::Assign { local, value }
+            | Statement::CellUpdate { local, value, .. }
+            | Statement::SetField { local, value, .. } => {
+                self.reject(*local);
+                self.expression(value);
+            }
+            Statement::CellArrayUpdate {
+                local,
+                index,
+                value,
+                compound,
+                ..
+            } => {
+                self.write(*local, value, compound.is_some());
+                self.captured(*local, |audit| {
+                    audit.expression(index);
+                    audit.expression(value);
+                });
+            }
+            Statement::CellPathUpdate {
+                local,
+                path,
+                value,
+                compound,
+                ..
+            } => {
+                if matches!(path.as_slice(), [CellProjection::Index(_)]) {
+                    self.write(*local, value, compound.is_some());
+                } else {
+                    self.reject(*local);
+                }
+                self.captured(*local, |audit| {
+                    audit.path(path);
+                    audit.expression(value);
+                });
+            }
+            Statement::CellPathRebind {
+                local,
+                path,
+                value,
+                shared,
+                ..
+            } => {
+                // Binding an already-existing cell into an array makes its
+                // identity observable through the original owner.
+                if !*shared
+                    && matches!(path.as_slice(), [CellProjection::Index(_)])
+                    && let Some(payload) = fresh_element(value)
+                {
+                    self.write(*local, payload, false);
+                } else {
+                    self.reject(*local);
+                }
+                self.captured(*local, |audit| {
+                    audit.path(path);
+                    audit.expression(value);
+                });
+            }
+            Statement::Store {
+                slice,
+                index,
+                value,
+                ..
+            } => {
+                self.expression(slice);
+                self.expression(index);
+                self.expression(value);
+            }
+            Statement::Return(value)
+            | Statement::Evaluate(value)
+            | Statement::Print { value, .. } => {
+                self.expression(value);
+            }
+            Statement::Match { value, arms } => {
+                self.expression(value);
+                for arm in arms {
+                    for local in arm.bindings.iter().flatten() {
+                        self.reject(*local);
+                    }
+                    self.block(&arm.body);
+                }
+            }
+            Statement::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                self.expression(condition);
+                self.block(then_block);
+                self.block(else_block);
+            }
+            Statement::For {
+                index,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.reject(*index);
+                self.expression(start);
+                self.expression(end);
+                self.block(body);
+            }
+            Statement::While {
+                condition, body, ..
+            } => {
+                self.expression(condition);
+                self.block(body);
+            }
+            Statement::Loop { body, .. } | Statement::Block(body) => self.block(body),
+            Statement::Drop(local) => self.reject(*local),
+            Statement::ReleaseCell(_) | Statement::Break | Statement::Continue => {}
+        }
+    }
+
+    fn read(&mut self, cell: &Expression) {
+        if let Some((local, _, index)) = direct_read(cell) {
+            self.captured(local, |audit| audit.expression(index));
+        } else if let ExpressionKind::ReleaseCells { value, .. } = &cell.kind {
+            self.read(value);
+        } else {
+            self.expression(cell);
+        }
+    }
+
+    fn expression(&mut self, expression: &Expression) {
+        use ExpressionKind::*;
+        match &expression.kind {
+            Local(local)
+            | Move(local)
+            | SharedSlice(local)
+            | MutableSlice(local)
+            | IncrementProven(local) => {
+                self.reject(*local);
+            }
+            CellRead(cell) if matches!(expression.ty, Type::Scalar(PACKED_I32 | Scalar::Usize)) => {
+                self.read(cell)
+            }
+            Parallel { args, .. }
+            | Storage { args, .. }
+            | Primitive { args, .. }
+            | Sync { args }
+            | Time { args, .. }
+            | CellArrayNew(args)
+            | CellRecordNew(args)
+            | Array(args)
+            | Construct(args)
+            | Variant { values: args, .. }
+            | Call {
+                arguments: args, ..
+            } => {
+                for arg in args {
+                    self.expression(arg);
+                }
+            }
+            CTextCall { value, .. }
+            | CellNew(value)
+            | ReleaseCells { value, .. }
+            | CellRead(value)
+            | CellRecordField {
+                receiver: value, ..
+            }
+            | CellArrayLength(value)
+            | UnwrapResult(value)
+            | CheckArrayLength { array: value, .. }
+            | CellAccess { cell: value, .. }
+            | Field { base: value, .. }
+            | Try(value, _)
+            | Length(value)
+            | CheckedNegate(value)
+            | Not(value) => self.expression(value),
+            CellArrayIndex {
+                array: left,
+                index: right,
+            }
+            | IndexChecked {
+                slice: left,
+                index: right,
+            }
+            | IndexProven {
+                slice: left,
+                index: right,
+            }
+            | CheckedBinary { left, right, .. }
+            | Compare { left, right, .. }
+            | Logical { left, right, .. } => {
+                self.expression(left);
+                self.expression(right);
+            }
+            CellArraySlice { array, start, end } => {
+                self.expression(array);
+                self.expression(start);
+                self.expression(end);
+            }
+            BlockValue { block, value } => {
+                self.block(block);
+                self.expression(value);
+            }
+            IfValue {
+                condition,
+                then_block,
+                then_value,
+                else_block,
+                else_value,
+            } => {
+                self.expression(condition);
+                self.block(then_block);
+                self.expression(then_value);
+                self.block(else_block);
+                self.expression(else_value);
+            }
+            CellMethodCall {
+                receiver,
+                arguments,
+                ..
+            } => {
+                match receiver {
+                    CellReceiver::Place { local, path } => {
+                        self.reject(*local);
+                        self.path(path);
+                    }
+                    CellReceiver::Value(value) => self.expression(value),
+                }
+                for arg in arguments {
+                    self.expression(arg);
+                }
+            }
+            Integer(_) | Text(_) | ThreadCount | ReadInput { .. } | Boolean(_) | Unit => {}
+        }
+    }
+}

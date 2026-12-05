@@ -2,6 +2,8 @@ pub mod bootstrap;
 mod bootstrap_sync;
 pub use bootstrap_sync::interpreter_ir as sync_interpreter_ir;
 mod buffer;
+mod dense_array;
+mod dense_count;
 pub mod process;
 pub use buffer::ffi_object_ir;
 mod host;
@@ -218,7 +220,10 @@ fn emit_module(
     };
     let mut bodies = String::new();
     for index in indices {
-        let emitter = Emitter::new(program, &program.functions[index], &mut globals, symbols);
+        let function = &program.functions[index];
+        let mut emitter = Emitter::new(program, function, &mut globals, symbols);
+        emitter.dense_arrays =
+            dense_array::frame_arrays(function, has_entry && index == program.entry);
         bodies.push_str(&emitter.function(index, unit.is_some()));
     }
     if has_entry {
@@ -641,6 +646,7 @@ struct Emitter<'program, 'globals> {
     loops: Vec<(String, String, usize)>,
     temporaries: Vec<Temporary>,
     primitive_slots: Vec<String>,
+    dense_arrays: BTreeMap<usize, dense_array::DenseArray>,
     cell_scopes: Vec<Vec<usize>>,
     text_slots: Vec<String>,
     text_stack_bytes: usize,
@@ -667,6 +673,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             loops: Vec::new(),
             temporaries: Vec::new(),
             primitive_slots: Vec::new(),
+            dense_arrays: BTreeMap::new(),
             cell_scopes: Vec::new(),
             text_slots: Vec::new(),
             text_stack_bytes: 0,
@@ -759,6 +766,15 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         self.label("entry");
         let text_entry = self.output.len();
         for (local, info) in self.function.locals.iter().enumerate() {
+            if let Some(array) = self.dense_arrays.get(&local) {
+                let bits = array.storage_bits();
+                let length = array.values.len();
+                self.line(format!(
+                    "%slot.{local} = alloca [{length} x i{bits}], align {}",
+                    bits / 8
+                ));
+                continue;
+            }
             self.line(format!("%slot.{local} = alloca {}", ty(&info.ty)));
             self.globals.cells |= matches!(info.ty, Type::Cell(_));
             self.globals.cell_arrays |= is_cell_map(&info.ty);
@@ -851,6 +867,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     }
 
     fn release_slot(&mut self, local: usize) {
+        if self.dense_arrays.contains_key(&local) {
+            return;
+        }
         if is_managed_bytes(&self.function.locals[local].ty) {
             let value = self.value(format!("load i128, ptr %slot.{local}"));
             self.release_text(&value);
@@ -1076,6 +1095,102 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         self.value(format!(
             "call ptr @__vita_array_at(ptr {pointer}, i64 {index})"
         ))
+    }
+
+    fn initialize_dense_array(&mut self, local: usize) {
+        let array = &self.dense_arrays[&local];
+        let bits = array.storage_bits();
+        let length = array.values.len();
+        let init = if array.values.iter().all(|&value| value == 0) {
+            "zeroinitializer".to_string()
+        } else {
+            let values = array
+                .values
+                .iter()
+                .map(|value| format!("i{bits} {value}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[{values}]")
+        };
+        self.line(format!(
+            "store [{length} x i{bits}] {init}, ptr %slot.{local}, align {}",
+            bits / 8
+        ));
+    }
+
+    fn dense_array_address(&mut self, local: usize, index: &Expression) -> Option<String> {
+        let array = &self.dense_arrays[&local];
+        let bits = array.storage_bits();
+        let length = array.values.len();
+        let at = self.expression(index)?;
+        let valid = self.value(format!("icmp ult i64 {at}, {length}"));
+        self.guard(&valid, FailureKind::Bounds, index.span);
+        Some(self.value(format!(
+            "getelementptr inbounds i{bits}, ptr %slot.{local}, i64 {at}"
+        )))
+    }
+
+    fn dense_array_update(
+        &mut self,
+        local: usize,
+        index: &Expression,
+        value: &Expression,
+        compound: Option<Binary>,
+        span: Span,
+    ) -> Option<()> {
+        let array = &self.dense_arrays[&local];
+        let scalar = array.scalar;
+        let bits = scalar.bits();
+        let storage_bits = array.storage_bits();
+        let address = self.dense_array_address(local, index)?;
+        let left = compound.map(|_| self.value(format!("load i{bits}, ptr {address}")));
+        let right = self.expression(value)?;
+        let result = match compound {
+            Some(operation) => self.arithmetic(operation, &left.unwrap(), &right, scalar, span),
+            None => right,
+        };
+        let stored = if bits == storage_bits {
+            result
+        } else {
+            assert!(compound.is_none() && dense_array::byte_literal(value));
+            self.value(format!("trunc i{bits} {result} to i{storage_bits}"))
+        };
+        self.line(format!("store i{storage_bits} {stored}, ptr {address}"));
+        Some(())
+    }
+
+    // The outer option denotes a terminating path. The inner option denotes
+    // whether the array has a dense slot and the direct load was emitted.
+    fn read_dense_array(&mut self, cell: &Expression) -> Option<Option<String>> {
+        if let Some((local, base, index)) = dense_array::direct_read(cell)
+            && let Some(array) = self.dense_arrays.get(&local)
+        {
+            let bits = array.scalar.bits();
+            let storage_bits = array.storage_bits();
+            self.release_dense_array_base(base);
+            let address = self.dense_array_address(local, index)?;
+            let loaded = self.value(format!("load i{storage_bits}, ptr {address}"));
+            let value = if bits == storage_bits {
+                loaded
+            } else {
+                self.value(format!("zext i{storage_bits} {loaded} to i{bits}"))
+            };
+            return Some(Some(value));
+        }
+        if let ExpressionKind::ReleaseCells { value, locals } = &cell.kind
+            && let Some(result) = self.read_dense_array(value)?
+        {
+            self.release_cells(locals);
+            return Some(Some(result));
+        }
+        Some(None)
+    }
+
+    fn release_dense_array_base(&mut self, base: &Expression) {
+        if let ExpressionKind::ReleaseCells { value, locals } = &base.kind {
+            self.release_dense_array_base(value);
+            self.release_cells(locals);
+        }
     }
 
     fn packed_i32_array(&mut self, elements: &[Expression]) -> Option<String> {
@@ -1462,6 +1577,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         match statement {
             Statement::Drop(local) => self.drop(*local),
             Statement::ReleaseCell(local) => self.release_slot(*local),
+            Statement::Initialize { local, .. } if self.dense_arrays.contains_key(local) => {
+                self.initialize_dense_array(*local);
+            }
             Statement::Initialize { local, value } | Statement::Assign { local, value } => {
                 let result = self.expression(value)?;
                 if owns_local(&value.ty) {
@@ -1510,6 +1628,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 shared,
                 span,
             } => {
+                if self.dense_arrays.contains_key(local) {
+                    return self.dense_array_update(*local, index, value, *compound, *span);
+                }
                 self.update_path(
                     *local,
                     [PathProjection::Index(index)],
@@ -1527,6 +1648,14 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 shared,
                 span,
             } => {
+                if self.dense_arrays.contains_key(local) {
+                    let [CellProjection::Index(index)] = path.as_slice() else {
+                        unreachable!("dense array rebind must have one index");
+                    };
+                    let value = dense_array::fresh_element(value)
+                        .expect("dense array rebind must create a fresh primitive cell");
+                    return self.dense_array_update(*local, index, value, None, *span);
+                }
                 let root = self.load_owned_cell(*local);
                 let pointer = self.cell_pointer(&root);
                 self.track_map(&pointer);
@@ -1615,6 +1744,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 shared,
                 span,
             } => {
+                if self.dense_arrays.contains_key(local) {
+                    let [CellProjection::Index(index)] = path.as_slice() else {
+                        unreachable!("dense array update must have one index");
+                    };
+                    return self.dense_array_update(*local, index, value, *compound, *span);
+                }
                 self.update_path(
                     *local,
                     path.iter().map(path_projection),
@@ -1897,6 +2032,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             Statement::While {
                 condition, body, ..
             } => {
+                let dense_exit = dense_count::emit(self, condition, body);
                 let header = self.fresh_label();
                 let body_label = self.fresh_label();
                 let exit = self.fresh_label();
@@ -1913,6 +2049,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     self.branch(&header);
                 }
                 self.label(&exit);
+                if let Some(joined) = dense_exit {
+                    self.branch(&joined);
+                    self.label(&joined);
+                }
             }
             Statement::Loop { body, breaks, .. } => {
                 let header = self.fresh_label();
@@ -2220,6 +2360,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 ))
             }
             ExpressionKind::CellRead(cell) => {
+                if let Some(value) = self.read_dense_array(cell)? {
+                    return Some(value);
+                }
                 if expression.ty == Type::Scalar(PACKED_I32)
                     && let Some(value) = self.read_array_i32(cell)?
                 {
