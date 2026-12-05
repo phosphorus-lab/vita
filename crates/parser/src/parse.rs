@@ -290,7 +290,13 @@ impl Parser<'_> {
     }
 
     fn ty_inner(&mut self) -> Parsed<Type> {
-        let ty = if self.eat("(") {
+        let ty = if self.eat("[") {
+            let element = Box::new(self.ty()?);
+            self.expect(";")?;
+            let len = Some(self.array_length()?);
+            self.expect("]")?;
+            Type::Array { element, len }
+        } else if self.eat("(") {
             self.expect(")")?;
             Type::Unit
         } else {
@@ -308,14 +314,7 @@ impl Parser<'_> {
             let len = if self.eat("]") {
                 None
             } else {
-                let span = self.span();
-                let Some(Token::Integer(spelling)) = self.bump() else {
-                    return Err(ParseError::new(span, "expected an array length"));
-                };
-                let len = spelling
-                    .replace('_', "")
-                    .parse()
-                    .map_err(|_| ParseError::new(span, "invalid array length"))?;
+                let len = self.array_length()?;
                 self.expect("]")?;
                 Some(len)
             };
@@ -328,6 +327,17 @@ impl Parser<'_> {
                 element: Box::new(element),
                 len,
             }))
+    }
+
+    fn array_length(&mut self) -> Parsed<usize> {
+        let span = self.span();
+        let Some(Token::Integer(spelling)) = self.bump() else {
+            return Err(ParseError::new(span, "expected an array length"));
+        };
+        spelling
+            .replace('_', "")
+            .parse()
+            .map_err(|_| ParseError::new(span, "invalid array length"))
     }
 
     fn record_context<T>(

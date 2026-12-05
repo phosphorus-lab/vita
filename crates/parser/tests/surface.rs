@@ -37,6 +37,26 @@ fn binding_sharing_and_precedence() {
 }
 
 #[test]
+fn prefix_and_postfix_array_types_have_the_same_dimensions() {
+    for (prefix, postfix) in [
+        ("[i32; 1_000]", "i32[1000]"),
+        ("[[i32; 3]; 2]", "i32[2][3]"),
+        ("[i32[]; 2]", "i32[2][]"),
+        ("[i32; 0][]", "i32[][0]"),
+        ("Box<[T; 2]>", "Box<T[2]>"),
+    ] {
+        let program = parse(&format!("fn f(a: {prefix}, b: {postfix}) {{}}")).unwrap();
+        let Item::Function(f) = &program.items[0] else {
+            unreachable!()
+        };
+        assert_eq!(f.params[0].ty, f.params[1].ty);
+    }
+    for bad in ["[i32; ]", "[i32; -1]", "[i32; n]", "[i32; 3.5]", "[i32; 2"] {
+        assert!(parse(&format!("fn f(a: {bad}) {{}}")).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn parses_design_item_and_control_forms() {
     let source = r#"
         #network::{http, https};
