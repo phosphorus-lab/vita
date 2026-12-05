@@ -1,5 +1,16 @@
-use crate::diagnostic::Span;
+use crate::diagnostic::{FailureKind, Span};
 use std::fmt;
+
+/// Runtime symbols reached only through compiler-bundled standard library modules.
+pub const HOST_TEXT_PREFIX: &str = "__vita_std_";
+
+pub fn is_c_buffer_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+        && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scalar {
@@ -128,6 +139,16 @@ pub enum Type {
 }
 
 impl Type {
+    pub fn shared_cycle_failure(&self) -> FailureKind {
+        match self {
+            Self::CellArray(..) => FailureKind::CyclicRowRebind,
+            Self::CellRecord { .. } | Self::CellEnum { .. } | Self::CellNominal(_) => {
+                FailureKind::CyclicAggregateRebind
+            }
+            _ => unreachable!("only aggregate mappings can form ownership cycles"),
+        }
+    }
+
     /// Whether an owning map can reach a nominal back edge in its type graph.
     pub fn contains_recursive_map(&self) -> bool {
         match self {
@@ -322,9 +343,10 @@ pub enum Statement {
     },
     CellPathRebind {
         local: usize,
+        /// Empty for an explicit shared replacement of the local's whole map.
         path: Vec<CellProjection>,
         value: Expression,
-        shared_array: bool,
+        shared: bool,
         dynamic_shape_depth: usize,
         span: Span,
     },
@@ -393,6 +415,17 @@ pub enum Statement {
 }
 
 #[derive(Clone, Debug)]
+pub enum ReceiverCallee {
+    Function(usize),
+    /// Hosted C adapter with a call-scoped, contiguous numeric buffer.
+    CBuffer {
+        symbol: String,
+        element: Scalar,
+        writable: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub enum CellReceiver {
     Place {
         local: usize,
@@ -422,11 +455,39 @@ pub struct Expression {
     pub span: Span,
 }
 
+/// Redesign operations on primitive values. Operands are evaluated in source order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimitiveOp {
+    Parse(Scalar),
+    Abs,
+    Min,
+    Max,
+    Sqrt,
+    IsNan,
+    IsFinite,
+    IsWhitespace,
+    IsAsciiDigit,
+    Trim,
+    Contains,
+    ByteLen,
+    CharCount,
+    Format,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExpressionKind {
+    Primitive {
+        op: PrimitiveOp,
+        args: Vec<Expression>,
+    },
     /// An integer or character constant, or the bit pattern of an IEEE float.
     Integer(i128),
     Text(String),
+    /// Invoke a hosted C adapter and copy its borrowed UTF-8 result.
+    CTextCall {
+        symbol: String,
+        value: Box<Expression>,
+    },
     /// Read a line or a single Unicode scalar from standard input.
     /// Returns a redesign `Result<str, str>` or `Result<char, str>`.
     ReadInput {
@@ -525,7 +586,7 @@ pub enum ExpressionKind {
         right: Box<Expression>,
     },
     CellMethodCall {
-        function: usize,
+        callee: ReceiverCallee,
         receiver: CellReceiver,
         arguments: Vec<Expression>,
         shared: bool,

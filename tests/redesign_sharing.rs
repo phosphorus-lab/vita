@@ -5,21 +5,76 @@ use std::{fs, process::Command};
 use vita::{diagnostic::FailureKind, interpreter::RuntimeError};
 
 #[test]
+fn shared_root_array_replacement_preserves_aliases_and_captures_the_target() {
+    assert_output(
+        r#"
+        fn replace(target: i32[], source: i32[]) { &target = source; }
+        fn rebind(target: i32[]) { target = [90]; }
+        $a = [1, 2]; $b = a; $old = b[0]; $source = [7, 8];
+        &b = source;
+        print(a[0]); print(b[1]); print(old);
+        &source[1] += 1; print(a[1]);
+        rebind(&b); print(b[0]);
+        &b = true ? { b = [3, 4]; [5, 6] }! { source };
+        print(a[0]); print(b[0]);
+        replace(a, b); &a = a; a[1]
+        "#,
+        "7\n8\n1\n9\n7\n5\n3\n4\n",
+    );
+}
+
+#[test]
+fn shared_root_records_and_enums_preserve_identity() {
+    assert_output(
+        r#"
+        struct Point { x: i32 }
+        enum State { Idle, At(Point) }
+        $point: Point = .{x = 1}; $alias = point; $x = point.x;
+        &point = .{x = 9}; print(alias.x); print(x);
+        $state = State::Idle; $saved = state;
+        &state = State::At(point);
+        $p = saved => { State::At(value) => value, _ => .{x = 0} };
+        &state = State::Idle;
+        print(saved => { State::Idle => 1, _ => 0 });
+        p.x
+        "#,
+        "9\n1\n1\n9\n",
+    );
+}
+
+#[test]
+fn shared_root_replacement_checks_shape_type_and_cycles() {
+    redesign_support::assert_error("$a = [1, 2]; &a = [3];");
+    redesign_support::assert_error(
+        "struct A { x: i32 } struct B { x: i32 }
+        $a: A = .{x = 1}; $b: B = .{x = 2}; &a = b;",
+    );
+    assert_failure(
+        "$a: i32[][] = [[1, 2]]; &a = [[3]];",
+        FailureKind::ArrayLength,
+    );
+    assert_failure(
+        "enum List { End, Next(List) } $list = List::End; &list = List::Next(list);",
+        FailureKind::CyclicAggregateRebind,
+    );
+}
+
+#[test]
 fn annotated_array_can_rebind_to_a_different_length() {
     assert_output(
-        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
-         $i32[] xs = [10, 20, 30]; $saved = xs;
+        "fn prefix(xs: i32[], n: usize) -> i32[] { xs[0..n] }
+         $xs: i32[] = [10, 20, 30]; $saved = xs;
          xs = prefix(xs, 1); print(xs.len()); print(saved.len());
          xs = []; xs.len()",
         "1\n3\n0\n",
     );
-    redesign_support::assert_error("$i32[3] xs = [10, 20, 30]; xs = [1];");
+    redesign_support::assert_error("$xs: i32[3] = [10, 20, 30]; xs = [1];");
 }
 
 #[test]
 fn runtime_length_is_checked_when_rebinding_a_fixed_array() {
     assert_output(
-        "fn prefix($i32[] xs, $usize n, $i32 calls) -> i32[] {
+        "fn prefix(xs: i32[], n: usize, calls: i32) -> i32[] {
              &calls += 1; xs[0..n]
          }
          $calls = 0; $source = [10, 20, 30]; $target = [1, 2]; $old = target;
@@ -29,7 +84,7 @@ fn runtime_length_is_checked_when_rebinding_a_fixed_array() {
         "1\n11\n1\n2\n",
     );
     assert_failure(
-        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
+        "fn prefix(xs: i32[], n: usize) -> i32[] { xs[0..n] }
          $target = [1, 2]; target = prefix(target, 1);",
         FailureKind::ArrayLength,
     );
@@ -39,9 +94,9 @@ fn runtime_length_is_checked_when_rebinding_a_fixed_array() {
 fn rectangular_array_literals_reject_unequal_rows_and_element_types() {
     for source in [
         "$matrix = [[1, 2], [3]];",
-        "$i32[][] matrix = [[1, 2], [3]];",
-        "$i32[][][] cube = [[[1, 2]], [[3]]];",
-        "$i32[3][2] matrix = [[1, 2, 3], [4, 5, 6]];",
+        "$matrix: i32[][] = [[1, 2], [3]];",
+        "$cube: i32[][][] = [[[1, 2]], [[3]]];",
+        "$matrix: i32[3][2] = [[1, 2, 3], [4, 5, 6]];",
         "$matrix = [[1i32, 2i32], [3u32, 4u32]];",
     ] {
         redesign_support::assert_error(source);
@@ -52,12 +107,12 @@ fn rectangular_array_literals_reject_unequal_rows_and_element_types() {
 fn rectangular_arrays_use_outermost_dimension_first_and_preserve_sharing() {
     assert_output(
         r#"
-        fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
-        $i32[2][3] fixed = [[1, 2, 3], [4, 5, 6]];
+        fn prefix(xs: i32[], n: usize) -> i32[] { xs[0..n] }
+        $fixed: i32[2][3] = [[1, 2, 3], [4, 5, 6]];
         print(fixed.len());
         print(fixed[1].len());
         $row = prefix(fixed[0], 2);
-        $i32[][] matrix = [row, prefix(fixed[1], 2)];
+        $matrix: i32[][] = [row, prefix(fixed[1], 2)];
         $saved = matrix;
         matrix[1] = prefix(fixed[0], 2);
         &matrix[1][0] += 9;
@@ -65,7 +120,7 @@ fn rectangular_arrays_use_outermost_dimension_first_and_preserve_sharing() {
         print(matrix[0][0]);
         print(saved[1][0]);
         print(matrix[1][1]);
-        $i32[1][2][3] cube = [fixed];
+        $cube: i32[1][2][3] = [fixed];
         print(cube.len());
         print(cube[0].len());
         print(cube[0][0].len());
@@ -80,12 +135,12 @@ fn rectangular_arrays_use_outermost_dimension_first_and_preserve_sharing() {
 #[test]
 fn rectangular_array_construction_checks_runtime_dimensions_recursively() {
     for source in [
-        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
+        "fn prefix(xs: i32[], n: usize) -> i32[] { xs[0..n] }
          $a = [1, 2, 3];
-         $i32[][] matrix = [prefix(a, 2), prefix(a, 3)];",
-        "fn square($i32[] xs, $usize n) -> i32[][] { [xs[0..n], xs[0..n]] }
+         $matrix: i32[][] = [prefix(a, 2), prefix(a, 3)];",
+        "fn square(xs: i32[], n: usize) -> i32[][] { [xs[0..n], xs[0..n]] }
          $a = [1, 2, 3];
-         $i32[][][] cube = [square(a, 2), square(a, 3)];",
+         $cube: i32[][][] = [square(a, 2), square(a, 3)];",
     ] {
         assert_failure(source, FailureKind::ArrayLength);
     }
@@ -94,9 +149,9 @@ fn rectangular_array_construction_checks_runtime_dimensions_recursively() {
 #[test]
 fn ordinary_row_replacement_checks_the_existing_runtime_shape() {
     assert_failure(
-        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
+        "fn prefix(xs: i32[], n: usize) -> i32[] { xs[0..n] }
          $a = [1, 2, 3];
-         $i32[][] matrix = [prefix(a, 2), prefix(a, 2)];
+         $matrix: i32[][] = [prefix(a, 2), prefix(a, 2)];
          matrix[0] = prefix(a, 3);",
         FailureKind::ArrayLength,
     );
@@ -140,7 +195,7 @@ fn shared_row_replacement_updates_the_row_with_independent_element_maps() {
 fn shared_parameters_can_replace_subarrays_and_assign_them_to_themselves() {
     assert_output(
         r#"
-        fn replace($i32[1][2][2] cube) {
+        fn replace(cube: i32[1][2][2]) {
             cube[0] = [[7, 8], [9, 10]];
             cube[0] = cube[0];
         }
@@ -160,14 +215,14 @@ fn shared_parameters_can_replace_subarrays_and_assign_them_to_themselves() {
 fn shared_subarray_replacement_checks_fixed_and_runtime_shapes() {
     redesign_support::assert_error("$a = [[1, 2]]; &a[0] = [3];");
     assert_failure(
-        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
+        "fn prefix(xs: i32[], n: usize) -> i32[] { xs[0..n] }
          $a = [[1, 2]]; &a[0] = prefix(a[0], 1);",
         FailureKind::ArrayLength,
     );
     assert_failure(
-        "fn plane($i32[] xs, $usize n) -> i32[][] { [xs[0..n]] }
+        "fn plane(xs: i32[], n: usize) -> i32[][] { [xs[0..n]] }
          $a = [1, 2, 3];
-         $i32[][][] cube = [plane(a, 2)];
+         $cube: i32[][][] = [plane(a, 2)];
          &cube[0] = plane(a, 3);",
         FailureKind::ArrayLength,
     );
@@ -200,9 +255,9 @@ fn shared_row_and_element_writes_keep_the_target_captured_before_the_rhs() {
 fn ordinary_nested_writes_use_the_captured_path_after_shared_row_replacement() {
     assert_output(
         r#"
-        struct Data { $i32[] values }
-        $Data original = .{values = [1, 2]};
-        $Data short = .{values = [9]};
+        struct Data { values: i32[] }
+        $original: Data = .{values = [1, 2]};
+        $short: Data = .{values = [9]};
         $matrix = [[original]];
         $alias = matrix;
         $calls = 0;
@@ -224,16 +279,16 @@ fn ordinary_nested_writes_use_the_captured_path_after_shared_row_replacement() {
 fn projected_method_writeback_uses_the_captured_path_after_shared_row_replacement() {
     assert_output(
         r#"
-        struct Counter { $i32 value }
+        struct Counter { value: i32 }
         impl Counter {
-            fn add($i32 n) { .value += n; }
+            fn add(n: i32) { .value += n; }
         }
-        struct Data { $Counter[] values }
-        $Counter first = .{value = 1};
-        $Counter second = .{value = 2};
-        $Counter other = .{value = 9};
-        $Data original = .{values = [first, second]};
-        $Data short = .{values = [other]};
+        struct Data { values: Counter[] }
+        $first: Counter = .{value = 1};
+        $second: Counter = .{value = 2};
+        $other: Counter = .{value = 9};
+        $original: Data = .{values = [first, second]};
+        $short: Data = .{values = [other]};
         $matrix = [[original]];
         $alias = matrix;
         matrix[0][0].values[1].add(true ? { &matrix[0] = [short]; 3 }! { 0 });
@@ -250,10 +305,10 @@ fn projected_method_writeback_uses_the_captured_path_after_shared_row_replacemen
 fn shared_row_replacement_rejects_a_cycle_in_recursive_data() {
     assert_failure(
         r#"
-        struct Tree { $Tree[][] children }
-        $Tree leaf = .{children = []};
-        $Tree[][] matrix = [[leaf]];
-        $Tree branch = .{children = matrix};
+        struct Tree { children: Tree[][] }
+        $leaf: Tree = .{children = []};
+        $matrix: Tree[][] = [[leaf]];
+        $branch: Tree = .{children = matrix};
         &matrix[0] = [branch];
         "#,
         FailureKind::CyclicRowRebind,
@@ -264,9 +319,9 @@ fn shared_row_replacement_rejects_a_cycle_in_recursive_data() {
 fn shared_row_replacement_accepts_repeated_children_in_recursive_data() {
     assert_output(
         r#"
-        struct Tree { $i32 weight, $Tree[][] children }
-        $Tree leaf = .{weight = 1, children = []};
-        $Tree branch = .{weight = 2, children = [[leaf, leaf]]};
+        struct Tree { weight: i32, children: Tree[][] }
+        $leaf: Tree = .{weight = 1, children = []};
+        $branch: Tree = .{weight = 2, children = [[leaf, leaf]]};
         $matrix = [[leaf]];
         $row = matrix[0];
         &matrix[0] = [branch];
@@ -279,14 +334,14 @@ fn shared_row_replacement_accepts_repeated_children_in_recursive_data() {
 
 #[test]
 fn rectangular_array_narrowing_checks_fixed_inner_dimensions() {
-    let source = "fn matrix($i32[] xs, $usize n) -> i32[][] { [xs[0..n], xs[0..n]] }
+    let source = "fn matrix(xs: i32[], n: usize) -> i32[][] { [xs[0..n], xs[0..n]] }
                   $a = [1, 2, 3];";
     assert_output(
-        &format!("{source} $i32[2][3] fixed = matrix(a, 3); &fixed[1][2] += 1; a[2]"),
+        &format!("{source} $fixed: i32[2][3] = matrix(a, 3); &fixed[1][2] += 1; a[2]"),
         "4\n",
     );
     assert_failure(
-        &format!("{source} $i32[2][3] fixed = matrix(a, 2);"),
+        &format!("{source} $fixed: i32[2][3] = matrix(a, 2);"),
         FailureKind::ArrayLength,
     );
 }
@@ -298,8 +353,8 @@ fn branch_results_keep_the_selected_inner_dimensions() {
         "flag => { true => [[1, 2]], false => [[3]] }",
     ] {
         let source = format!(
-            "fn choose($bool flag) -> i32[1][] {{ {choice} }}
-             $i32[1][1] fitted = choose(false); fitted[0][0]"
+            "fn choose(flag: bool) -> i32[1][] {{ {choice} }}
+             $fitted: i32[1][1] = choose(false); fitted[0][0]"
         );
         assert_output(&source, "3\n");
         assert_failure(
@@ -312,8 +367,8 @@ fn branch_results_keep_the_selected_inner_dimensions() {
 #[test]
 fn rectangular_arrays_accept_empty_axes() {
     assert_output(
-        "$i32[2][0] rows = [[], []];
-         $i32[0][3] no_rows = [];
+        "$rows: i32[2][0] = [[], []];
+         $no_rows: i32[0][3] = [];
          print(rows.len()); print(rows[1].len()); no_rows.len()",
         "2\n0\n0\n",
     );
@@ -321,33 +376,33 @@ fn rectangular_arrays_accept_empty_axes() {
 
 #[test]
 fn empty_matrix_shapes_survive_slicing_and_dynamic_annotations() {
-    let source = "fn empty($i32[] xs, $usize n) -> i32[][] {
-                      $i32[][] matrix = [xs[0..n], xs[0..n]];
+    let source = "fn empty(xs: i32[], n: usize) -> i32[][] {
+                      $matrix: i32[][] = [xs[0..n], xs[0..n]];
                       matrix[1..1]
                   }
                   $a = [1, 2, 3];";
     assert_output(
         &format!(
             "{source}
-             $i32[0][3] sliced = empty(a, 3);
-             $i32[][] erased = sliced;
-             $i32[0][3] narrowed = erased;
-             $i32[0][][] no_witness = [];
-             $i32[0][0][0] zeros = no_witness;
+             $sliced: i32[0][3] = empty(a, 3);
+             $erased: i32[][] = sliced;
+             $narrowed: i32[0][3] = erased;
+             $no_witness: i32[0][][] = [];
+             $zeros: i32[0][0][0] = no_witness;
              print(narrowed.len()); zeros.len()"
         ),
         "0\n0\n",
     );
     assert_failure(
-        &format!("{source} $i32[0][2] wrong = empty(a, 3);"),
+        &format!("{source} $wrong: i32[0][2] = empty(a, 3);"),
         FailureKind::ArrayLength,
     );
     assert_failure(
-        &format!("{source} $i32[][][] cube = [empty(a, 2), empty(a, 3)];"),
+        &format!("{source} $cube: i32[][][] = [empty(a, 2), empty(a, 3)];"),
         FailureKind::ArrayLength,
     );
     assert_failure(
-        "$i32[0][][] no_witness = []; $i32[0][0][3] wrong = no_witness;",
+        "$no_witness: i32[0][][] = []; $wrong: i32[0][0][3] = no_witness;",
         FailureKind::ArrayLength,
     );
 }
@@ -356,12 +411,12 @@ fn empty_matrix_shapes_survive_slicing_and_dynamic_annotations() {
 fn scalar_binding_and_call_sharing() {
     assert_output(
         r#"
-        fn inc($i32 x) {
+        fn inc(x: i32) {
             x += 1;
             x
         }
 
-        fn bump($i32 x) {
+        fn bump(x: i32) {
             &x += 1;
         }
 
@@ -394,14 +449,14 @@ fn scalar_binding_and_call_sharing() {
 fn array_aliases_slice_ranges_and_parameters_share_individual_cells() {
     assert_output(
         r#"
-        fn bump($i32[] view) {
+        fn bump(view: i32[]) {
             view[0] += 1;
         }
         fn main() {
             $a = [10, 20, 30];
             $b = a;
             $saved = b[1];
-            $i32[] window = a[0..2];
+            $window: i32[] = a[0..2];
             b[1] += 5;
             &window[1] += 1;
             bump(&window);
@@ -449,12 +504,12 @@ fn branch_selection_and_rhs_effects_keep_the_original_update_target() {
 fn receiver_writeback_and_returned_field_references_follow_current_mapping() {
     assert_output(
         r#"
-        struct Counter { $value, $limit, }
+        struct Counter { value, limit, }
         impl Counter {
             fn init() { .{value = 10, limit = 20} }
             fn get() { .value }
-            fn add($n) { .value += n; .value }
-            fn raise_limit($n) { .limit += n; }
+            fn add(n) { .value += n; .value }
+            fn raise_limit(n) { .limit += n; }
         }
         fn main() {
             $a = Counter::init();
@@ -478,9 +533,9 @@ fn receiver_writeback_and_returned_field_references_follow_current_mapping() {
 fn nested_writes_preserve_unmodified_array_positions_and_saved_views() {
     assert_output(
         r#"
-        struct Data { $i32[3] samples, }
+        struct Data { samples: i32[3], }
         impl Data { fn init() { .{samples = [10, 20, 30]} } }
-        struct Outer { $Data data, }
+        struct Outer { data: Data, }
         impl Outer { fn init() { .{data = Data::init()} } }
         fn main() {
             $a = Outer::init();
@@ -546,13 +601,17 @@ fn invalid_view_ranges_and_updates_fail_before_rhs_is_evaluated() {
 }
 
 fn assert_failure(source: &str, expected: FailureKind) {
+    assert_failure_after_output(source, expected, "");
+}
+
+fn assert_failure_after_output(source: &str, expected: FailureKind, expected_output: &str) {
     let program = vita::redesign::check(source).unwrap();
     let (result, output) = vita::interpreter::execute(&program, 100_000);
     let Err(RuntimeError::Failure { kind, span }) = result else {
         panic!("expected a checked failure, got {result:?} for {source}");
     };
     assert_eq!(kind, expected);
-    assert!(output.is_empty());
+    assert_eq!(output, expected_output);
     let scratch = Scratch::new();
     let input = scratch.0.join("failure.ll");
     fs::write(&input, vita::llvm::emit(&program)).unwrap();
@@ -576,7 +635,7 @@ fn assert_failure(source: &str, expected: FailureKind) {
         assert!(build.status.success(), "{build:?}");
         let run = Command::new(executable).output().unwrap();
         assert_eq!(run.status.code(), Some(70));
-        assert!(run.stdout.is_empty());
+        assert_eq!(run.stdout, expected_output.as_bytes());
         assert_eq!(
             String::from_utf8(run.stderr).unwrap(),
             expected.diagnostic(span)
@@ -588,7 +647,7 @@ fn assert_failure(source: &str, expected: FailureKind) {
 fn projected_assignment_rebinds_scalar_and_aggregate_references() {
     assert_output(
         r#"
-        struct Data { $i32[2] samples, }
+        struct Data { samples: i32[2], }
         impl Data { fn init() { .{samples = [10, 20]} } }
         fn main() {
             $a = Data::init();
@@ -616,20 +675,20 @@ fn projected_assignment_rebinds_scalar_and_aggregate_references() {
 fn projected_methods_update_only_the_captured_receiver_place() {
     assert_output(
         r#"
-        struct Counter { $value, $limit, }
+        struct Counter { value, limit, }
         impl Counter {
             fn init() { .{value = 10, limit = 20} }
             fn get() { .value }
-            fn add($n) { .value += n; .value }
-            fn set($n) { .value = n; }
-            fn raise_limit($n) { .limit += n; }
+            fn add(n) { .value += n; .value }
+            fn set(n) { .value = n; }
+            fn raise_limit(n) { .limit += n; }
         }
-        struct Data { $Counter[2] counters, }
+        struct Data { counters: Counter[2], }
         impl Data {
             fn init() { .{counters = [Counter::init(), Counter::init()]} }
-            fn forward($usize i, $i32 n) { .counters[i].add(n); }
+            fn forward(i: usize, n: i32) { .counters[i].add(n); }
         }
-        fn index($i32 seen) { &seen += 1; 0usize }
+        fn index(seen: i32) { &seen += 1; 0usize }
         fn main() {
             $a = Data::init();
             $b = a;
@@ -657,10 +716,10 @@ fn projected_methods_update_only_the_captured_receiver_place() {
 fn projected_call_checks_bounds_before_evaluating_arguments() {
     assert_failure(
         r#"
-        struct Counter { $n, }
+        struct Counter { n, }
         impl Counter {
             fn init() { .{n = 1} }
-            fn add($x) { .n += x; }
+            fn add(x) { .n += x; }
         }
         fn effect() { print(1); 42 }
         $values = [Counter::init()];
@@ -674,8 +733,8 @@ fn projected_call_checks_bounds_before_evaluating_arguments() {
 fn shared_array_field_replacement_preserves_aliases_and_escaped_cells() {
     assert_output(
         r#"
-        struct Data { $i32[2] items }
-        $Data data = .{items = [1, 2]};
+        struct Data { items: i32[2] }
+        $data: Data = .{items = [1, 2]};
         $alias = data;
         $items = data.items;
         $element = items[0];
@@ -705,16 +764,16 @@ fn shared_array_field_replacement_preserves_aliases_and_escaped_cells() {
 fn shared_receiver_replaces_nested_array_fields() {
     assert_output(
         r#"
-        struct Data { $i32[2][2] items }
-        struct Outer { $Data data }
+        struct Data { items: i32[2][2] }
+        struct Outer { data: Data }
         impl Outer {
-            fn replace($i32[2][2] items) {
+            fn replace(items: i32[2][2]) {
                 .data.items = items;
                 .data.items = .data.items;
             }
         }
-        $Data data = .{items = [[1, 2], [3, 4]]};
-        $Outer outer = .{data = data};
+        $data: Data = .{items = [[1, 2], [3, 4]]};
+        $outer: Outer = .{data = data};
         $alias = outer;
         $items = data.items;
         $old_row = items[0];
@@ -732,24 +791,24 @@ fn shared_receiver_replaces_nested_array_fields() {
 #[test]
 fn shared_array_field_replacement_checks_fixed_and_runtime_shapes() {
     for source in [
-        "struct Data { $i32[2] items }
-         $Data data = .{items = [1, 2]}; &data.items = [3];",
-        "struct Data { $i32[] items }
-         $Data data = .{items = [1, 2]}; &data.items = [3u32, 4u32];",
+        "struct Data { items: i32[2] }
+         $data: Data = .{items = [1, 2]}; &data.items = [3];",
+        "struct Data { items: i32[] }
+         $data: Data = .{items = [1, 2]}; &data.items = [3u32, 4u32];",
     ] {
         redesign_support::assert_error(source);
     }
     assert_failure(
-        "fn prefix($i32[] xs, $usize n) -> i32[] { xs[0..n] }
-         struct Data { $i32[2] items }
-         $Data data = .{items = [1, 2]}; &data.items = prefix(data.items, 1);",
+        "fn prefix(xs: i32[], n: usize) -> i32[] { xs[0..n] }
+         struct Data { items: i32[2] }
+         $data: Data = .{items = [1, 2]}; &data.items = prefix(data.items, 1);",
         FailureKind::ArrayLength,
     );
     assert_failure(
-        "fn matrix($i32[] xs, $usize n) -> i32[][] { [xs[0..n]] }
-         struct Data { $i32[][] items }
+        "fn matrix(xs: i32[], n: usize) -> i32[][] { [xs[0..n]] }
+         struct Data { items: i32[][] }
          $source = [1, 2, 3];
-         $Data data = .{items = matrix(source, 2)}; &data.items = matrix(source, 3);",
+         $data: Data = .{items = matrix(source, 2)}; &data.items = matrix(source, 3);",
         FailureKind::ArrayLength,
     );
 }
@@ -758,9 +817,9 @@ fn shared_array_field_replacement_checks_fixed_and_runtime_shapes() {
 fn shared_array_field_replacement_rejects_a_cycle_in_recursive_data() {
     assert_failure(
         r#"
-        struct Tree { $Tree[] children }
-        $Tree leaf = .{children = []};
-        $Tree branch = .{children = [leaf]};
+        struct Tree { children: Tree[] }
+        $leaf: Tree = .{children = []};
+        $branch: Tree = .{children = [leaf]};
         &branch.children = [branch];
         "#,
         FailureKind::CyclicRowRebind,
@@ -768,24 +827,182 @@ fn shared_array_field_replacement_rejects_a_cycle_in_recursive_data() {
 }
 
 #[test]
-fn shared_receiver_rejects_record_rebinding_before_evaluating_rhs() {
+fn shared_record_replacement_preserves_aliases_to_the_record_and_its_fields() {
+    assert_output(
+        r#"
+        struct Item { value: i32 }
+        struct Data { item: Item }
+        impl Data {
+            fn replace(source: Item) {
+                .item = source;
+                .item = .item;
+            }
+        }
+        $original: Item = .{value = 10};
+        $data: Data = .{item = original};
+        $alias = data;
+        $saved = data.item;
+        $old_field = saved.value;
+        $source: Item = .{value = 7};
+        (&data).replace(source);
+        &source.value += 1;
+        print(alias.item.value);
+        print(saved.value);
+        &old_field += 2;
+        print(old_field);
+        saved.value = 20;
+        source.value = 30;
+        print(saved.value);
+        print(source.value);
+        print(alias.item.value);
+        data.item = source;
+        print(data.item.value);
+        alias.item.value
+        "#,
+        "8\n8\n12\n20\n30\n8\n30\n8\n",
+    );
+}
+
+#[test]
+fn shared_record_replacement_keeps_the_target_captured_before_the_rhs() {
+    assert_output(
+        r#"
+        struct Item { value: i32 }
+        struct Data { item: Item }
+        $original: Item = .{value = 1};
+        $detached: Item = .{value = 2};
+        $source: Item = .{value = 3};
+        $data: Data = .{item = original};
+        &data.item = true ? { print(4); data.item = detached; source }! { original };
+        print(original.value);
+        data.item.value
+        "#,
+        "4\n3\n2\n",
+    );
+}
+
+#[test]
+fn ordinary_nested_write_uses_the_captured_path_after_shared_record_replacement() {
+    assert_output(
+        r#"
+        struct Item { values: i32[] }
+        struct Data { item: Item }
+        $original: Item = .{values = [1, 2]};
+        $short: Item = .{values = [9]};
+        $data: Data = .{item = original};
+        $alias = data;
+        data.item.values[1] += true ? { &data.item = short; 3 }! { 0 };
+        print(data.item.values[0]);
+        print(data.item.values[1]);
+        alias.item.values[0]
+        "#,
+        "1\n5\n9\n",
+    );
+}
+
+#[test]
+fn shared_aggregate_replacement_requires_the_same_nominal_type() {
+    for source in [
+        "struct Item { value: i32 } struct Other { value: i32 }
+         struct Data { item: Item }
+         $data: Data = .{item = .{value = 1}}; $other: Other = .{value = 2};
+         &data.item = other;",
+        "enum Item<T> { Value(T) }
+         struct Data { item: Item<i32> }
+         $data: Data = .{item = Item::Value(1)}; $other: Item<u32> = Item::Value(2u32);
+         &data.item = other;",
+    ] {
+        let error = vita::redesign::check(source).unwrap_err();
+        assert!(error.message.contains("expected"), "{error:?}");
+    }
+}
+
+#[test]
+fn shared_enum_replacement_updates_variant_and_preserves_payload_cells() {
+    assert_output(
+        r#"
+        enum State { Count(i32), Text(str), Empty }
+        struct Data { state: State }
+        fn number(state: State) {
+            state => { State::Count(n) => n, _ => 0 }
+        }
+        fn replace(data: Data, source: State) {
+            data.state = source;
+        }
+        $old = 10;
+        $data: Data = .{state = State::Count(old)};
+        $saved = data.state;
+        $alias = data;
+        $payload = saved => { State::Count(n) => n, _ => 0 };
+        replace(&data, State::Text("new"));
+        saved => { State::Text(text) => print(text), _ => print("wrong") };
+        &payload += 2;
+        print(old);
+        $count = 7;
+        $source = State::Count(count);
+        &data.state = source;
+        &data.state = data.state;
+        &count += 1;
+        print(number(alias.state));
+        data.state = State::Empty;
+        print(number(data.state));
+        print(number(alias.state));
+        &alias.state = State::Empty;
+        print(number(saved));
+        number(source)
+        "#,
+        "new\n12\n8\n0\n8\n0\n8\n",
+    );
+}
+
+#[test]
+fn shared_array_index_replacement_updates_record_and_enum_aliases() {
+    assert_output(
+        r#"
+        struct Item { value: i32 }
+        enum State { Count(i32), Empty }
+        $first: Item = .{value = 1};
+        $next: Item = .{value = 2};
+        $items = [first];
+        $states = [State::Empty];
+        $saved_item = items[0];
+        $saved_state = states[0];
+        &items[0] = next;
+        &states[0] = State::Count(next.value);
+        &next.value += 3;
+        print(saved_item.value);
+        saved_state => { State::Count(n) => n, State::Empty => 0 }
+        "#,
+        "5\n5\n",
+    );
+}
+
+#[test]
+fn shared_record_replacement_rejects_an_indirect_cycle_after_the_rhs() {
+    assert_failure_after_output(
+        r#"
+        struct Tree { children: Tree[] }
+        struct Owner { tree: Tree }
+        fn branch(tree: Tree) -> Tree { print(1); .{children = [tree]} }
+        $leaf: Tree = .{children = []};
+        $owner: Owner = .{tree = leaf};
+        &owner.tree = branch(leaf);
+        "#,
+        FailureKind::CyclicAggregateRebind,
+        "1\n",
+    );
+}
+
+#[test]
+fn shared_enum_replacement_rejects_a_cycle_through_its_payload() {
     assert_failure(
         r#"
-        struct Item { $i32 value }
-        struct Data { $Item item }
-        fn effect() -> Item { print(1); .{value = 7} }
-        impl Data {
-            fn init() { .{item = .{value = 10}} }
-            fn reset() { .item = effect(); }
-        }
-        $data = Data::init();
-        (&data).reset();
+        enum List { End, Next(List) }
+        struct Owner { list: List }
+        $owner: Owner = .{list = List::End};
+        &owner.list = List::Next(owner.list);
         "#,
-        FailureKind::SharedAggregateRebind,
-    );
-    redesign_support::assert_error(
-        "struct Item { $i32 value } struct Data { $Item item }
-         $Item item = .{value = 10}; $Data data = .{item = item}; &data.item = item;",
+        FailureKind::CyclicAggregateRebind,
     );
 }
 
@@ -793,10 +1010,10 @@ fn shared_receiver_rejects_record_rebinding_before_evaluating_rhs() {
 fn projected_shared_text_assignment_keeps_the_new_backing_live() {
     assert_output(
         r#"
-        struct Label { $str name, }
+        struct Label { name: str, }
         impl Label {
             fn init() { .{name = "original"} }
-            fn set($str value) { .name = value; }
+            fn set(value: str) { .name = value; }
         }
         $label = Label::init();
         $other = label;
@@ -805,4 +1022,15 @@ fn projected_shared_text_assignment_keeps_the_new_backing_live() {
         "#,
         "replacement\n",
     );
+}
+
+#[test]
+fn signed_minimum_abs_fails_before_a_result_is_observable() {
+    for source in [
+        "$n: i32 = -2147483648; print(n.abs());",
+        "$n: i64 = -9223372036854775808; print(n.abs());",
+        "$n: i128 = -170141183460469231731687303715884105728; print(n.abs());",
+    ] {
+        assert_failure(source, FailureKind::Overflow);
+    }
 }

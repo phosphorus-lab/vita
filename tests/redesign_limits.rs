@@ -26,7 +26,7 @@ fn diagnoses_deep_call_chains_even_when_callees_were_already_checked() {
 fn logical_operators_short_circuit_effects_and_failures() {
     assert_output(
         "
-        fn change($i32 x) { &x += 1; true }
+        fn change(x: i32) { &x += 1; true }
         $count = 0;
         print(false && change(count));
         print(true || change(count));
@@ -43,10 +43,10 @@ fn logical_operators_short_circuit_effects_and_failures() {
 #[test]
 fn recursive_calls_preserve_results_and_shared_arguments() {
     assert_output(
-        "fn fact($i32 n) { n == 0 ? { 1 }! { n * fact(n - 1) } }
-         fn even($i32 n) { n == 0 ? { true }! { odd(n - 1) } }
-         fn odd($i32 n) { n == 0 ? { false }! { even(n - 1) } }
-         fn walk<T>($T value, $i32 n) {
+        "fn fact(n: i32) { n == 0 ? { 1 }! { n * fact(n - 1) } }
+         fn even(n: i32) { n == 0 ? { true }! { odd(n - 1) } }
+         fn odd(n: i32) { n == 0 ? { false }! { even(n - 1) } }
+         fn walk<T>(value: T, n: i32) {
              n == 0 ? { value }! { value += 1; walk(&value, n - 1) }
          }
          $x = 3;
@@ -59,28 +59,28 @@ fn recursive_calls_preserve_results_and_shared_arguments() {
 
 #[test]
 fn recursive_signatures_are_checked_independently_of_call_order() {
-    let mutual = "fn a($i32 n) { b(n) }
-                  fn b($i32 n) { n > 0 ? { a(n - 1) }! { true } }";
+    let mutual = "fn a(n: i32) { b(n) }
+                  fn b(n: i32) { n > 0 ? { a(n - 1) }! { true } }";
     for entry in ["a(3)", "b(3)"] {
         assert_output(&format!("{mutual} {entry}"), "true\n");
     }
-    vita::redesign::check("fn spin() { spin() } $i64 x = spin();").unwrap();
+    vita::redesign::check("fn spin() { spin() } $x: i64 = spin();").unwrap();
     let error = vita::redesign::check("fn spin() { spin() } spin()").unwrap_err();
     assert!(
         error.message.contains("cannot infer the return type"),
         "{error}"
     );
-    let error = vita::redesign::check("fn grow<T>($T x) -> i32 { grow([x]) } grow(1)").unwrap_err();
+    let error = vita::redesign::check("fn grow<T>(x: T) -> i32 { grow([x]) } grow(1)").unwrap_err();
     assert!(
         error.message.contains("changes its type specialization"),
         "{error}"
     );
     assert!(
-        vita::redesign::check("fn bad($n) { n == 0 ? { true }! { 1 + bad(n - 1) } } bad(1)")
+        vita::redesign::check("fn bad(n) { n == 0 ? { true }! { 1 + bad(n - 1) } } bad(1)")
             .is_err()
     );
     let error =
-        vita::redesign::check("fn bad($i32 n) -> i32 { n == 0 ? { true }! { bad(n - 1) } } bad(1)")
+        vita::redesign::check("fn bad(n: i32) -> i32 { n == 0 ? { true }! { bad(n - 1) } } bad(1)")
             .unwrap_err();
     assert!(error.message.contains("expected i32"), "{error}");
 }
@@ -89,13 +89,32 @@ fn recursive_signatures_are_checked_independently_of_call_order() {
 fn recursive_results_use_base_cases_in_blocks_matches_and_helpers() {
     assert_output(
         "fn seed() { 7i64 }
-         fn last($n) { n => { 0 => seed(), _ => last(n - 1), } }
-         fn fib($n) { n > 1 ? { fib(n - 1) + fib(n - 2) }! { n } }
-         fn bump($n, $x) { ? n > 0 { &x += 1; bump(n - 1, &x); } }
-         fn fact64($n) { ? n == 0 { return 1; } return n * fact64(n - 1); }
+         fn last(n) { n => { 0 => seed(), _ => last(n - 1), } }
+         fn fib(n) { n > 1 ? { fib(n - 1) + fib(n - 2) }! { n } }
+         fn bump(n, x) { ? n > 0 { &x += 1; bump(n - 1, &x); } }
+         fn fact64(n) { ? n == 0 { return 1; } return n * fact64(n - 1); }
          $x = 0; bump(3, &x); print(x); print(fib(8)); print(fact64(4i64));
-         $i64 result = last(3); result",
+         $result: i64 = last(3); result",
         "3\n21\n24\n7\n",
+    );
+}
+
+#[test]
+fn recursive_inference_distinguishes_early_returns_from_values_of_nested_arms() {
+    assert_output(
+        r#"
+        fn next(n: i32) {
+            $flag = n > 0 ? { return next(n - 1); }! { false };
+            $text = flag => { true => "more", false => { return 5000000000i64; } };
+            1
+        }
+        fn width(early: bool) {
+            $flag = early ? { return 1; }! { false };
+            6000000000i64
+        }
+        print(next(3)); print(width(true)); width(false)
+        "#,
+        "5000000000\n1\n6000000000\n",
     );
 }
 

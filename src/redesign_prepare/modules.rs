@@ -1,13 +1,26 @@
 use super::visit::{self, Visit};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Exports(BTreeMap<String, String>);
 type Imports = BTreeMap<String, Exports>;
 
-fn builtin(path: &[String]) -> Option<Exports> {
+fn builtin(path: &[String], bundled: bool) -> Option<Exports> {
+    if bundled && path == ["stdlib", "host"] {
+        return Some(Exports(BTreeMap::from([(
+            "text".into(),
+            super::HOST_TEXT.into(),
+        )])));
+    }
+    if path == ["stdlib", "c"] {
+        return Some(Exports(BTreeMap::from([
+            ("text".into(), super::C_TEXT.into()),
+            ("read_buffer".into(), super::READ_BUFFER.into()),
+            ("write_buffer".into(), super::WRITE_BUFFER.into()),
+        ])));
+    }
     (path == ["stdlib", "io"]).then(|| {
         Exports(BTreeMap::from([
             ("print".into(), "print".into()),
@@ -36,25 +49,6 @@ fn bind_import(map: &mut Imports, path: &[String], exports: Exports) -> Result<(
     if map.insert(name.clone(), exports).is_some() {
         return Err(problem(format!("duplicate import name `{name}`")));
     }
-    Ok(())
-}
-
-pub(super) fn resolve_inline(program: &mut Program) -> Result<(), Diagnostic> {
-    let paths = imports(program);
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let mut names = Imports::new();
-    for path in paths {
-        let exports = builtin(&path).ok_or_else(|| {
-            problem(format!(
-                "import `{}` requires a module file",
-                path.join("::")
-            ))
-        })?;
-        bind_import(&mut names, &path, exports)?;
-    }
-    Namespace::apply(program, "".into(), names, 0)?;
     Ok(())
 }
 
@@ -157,6 +151,9 @@ impl Namespace {
     }
 
     fn path(&self, path: &mut Vec<String>) -> Result<(), Diagnostic> {
+        if path == &["str", "format"] {
+            return Ok(());
+        }
         if let [module, member] = path.as_slice()
             && let Some(exports) = self.imports.get(module)
         {
@@ -310,13 +307,59 @@ fn file_identity(file: &Path) -> PathBuf {
     file.to_path_buf()
 }
 
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum ModuleIdentity {
+    File(PathBuf),
+    Bundled(BundledModule),
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum BundledModule {
+    File,
+    Path,
+    Process,
+    Text,
+}
+
+impl BundledModule {
+    fn resolve(path: &[String]) -> Option<Self> {
+        let [namespace, name] = path else {
+            return None;
+        };
+        if namespace != "stdlib" {
+            return None;
+        }
+        match name.as_str() {
+            "file" => Some(Self::File),
+            "path" => Some(Self::Path),
+            "process" => Some(Self::Process),
+            "text" => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    fn source(self) -> (&'static str, &'static str) {
+        match self {
+            Self::File => ("stdlib::file", include_str!("../../stdlib/file.vita")),
+            Self::Path => ("stdlib::path", include_str!("../../stdlib/path.vita")),
+            Self::Process => ("stdlib::process", include_str!("../../stdlib/process.vita")),
+            Self::Text => ("stdlib::text", include_str!("../../stdlib/text.vita")),
+        }
+    }
+}
+
 struct Loader<'a> {
+    packages: super::package_imports::PackageImports,
     source: String,
     locations: Vec<Location>,
     next_line: usize,
     items: Vec<Item>,
-    loaded: BTreeMap<PathBuf, Exports>,
-    visiting: BTreeSet<PathBuf>,
+    loaded: BTreeMap<ModuleIdentity, Exports>,
+    // The index is the temporary namespace ID assigned immediately after
+    // linking a file's dependencies.
+    modules: Vec<ModuleIdentity>,
+    resolved_imports: Vec<(PathBuf, Imports)>,
+    visiting: BTreeSet<ModuleIdentity>,
     overlays: BTreeMap<PathBuf, (&'a Path, &'a str)>,
 }
 
@@ -332,7 +375,10 @@ impl<'a> Loader<'a> {
             next_line: 2 + source.bytes().filter(|c| *c == b'\n').count(),
             items: Vec::new(),
             loaded: BTreeMap::new(),
-            visiting: BTreeSet::from([file_identity(path)]),
+            modules: Vec::new(),
+            resolved_imports: Vec::new(),
+            packages: Default::default(),
+            visiting: BTreeSet::new(),
             overlays: BTreeMap::new(),
         }
     }
@@ -341,11 +387,19 @@ impl<'a> Loader<'a> {
         &mut self,
         program: &mut Program,
         path: &Path,
+        origin: Option<&Path>,
         output: Option<&Path>,
+        library: bool,
     ) -> Result<(), LocatedDiagnostic> {
-        let imports = self.resolve(program, path, path, 0)?;
+        let origin = origin.map(file_identity);
+        if let Some(file) = &origin {
+            self.visiting.insert(ModuleIdentity::File(file.clone()));
+        }
+        let imports = self.resolve(program, origin.as_deref(), path, 0, false)?;
         if let Some(target) = output.and_then(|p| p.canonicalize().ok())
-            && self.loaded.contains_key(&target)
+            && self
+                .loaded
+                .contains_key(&ModuleIdentity::File(target.clone()))
         {
             return Err(LocatedDiagnostic::at_start(
                 path,
@@ -355,7 +409,18 @@ impl<'a> Loader<'a> {
                 )),
             ));
         }
-        Namespace::apply(program, String::new(), imports, 0)
+        // A standalone library must give its declarations the same identities
+        // they have when linked into a consuming project.
+        let prefix = if library {
+            let prefix = format!("#m{}.", self.modules.len());
+            self.modules.push(ModuleIdentity::File(
+                origin.expect("a library entry has a file"),
+            ));
+            prefix
+        } else {
+            String::new()
+        };
+        Namespace::apply(program, prefix, imports, 0)
             .map_err(|error| LocatedDiagnostic::at_start(path, error))?;
         program.items.append(&mut self.items);
         Ok(())
@@ -363,11 +428,10 @@ impl<'a> Loader<'a> {
 
     fn read(
         &mut self,
-        file: &Path,
+        identity: ModuleIdentity,
         origin: &Path,
         depth: usize,
     ) -> Result<Exports, LocatedDiagnostic> {
-        let identity = file_identity(file);
         if let Some(exports) = self.loaded.get(&identity) {
             return Ok(exports.clone());
         }
@@ -375,19 +439,28 @@ impl<'a> Loader<'a> {
         if depth > 128 {
             return Err(from_importer("import nesting exceeds 128 modules".into()));
         }
+        let (path, file, bundled_source) = match &identity {
+            ModuleIdentity::File(file) => (file.as_path(), Some(file.as_path()), None),
+            ModuleIdentity::Bundled(module) => {
+                let (name, source) = module.source();
+                (Path::new(name), None, Some(source))
+            }
+        };
         if !self.visiting.insert(identity.clone()) {
             return Err(from_importer(format!(
                 "cyclic import of {}",
-                identity.display()
+                path.display()
             )));
         }
         let disk_source;
-        let (path, source) = if let Some(&(path, source)) = self.overlays.get(&identity) {
+        let (path, source) = if let Some(source) = bundled_source {
+            (path, source)
+        } else if let Some(&(path, source)) = self.overlays.get(path) {
             (path, source)
         } else {
-            disk_source = std::fs::read_to_string(&identity)
-                .map_err(|error| from_importer(format!("{}: {error}", identity.display())))?;
-            (identity.as_path(), disk_source.as_str())
+            disk_source = std::fs::read_to_string(path)
+                .map_err(|error| from_importer(format!("{}: {error}", path.display())))?;
+            (path, disk_source.as_str())
         };
         let mut module = parse(path, source)?;
         if !module.body.statements.is_empty() || module.body.tail.is_some() {
@@ -396,7 +469,13 @@ impl<'a> Loader<'a> {
                 problem("imported module has executable top-level code"),
             ));
         }
-        let names = self.resolve(&mut module, &identity, path, depth)?;
+        let names = self.resolve(
+            &mut module,
+            file,
+            path,
+            depth,
+            matches!(identity, ModuleIdentity::Bundled(_)),
+        )?;
         self.source.push('\n');
         let offset = self.source.len();
         self.locations.push(Location {
@@ -406,11 +485,12 @@ impl<'a> Loader<'a> {
         });
         self.source.push_str(source);
         self.next_line += source.bytes().filter(|c| *c == b'\n').count() + 1;
-        let prefix = format!("#m{}.", self.loaded.len());
+        let prefix = format!("#m{}.", self.modules.len());
         let exports = Namespace::apply(&mut module, prefix, names, offset)
             .map_err(|error| LocatedDiagnostic::at_start(path, error))?;
         self.items.extend(module.items);
         self.visiting.remove(&identity);
+        self.modules.push(identity.clone());
         self.loaded.insert(identity, exports.clone());
         Ok(exports)
     }
@@ -418,24 +498,59 @@ impl<'a> Loader<'a> {
     fn resolve(
         &mut self,
         p: &mut Program,
-        origin: &Path,
+        origin: Option<&Path>,
         document: &Path,
         depth: usize,
+        bundled: bool,
     ) -> Result<Imports, LocatedDiagnostic> {
         let mut map = Imports::new();
         for path in imports(p) {
-            let exports = if let Some(b) = builtin(&path) {
+            let exports = if let Some(b) = builtin(&path, bundled) {
                 b
-            } else {
+            } else if let Some(module) = BundledModule::resolve(&path) {
+                self.read(ModuleIdentity::Bundled(module), document, depth + 1)?
+            } else if let Some(origin) = origin {
                 let mut file = origin.parent().unwrap_or(Path::new(".")).to_path_buf();
                 for component in &path {
                     file.push(component);
                 }
                 file.set_extension("vita");
-                self.read(&file, document, depth + 1)?
+                if let [alias] = path.as_slice()
+                    && let Some(entry) = self
+                        .packages
+                        .dependency(origin, alias)
+                        .map_err(|error| LocatedDiagnostic::at_start(document, error))?
+                {
+                    if file.exists() || self.overlays.contains_key(&file_identity(&file)) {
+                        return Err(LocatedDiagnostic::at_start(
+                            document,
+                            problem(format!(
+                                "import `{alias}` names both a local module and a Venus dependency"
+                            )),
+                        ));
+                    }
+                    file = entry;
+                }
+                self.read(
+                    ModuleIdentity::File(file_identity(&file)),
+                    document,
+                    depth + 1,
+                )?
+            } else {
+                return Err(LocatedDiagnostic::at_start(
+                    document,
+                    problem(format!(
+                        "import `{}` requires a module file",
+                        path.join("::")
+                    )),
+                ));
             };
             bind_import(&mut map, &path, exports)
                 .map_err(|error| LocatedDiagnostic::at_start(document, error))?;
+        }
+        if !map.is_empty() {
+            self.resolved_imports
+                .push((document.to_owned(), map.clone()));
         }
         Ok(map)
     }
@@ -457,6 +572,25 @@ impl<'a> Loader<'a> {
             path: location.path.clone(),
             span,
             diagnostic,
+        }
+    }
+
+    fn remap_checked_spans(&self, program: &mut crate::Program) {
+        if self.locations.len() == 1 {
+            return;
+        }
+        // The checker uses combined line numbers to recover file names for
+        // diagnostics. Executable checks use coordinates in the defining file.
+        let remap = |span: &mut Span| {
+            let index = self
+                .locations
+                .partition_point(|location| location.line <= span.line);
+            if let Some(location) = index.checked_sub(1).and_then(|i| self.locations.get(i)) {
+                span.line -= location.line - 1;
+            }
+        };
+        for function in &mut program.functions {
+            super::spans::remap_block(&mut function.body, &remap);
         }
     }
 }
@@ -483,18 +617,205 @@ fn diagnostic_range(source: &str, span: Span) -> std::ops::Range<usize> {
     source.len()..source.len()
 }
 
-pub(super) fn compile_path(
+pub(crate) fn compile_path(
     path: &Path,
     src: &str,
     output: Option<&Path>,
+    library: bool,
 ) -> Result<crate::Program, Diagnostic> {
+    compile(Some(path), src, output, library)
+}
+
+pub(crate) struct PreparedPath {
+    path: PathBuf,
+    root: PathBuf,
+    library: bool,
+    program: Program,
+    loader: Loader<'static>,
+    root_owner: String,
+    module_owners: Vec<String>,
+}
+
+pub(crate) struct BuildProvenance {
+    pub(crate) owners: Vec<String>,
+    pub(crate) function_keys: Vec<String>,
+}
+
+pub(crate) fn prepare_path(
+    path: &Path,
+    src: &str,
+    output: Option<&Path>,
+    library: bool,
+) -> Result<PreparedPath, Diagnostic> {
+    let (program, loader) = prepare(path, Some(path), src, output, library)?;
+    let root = file_identity(path);
+    let fallback = root.parent().unwrap_or(&root);
+    let root_owner = owner(&root, fallback);
+    let module_owners = loader
+        .modules
+        .iter()
+        .map(|module| match module {
+            ModuleIdentity::File(file) => owner(file, fallback),
+            ModuleIdentity::Bundled(_) => "stdlib".to_owned(),
+        })
+        .collect();
+    Ok(PreparedPath {
+        path: path.to_path_buf(),
+        root,
+        library,
+        program,
+        loader,
+        root_owner,
+        module_owners,
+    })
+}
+
+fn owner(file: &Path, fallback: &Path) -> String {
+    let root = super::package_imports::project_root(file).unwrap_or(fallback);
+    root.to_str()
+        .map_or_else(|| format!("{root:?}"), str::to_owned)
+}
+
+impl PreparedPath {
+    /// Linked source bytes, file boundaries and canonical resolution must agree
+    /// before a build may reuse previously checked code.
+    pub(crate) fn fingerprint(&self) -> Vec<u8> {
+        let locations: Vec<_> = self
+            .loader
+            .locations
+            .iter()
+            .map(|location| (location.start, location.line, &location.path))
+            .collect();
+        format!(
+            "{:?}",
+            (
+                &self.root,
+                self.library,
+                &self.root_owner,
+                &self.module_owners,
+                &locations,
+                &self.loader.resolved_imports,
+                &self.loader.source,
+            )
+        )
+        .into_bytes()
+    }
+
+    pub(crate) fn lower(self) -> Result<(crate::Program, BuildProvenance), Diagnostic> {
+        let mut keys = Vec::new();
+        let mut program =
+            crate::redesign::lower_with_keys(self.program, &self.loader.source, &mut keys)
+                .map_err(|error| self.loader.locate(error).for_compiler(&self.path))?;
+        self.loader.remap_checked_spans(&mut program);
+        let owners = program
+            .functions
+            .iter()
+            .map(|function| {
+                super::module_of(&function.name)
+                    .map_or(&self.root_owner, |module| &self.module_owners[module])
+                    .clone()
+            })
+            .collect();
+        let root = stable_path(&self.root);
+        let modules: Vec<_> = self
+            .loader
+            .modules
+            .iter()
+            .map(|identity| match identity {
+                ModuleIdentity::File(file) => stable_path(file),
+                ModuleIdentity::Bundled(module) => module.source().0.to_owned(),
+            })
+            .collect();
+        let function_keys = program
+            .functions
+            .iter()
+            .zip(keys)
+            .map(|(function, key)| {
+                let file =
+                    super::module_of(&function.name).map_or(&root, |module| &modules[module]);
+                format!("{file}|{}", stable_key(&key, &modules))
+            })
+            .collect();
+        Ok((
+            program,
+            BuildProvenance {
+                owners,
+                function_keys,
+            },
+        ))
+    }
+}
+
+fn stable_path(path: &Path) -> String {
+    use std::fmt::Write;
+    let mut key = String::new();
+    for byte in path.as_os_str().as_encoded_bytes() {
+        write!(key, "{byte:02x}").expect("writing to a string");
+    }
+    key
+}
+
+fn stable_key(key: &str, modules: &[String]) -> String {
+    let mut stable = String::new();
+    let mut rest = key;
+    while let Some((before, after)) = rest.split_once("#m") {
+        stable.push_str(before);
+        if let Some((id, suffix)) = after.split_once('.')
+            && let Ok(id) = id.parse::<usize>()
+            && let Some(module) = modules.get(id)
+        {
+            stable.push_str("#module:");
+            stable.push_str(module);
+            stable.push('.');
+            rest = suffix;
+        } else {
+            stable.push_str("#m");
+            rest = after;
+        }
+    }
+    stable.push_str(rest);
+    stable
+}
+
+pub(crate) fn compile_inline(source: &str) -> Result<crate::Program, Diagnostic> {
+    compile(None, source, None, false)
+}
+
+fn compile(
+    origin: Option<&Path>,
+    src: &str,
+    output: Option<&Path>,
+    library: bool,
+) -> Result<crate::Program, Diagnostic> {
+    let path = origin.unwrap_or(Path::new("<memory>"));
+    let (program, loader) = prepare(path, origin, src, output, library)?;
+    let mut program = crate::redesign::lower(program, &loader.source)
+        .map_err(|error| loader.locate(error).for_compiler(path))?;
+    loader.remap_checked_spans(&mut program);
+    Ok(program)
+}
+
+fn prepare(
+    path: &Path,
+    origin: Option<&Path>,
+    src: &str,
+    output: Option<&Path>,
+    library: bool,
+) -> Result<(Program, Loader<'static>), Diagnostic> {
     let mut program = parse(path, src).map_err(|error| error.for_compiler(path))?;
+    if library && !is_library(&program) {
+        return Err(problem(
+            "a library entry must contain declarations only and have no main function",
+        ));
+    }
     let mut loader = Loader::new(path, src);
     loader
-        .link(&mut program, path, output)
+        .link(&mut program, path, origin, output, library)
         .map_err(|error| error.for_compiler(path))?;
-    crate::redesign::lower(program, &loader.source)
-        .map_err(|error| loader.locate(error).for_compiler(path))
+    if library {
+        add_check_entry(&mut program);
+    }
+    Ok((program, loader))
 }
 
 pub(crate) fn analyze(
@@ -509,28 +830,245 @@ pub(crate) fn analyze(
         .iter()
         .map(|(path, source)| (file_identity(path), (path.as_path(), source.as_str())))
         .collect();
-    loader.link(&mut program, path, None)?;
-    if program.body.statements.is_empty()
-        && program.body.tail.is_none()
-        && !program
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Function(function) if function.name == "main"))
-    {
-        // Supply an entry point so the compiler can check a library on its own.
-        program.items.push(Item::Function(Function {
-            public: false,
-            name: "main".into(),
-            generics: Vec::new(),
-            params: Vec::new(),
-            return_type: None,
-            body: Block {
-                statements: Vec::new(),
-                tail: None,
-            },
-        }));
+    loader.link(&mut program, path, Some(path), None, false)?;
+    if is_library(&program) {
+        add_check_entry(&mut program);
     }
     crate::redesign::lower_with_hovers(program, &loader.source, hovers)
         .map(|_| ())
         .map_err(|error| loader.locate(error).into())
+}
+
+fn is_library(program: &Program) -> bool {
+    program.body.statements.is_empty()
+        && program.body.tail.is_none()
+        && !program
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Function(f) if f.name == "main"))
+}
+
+fn add_check_entry(program: &mut Program) {
+    program.items.push(Item::Function(Function {
+        public: false,
+        name: "main".into(),
+        generics: vec![],
+        params: vec![],
+        return_type: None,
+        body: Block {
+            statements: vec![],
+            tail: None,
+        },
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "vita-module-provenance-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn planet(&self, name: &str) -> PathBuf {
+            let dir = self.0.join(name);
+            fs::create_dir_all(dir.join("build/.venus")).unwrap();
+            fs::create_dir(dir.join(".venus")).unwrap();
+            fs::write(dir.join("venus.toml"), "[project]\nname = \"same\"\n").unwrap();
+            dir
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn stable_specialized_keys_survive_import_reordering() {
+        let scratch = Scratch::new();
+        let app = scratch.planet("app");
+        let a = scratch.planet("a");
+        let b = scratch.planet("b");
+        let main = app.join("main.vita");
+        fs::write(
+            a.join("lib.vita"),
+            "@fn item<T>(n: T) { $next = || n; next() }",
+        )
+        .unwrap();
+        fs::write(
+            b.join("lib.vita"),
+            "@fn item(n: i32) { n + 1 } struct Box { value: i32 } @fn read(boxed: Box) { boxed.value }",
+        )
+        .unwrap();
+        fs::write(
+            app.join("build/.venus/imports"),
+            format!(
+                "a\t{}\nb\t{}\n",
+                a.join("lib.vita").display(),
+                b.join("lib.vita").display()
+            ),
+        )
+        .unwrap();
+        fs::write(app.join(".venus/imports"), "invalid old map").unwrap();
+        let first = "#a; #b; print(a::item(1)); print(a::item(true)); b::item(2)";
+        let second = "#b; #a; print(a::item(1)); print(a::item(true)); b::item(2)";
+        let prepared = prepare_path(&main, first, None, false).unwrap();
+        let fingerprint = prepared.fingerprint();
+        assert_eq!(
+            fingerprint,
+            prepare_path(&main, first, None, false)
+                .unwrap()
+                .fingerprint()
+        );
+        let (program, provenance) = prepared.lower().unwrap();
+        assert_eq!(program.functions.len(), provenance.owners.len());
+        assert_eq!(program.functions.len(), provenance.function_keys.len());
+        assert_eq!(provenance.owners[program.entry], app.to_str().unwrap());
+        assert_eq!(
+            provenance
+                .owners
+                .iter()
+                .filter(|owner| *owner == a.to_str().unwrap())
+                .count(),
+            4,
+        );
+        assert_eq!(
+            provenance
+                .owners
+                .iter()
+                .filter(|owner| *owner == b.to_str().unwrap())
+                .count(),
+            2,
+        );
+
+        let reordered = prepare_path(&main, second, None, false).unwrap();
+        assert_ne!(fingerprint, reordered.fingerprint());
+        let (_, second_provenance) = reordered.lower().unwrap();
+        let pairs = |provenance: BuildProvenance| -> BTreeSet<_> {
+            provenance
+                .owners
+                .into_iter()
+                .zip(provenance.function_keys)
+                .collect()
+        };
+        let first_pairs = pairs(provenance);
+        assert_eq!(first_pairs.len(), program.functions.len());
+        assert_eq!(first_pairs, pairs(second_provenance));
+
+        let standalone_source = fs::read_to_string(b.join("lib.vita")).unwrap();
+        let (_, standalone) = prepare_path(&b.join("lib.vita"), &standalone_source, None, true)
+            .unwrap()
+            .lower()
+            .unwrap();
+        let standalone_pairs = pairs(standalone);
+        assert_eq!(
+            standalone_pairs.intersection(&first_pairs).count(),
+            2,
+            "the standalone library and its consumer should agree on the library symbol",
+        );
+    }
+
+    #[test]
+    fn fingerprint_captures_alias_rebinding_between_already_loaded_files() {
+        let scratch = Scratch::new();
+        let app = scratch.planet("app");
+        let main = app.join("main.vita");
+        let one = app.join("one.vita");
+        let two = app.join("two.vita");
+        fs::write(&one, "@fn item() { 1 }").unwrap();
+        fs::write(&two, "@fn item() { 2 }").unwrap();
+        let source = "#first; #second; #selected; selected::item()";
+        let prepare = |selected: &Path| {
+            fs::write(
+                app.join("build/.venus/imports"),
+                format!(
+                    "first\t{}\nsecond\t{}\nselected\t{}\n",
+                    one.display(),
+                    two.display(),
+                    selected.display()
+                ),
+            )
+            .unwrap();
+            prepare_path(&main, source, None, false).unwrap()
+        };
+        let first = prepare(&one);
+        let second = prepare(&two);
+        assert_eq!(first.loader.source, second.loader.source);
+        assert_ne!(first.fingerprint(), second.fingerprint());
+        let run = |prepared: PreparedPath| {
+            let (program, _) = prepared.lower().unwrap();
+            crate::interpreter::execute(&program, 100_000).0.unwrap()
+        };
+        assert_eq!(run(first), crate::interpreter::Value::Integer(1));
+        assert_eq!(run(second), crate::interpreter::Value::Integer(2));
+    }
+
+    #[test]
+    fn imported_guard_uses_defining_file_coordinates() {
+        use crate::diagnostic::FailureKind;
+        use crate::interpreter::{self, RuntimeError};
+        use std::process::Command;
+
+        let scratch = Scratch::new();
+        let main = scratch.0.join("main.vita");
+        fs::write(
+            scratch.0.join("leaf.vita"),
+            "@fn quotient(x: i32) {\n  1 / x\n}",
+        )
+        .unwrap();
+        let source = "#leaf;\n\n\n leaf::quotient(0)";
+        let program = compile_path(&main, source, None, false).unwrap();
+        let (cached, _) = prepare_path(&main, source, None, false)
+            .unwrap()
+            .lower()
+            .unwrap();
+        let check = |program| {
+            let (result, _) = interpreter::execute(program, 100_000);
+            let Err(RuntimeError::Failure { kind, span }) = result else {
+                panic!("expected a checked failure, got {result:?}");
+            };
+            assert_eq!(kind, FailureKind::DivisionByZero);
+            assert_eq!(span.line, 2);
+            kind.diagnostic(span)
+        };
+        let expected = check(&program);
+        assert_eq!(check(&cached), expected);
+
+        let llvm = scratch.0.join("guard.ll");
+        let bin = scratch.0.join("guard");
+        fs::write(&llvm, crate::llvm::emit(&program)).unwrap();
+        assert!(
+            Command::new("opt")
+                .args(["-passes=verify", "-disable-output"])
+                .arg(&llvm)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for level in ["-O0", "-O2"] {
+            let build = Command::new("clang")
+                .arg(level)
+                .arg(&llvm)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(build.status.success(), "{build:?}");
+            let run = Command::new(&bin).output().unwrap();
+            assert_eq!(run.status.code(), Some(70));
+            assert_eq!(run.stderr, expected.as_bytes());
+        }
+    }
 }

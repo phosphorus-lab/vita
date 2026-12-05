@@ -7,10 +7,10 @@ fn nominal_enum_payload_and_exhaustive_match() {
     assert_output(
         "
         enum Reading { Ready(i32), Pending, }
-        fn fetch($bool ready) -> Reading {
+        fn fetch(ready: bool) -> Reading {
             ready ? { Reading::Ready(11) }! { Reading::Pending }
         }
-        $value = fetch(true) => { Reading::Pending => 0, Reading::Ready($n) => n + 1, };
+        $value = fetch(true) => { Reading::Pending => 0, Reading::Ready(n) => n + 1, };
         print(value);
         ",
         "12\n",
@@ -22,16 +22,16 @@ fn result_match_can_forward_an_error() {
     assert_output(
         "
         enum Result<D, E> { Ok(D), Err(E), }
-        fn twice($Result<i32, i32> input) -> Result<i32, i32> {
+        fn twice(input: Result<i32, i32>) -> Result<i32, i32> {
             input => {
-                Result::Ok($value) => Result::Ok(value * 2),
-                Result::Err($error) => Result::Err(error),
+                Result::Ok(value) => Result::Ok(value * 2),
+                Result::Err(error) => Result::Err(error),
             }
         }
-        $Result<i32, i32> reading = Result::Err(19);
+        $reading: Result<i32, i32> = Result::Err(19);
         twice(reading) => {
-            Result::Ok($value) => print(value),
-            Result::Err($error) => print(error),
+            Result::Ok(value) => print(value),
+            Result::Err(error) => print(error),
         };
         ",
         "19\n",
@@ -42,7 +42,7 @@ fn result_match_can_forward_an_error() {
 fn evaluates_the_matched_value_once_in_source_order() {
     assert_output(
         "
-        fn source($i32 count) { &count += 1; true }
+        fn source(count: i32) { &count += 1; true }
         $count = 0;
         $value = source(count) => { false => 1 / 0, true => 7, true => 1 / 0, };
         print(count);
@@ -84,26 +84,26 @@ fn character_and_string_patterns_match_values() {
 fn payload_patterns_bind_shared_cells_and_nested_values() {
     assert_output(
         "
-        struct Stats { $i32 count, }
+        struct Stats { count: i32, }
         impl Stats {
             fn init() { .{ count = 7 } }
             fn read() { .count }
         }
         enum Entry { Count(i32), Data(Stats), }
-        fn first($Entry entry) {
-            entry => { Entry::Count($n) => n, Entry::Data($stats) => stats.read(), }
+        fn first(entry: Entry) {
+            entry => { Entry::Count(n) => n, Entry::Data(stats) => stats.read(), }
         }
         $value = 10;
         $entry = Entry::Count(value);
-        entry => { Entry::Count($n) => { &n += 3; }, };
+        entry => { Entry::Count(n) => { &n += 3; }, };
         print(value);
         print(first(entry));
-        $Result<Entry, str> result = Result::Ok(Entry::Data(Stats::init()));
+        $result: Result<Entry, str> = Result::Ok(Entry::Data(Stats::init()));
         result => {
-            Result::Ok($e) => print(first(e)),
-            Result::Err($message) => print(message),
+            Result::Ok(e) => print(first(e)),
+            Result::Err(message) => print(message),
         };
-        $Entry[2] entries = [entry, Entry::Count(5)];
+        $entries: Entry[2] = [entry, Entry::Count(5)];
         print(first(entries[1]));
         ",
         "13\n13\n7\n5\n",
@@ -115,22 +115,22 @@ fn enum_fields_captures_and_returned_strings_keep_their_values() {
     assert_output(
         r#"
         enum Message { Reading(i32), Text(str), }
-        struct Envelope { $Message message, }
+        struct Envelope { message: Message, }
         impl Envelope {
-            fn init($Message message) { .{ message = message } }
+            fn init(message: Message) { .{ message = message } }
             fn open() { .message }
         }
         fn make() { Message::Text("ข้อความ") }
         $envelope = Envelope::init(make());
         $show = || envelope.open() => {
-            Message::Reading($number) => print(number),
-            Message::Text($text) => print(text),
+            Message::Reading(number) => print(number),
+            Message::Text(text) => print(text),
         };
         show();
         "#,
         "ข้อความ\n",
     );
-    assert_error("enum E { Wrap(R) } struct R { $E e, } print(1);");
+    assert_error("enum E { Wrap(R) } struct R { e: E, } print(1);");
     assert_error("enum E { Wrap(E) } print(1);");
 }
 
@@ -138,22 +138,22 @@ fn enum_fields_captures_and_returned_strings_keep_their_values() {
 fn paired_result_arms_infer_success_and_error_types_independently() {
     assert_output(
         r#"
-        fn parse($bool fail) -> Result<i32, str> {
+        fn parse(fail: bool) -> Result<i32, str> {
             fail ? { Result::Err("invalid") }! { Result::Ok(21) }
         }
-        fn parse_label($bool fail) {
+        fn parse_label(fail: bool) {
             parse(fail) => {
-                Result::Ok($n) => Result::Ok(n * 2i32 > 10),
-                Result::Err($error) => Result::Err(error),
+                Result::Ok(n) => Result::Ok(n * 2i32 > 10),
+                Result::Err(error) => Result::Err(error),
             }
         }
         parse_label(false) => {
-            Result::Ok($label) => print(label),
-            Result::Err($error) => print(error),
+            Result::Ok(label) => print(label),
+            Result::Err(error) => print(error),
         };
         parse_label(true) => {
-            Result::Ok($label) => print(label),
-            Result::Err($error) => print(error),
+            Result::Ok(label) => print(label),
+            Result::Err(error) => print(error),
         };
         "#,
         "true\ninvalid\n",
@@ -165,7 +165,7 @@ fn exhaustive_match_statements_can_return_from_each_arm() {
     assert_output(
         "
         enum State { A, B, }
-        fn choose($State state) -> i32 {
+        fn choose(state: State) -> i32 {
             state => {
                 State::A => { return 20; },
                 State::B => { return 22; },
@@ -182,7 +182,7 @@ fn wide_scalar_matches_keep_flat_control_flow_and_evaluate_the_scrutinee_once() 
     use std::fmt::Write;
 
     let mut source = "
-        fn selected($i32 count) { &count += 1; 200 }
+        fn selected(count: i32) { &count += 1; 200 }
         $count = 0;
         $value = selected(count) => {
     "

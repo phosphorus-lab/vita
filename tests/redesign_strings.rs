@@ -10,7 +10,7 @@ fn selects_frame_backing_and_owns_strings_that_escape() {
             print(message);
         }
         fn make() -> str { "a returned phrase" }
-        fn replace($str message) {
+        fn replace(message: str) {
             &message = "escaped through a parameter";
         }
         fn main() {

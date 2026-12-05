@@ -10,74 +10,6 @@ declare i32 @ferror(ptr)
 declare i32 @feof(ptr)
 declare void @clearerr(ptr)
 
-; Restrict the first continuation after E0, ED, F0 and F4 to exclude
-; overlong encodings, surrogates and code points beyond U+10FFFF.
-define internal { i8, i8 } @__vita_utf8_first_tail_bounds(i8 %first) {
-entry:
-  %e0 = icmp eq i8 %first, 224
-  %ed = icmp eq i8 %first, 237
-  %f0 = icmp eq i8 %first, 240
-  %f4 = icmp eq i8 %first, 244
-  %lower.non.e0 = select i1 %f0, i8 144, i8 128
-  %lower = select i1 %e0, i8 160, i8 %lower.non.e0
-  %upper.non.ed = select i1 %f4, i8 143, i8 191
-  %upper = select i1 %ed, i8 159, i8 %upper.non.ed
-  %lower.field = insertvalue { i8, i8 } poison, i8 %lower, 0
-  %bounds = insertvalue { i8, i8 } %lower.field, i8 %upper, 1
-  ret { i8, i8 } %bounds
-}
-
-define internal i1 @__vita_input_valid_utf8(ptr %input, i64 %length) {
-entry:
-  br label %next
-next:
-  %index = phi i64 [ 0, %entry ], [ %first.tail, %lead ], [ %advance, %continuation.done ]
-  %end = icmp eq i64 %index, %length
-  br i1 %end, label %valid, label %lead
-lead:
-  %first.addr = getelementptr inbounds i8, ptr %input, i64 %index
-  %first = load i8, ptr %first.addr
-  %first.tail = add i64 %index, 1
-  %ascii = icmp ult i8 %first, 128
-  br i1 %ascii, label %next, label %multibyte
-multibyte:
-  %low = icmp uge i8 %first, 194
-  %high = icmp ule i8 %first, 244
-  %legal = and i1 %low, %high
-  %two = icmp ult i8 %first, 224
-  %three = icmp ult i8 %first, 240
-  %large.width = select i1 %three, i64 3, i64 4
-  %width = select i1 %two, i64 2, i64 %large.width
-  %remaining = sub i64 %length, %index
-  %fits = icmp uge i64 %remaining, %width
-  %complete = and i1 %fits, %legal
-  br i1 %complete, label %limits, label %invalid
-limits:
-  %advance = add i64 %index, %width
-  %bounds = call { i8, i8 } @__vita_utf8_first_tail_bounds(i8 %first)
-  %lower = extractvalue { i8, i8 } %bounds, 0
-  %upper = extractvalue { i8, i8 } %bounds, 1
-  br label %continuation
-continuation:
-  %offset = phi i64 [ %first.tail, %limits ], [ %tail.next, %continuation.done ]
-  %min = phi i8 [ %lower, %limits ], [ 128, %continuation.done ]
-  %max = phi i8 [ %upper, %limits ], [ 191, %continuation.done ]
-  %tail.addr = getelementptr inbounds i8, ptr %input, i64 %offset
-  %tail = load i8, ptr %tail.addr
-  %tail.low = icmp uge i8 %tail, %min
-  %tail.high = icmp ule i8 %tail, %max
-  %tail.valid = and i1 %tail.low, %tail.high
-  br i1 %tail.valid, label %continuation.done, label %invalid
-continuation.done:
-  %tail.next = add i64 %offset, 1
-  %character.done = icmp eq i64 %tail.next, %advance
-  br i1 %character.done, label %next, label %continuation
-valid:
-  ret i1 true
-invalid:
-  ret i1 false
-}
-
 define internal ptr @__vita_read_character() {
 entry:
   call i32 @fflush(ptr null)
@@ -90,7 +22,7 @@ error:
   ret ptr %error.result
 success:
   %value = zext i32 %character to i128
-  %success.result = call ptr @__vita_input_result(i128 0, i128 %value, i1 false)
+  %success.result = call ptr @__vita_scalar_result(i128 0, i128 %value, i1 false)
   ret ptr %success.result
 }
 
@@ -133,12 +65,12 @@ check_cr:
   br label %validate
 validate:
   %length = phi i64 [ %trimmed.lf, %check_lf ], [ %trimmed.cr, %check_cr ]
-  %utf8 = call i1 @__vita_input_valid_utf8(ptr %buffer, i64 %length)
+  %utf8 = call i1 @__vita_valid_utf8(ptr %buffer, i64 %length)
   br i1 %utf8, label %success, label %error
 success:
   %payload = call i128 @__vita_text_copy(ptr %buffer, i64 %length)
   call void @free(ptr %buffer)
-  %line = call ptr @__vita_input_result(i128 0, i128 %payload, i1 true)
+  %line = call ptr @__vita_scalar_result(i128 0, i128 %payload, i1 true)
   ret ptr %line
 error:
   %error.code = phi i32 [ %status, %empty_or_error ], [ -2, %validate ]
@@ -157,22 +89,8 @@ entry:
   %bytes = select i1 %eof, ptr @.vita.input.eof, ptr %non_eof.bytes
   %length = select i1 %eof, i64 12, i64 %non_eof.length
   %payload = call i128 @__vita_text_copy(ptr %bytes, i64 %length)
-  %result = call ptr @__vita_input_result(i128 1, i128 %payload, i1 true)
+  %result = call ptr @__vita_scalar_result(i128 1, i128 %payload, i1 true)
   ret ptr %result
-}
-
-define internal ptr @__vita_input_result(i128 %tag, i128 %payload, i1 %has.text) {
-entry:
-  %map = call ptr @__vita_array_new(i64 2)
-  %tag.cell = call ptr @__vita_cell_new(i128 %tag, i1 false)
-  %tag.slot = call ptr @__vita_array_at(ptr %map, i64 0)
-  %tag.entry = insertvalue { ptr, i1 } zeroinitializer, ptr %tag.cell, 0
-  store { ptr, i1 } %tag.entry, ptr %tag.slot
-  %payload.cell = call ptr @__vita_cell_new(i128 %payload, i1 %has.text)
-  %payload.slot = call ptr @__vita_array_at(ptr %map, i64 1)
-  %payload.entry = insertvalue { ptr, i1 } zeroinitializer, ptr %payload.cell, 0
-  store { ptr, i1 } %payload.entry, ptr %payload.slot
-  ret ptr %map
 }
 
 ; Each successful scalar is nonnegative. The negative sentinels are EOF,

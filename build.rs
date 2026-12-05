@@ -4,6 +4,8 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(vita_host_quad)");
+    println!("cargo:rustc-check-cfg=cfg(vita_host_stdlib)");
+    println!("cargo:rerun-if-changed=runtime/host.c");
     println!("cargo:rerun-if-changed=runtime/quad.c");
     println!("cargo:rerun-if-changed=runtime/stack.c");
     println!("cargo:rerun-if-env-changed=CC");
@@ -14,7 +16,7 @@ fn main() {
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut archive = Command::new(env::var_os("AR").unwrap_or_else(|| "ar".into()));
     archive.arg("rcs").arg(dir.join("libvita_host.a"));
-    for name in ["quad", "stack"] {
+    for name in ["quad", "stack", "host"] {
         let obj = dir.join(format!("{name}.o"));
         let build = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
             .args(["-std=gnu11", "-O2", "-fPIC", "-c"])
@@ -30,5 +32,7 @@ fn main() {
     assert!(archive.success(), "could not archive interpreter support");
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=static=vita_host");
+    println!("cargo:rustc-link-lib=m");
     println!("cargo:rustc-cfg=vita_host_quad");
+    println!("cargo:rustc-cfg=vita_host_stdlib");
 }

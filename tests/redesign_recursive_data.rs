@@ -8,10 +8,10 @@ fn walks_a_recursive_enum_by_matching_its_payload() {
         "
         enum List { End, Next(List) }
 
-        fn length($List list) -> i32 {
+        fn length(list: List) -> i32 {
             list => {
                 List::End => 0,
-                List::Next($tail) => 1 + length(tail),
+                List::Next(tail) => 1 + length(tail),
             }
         }
 
@@ -39,7 +39,7 @@ fn dropping_a_long_list_does_not_recurse_on_the_host_stack() {
 
         build() => {
             List::End => print(0),
-            List::Next($tail) => print(1),
+            List::Next(tail) => print(1),
         };
         print(42);
         ",
@@ -52,26 +52,26 @@ fn recursive_record_and_enum_keep_their_fields_and_shared_cells() {
     assert_output(
         r#"
         enum Chain { End, Link(Node) }
-        struct Node { $i32 cost, $str name, $Chain next }
+        struct Node { cost: i32, name: str, next: Chain }
 
-        fn sum($Chain chain) -> i32 {
+        fn sum(chain: Chain) -> i32 {
             chain => {
                 Chain::End => 0,
-                Chain::Link($node) => node.cost + sum(node.next),
+                Chain::Link(node) => node.cost + sum(node.next),
             }
         }
 
         $cost = 2;
-        $Node leaf = .{ cost = cost, name = "last", next = Chain::End };
-        $Node head = .{ cost = 3, name = "first", next = Chain::Link(leaf) };
+        $leaf: Node = .{ cost = cost, name = "last", next = Chain::End };
+        $head: Node = .{ cost = 3, name = "first", next = Chain::Link(leaf) };
         $chain = Chain::Link(head);
         $alias = chain;
         &leaf.cost += 1;
         print(sum(chain));
         print(sum(alias));
         chain => {
-            Chain::Link($node) => node.next => {
-                Chain::Link($tail) => print(tail.name),
+            Chain::Link(node) => node.next => {
+                Chain::Link(tail) => print(tail.name),
                 Chain::End => print("end"),
             },
             Chain::End => print("end"),
@@ -86,19 +86,19 @@ fn generic_recursive_data_keeps_its_concrete_type_arguments() {
     assert_output(
         r#"
         enum List<T> { End, Next(Node<T>) }
-        struct Node<T> { $T item, $List<T> tail }
+        struct Node<T> { item: T, tail: List<T> }
 
-        fn first<T>($List<T> list, $T fallback) -> T {
+        fn first<T>(list: List<T>, fallback: T) -> T {
             list => {
                 List::End => fallback,
-                List::Next($node) => node.item,
+                List::Next(node) => node.item,
             }
         }
 
-        $Node<i32> integer = .{ item = 7, tail = List::End };
-        $Node<str> text = .{ item = "seven", tail = List::End };
-        $List<i32> integers = List::Next(integer);
-        $List<str> words = List::Next(text);
+        $integer: Node<i32> = .{ item = 7, tail = List::End };
+        $text: Node<str> = .{ item = "seven", tail = List::End };
+        $integers: List<i32> = List::Next(integer);
+        $words: List<str> = List::Next(text);
         print(first(integers, 0));
         print(first(words, ""));
         "#,
@@ -110,9 +110,9 @@ fn generic_recursive_data_keeps_its_concrete_type_arguments() {
 fn a_record_can_recur_through_an_array_of_children() {
     assert_output(
         "
-        struct Tree { $i32 weight, $Tree[] children }
+        struct Tree { weight: i32, children: Tree[] }
 
-        fn total($Tree tree) -> i32 {
+        fn total(tree: Tree) -> i32 {
             $sum = tree.weight;
             * $child:tree.children {
                 sum += total(child);
@@ -120,8 +120,8 @@ fn a_record_can_recur_through_an_array_of_children() {
             sum
         }
 
-        $Tree leaf = .{ weight = 2, children = [] };
-        $Tree branch = .{ weight = 3, children = [leaf, leaf] };
+        $leaf: Tree = .{ weight = 2, children = [] };
+        $branch: Tree = .{ weight = 3, children = [leaf, leaf] };
         total(branch)
         ",
         "7\n",
@@ -133,7 +133,7 @@ fn recursive_payloads_and_fields_remain_nominally_typed() {
     for source in [
         "enum List { End, Next(List) } $list = List::Next(1);",
         "enum List { End, Next(List) } enum Other { End } $list = List::Next(Other::End);",
-        "struct Tree { $Tree[] children } $Tree tree = .{ children = [1] };",
+        "struct Tree { children: Tree[] } $tree: Tree = .{ children = [1] };",
     ] {
         let error = vita::redesign::check(source).unwrap_err();
         assert!(error.message.contains("expected"), "{error:?}");
@@ -143,10 +143,10 @@ fn recursive_payloads_and_fields_remain_nominally_typed() {
 #[test]
 fn type_cycles_without_a_finite_base_report_errors() {
     for source in [
-        "struct R { $R next } print(1);",
-        "enum E { Wrap(R) } struct R { $E e } print(1);",
+        "struct R { next: R } print(1);",
+        "enum E { Wrap(R) } struct R { e: E } print(1);",
         "enum E { Wrap(E) } print(1);",
-        "struct R { $R[1] children } print(1);",
+        "struct R { children: R[1] } print(1);",
     ] {
         let error = vita::redesign::check(source).unwrap_err();
         assert!(error.message.contains("has no finite value"), "{error:?}");
@@ -156,8 +156,8 @@ fn type_cycles_without_a_finite_base_report_errors() {
 #[test]
 fn recursive_arguments_cannot_expand_without_bound() {
     let error = vita::redesign::check(
-        "enum List<T> { End, Next(List<Wrap<T>>) } struct Wrap<T> { $T value }
-         $List<i32> list = List::End;",
+        "enum List<T> { End, Next(List<Wrap<T>>) } struct Wrap<T> { value: T }
+         $list: List<i32> = List::End;",
     )
     .unwrap_err();
     assert!(error.message.contains("compiler limit"), "{error:?}");

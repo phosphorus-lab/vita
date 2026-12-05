@@ -1,10 +1,10 @@
 #stdlib::io;
 
 fn transfer(
-    $i32[] accounts,
-    $usize source,
-    $usize target,
-    $i32 amount
+    accounts: i32[],
+    source: usize,
+    target: usize,
+    amount: i32
 ) -> Result<i32[], str> {
     source < accounts.len() ? {
         target < accounts.len() ? {
@@ -28,21 +28,21 @@ fn transfer(
 }
 
 fn settle(
-    $i32[] accounts,
-    $i32 first,
-    $i32 second
+    accounts: i32[],
+    first: i32,
+    second: i32
 ) -> Result<i32[], str> {
     transfer(accounts, 0, 1, first) => {
-        Result::Ok($staged) => {
+        Result::Ok(staged) => {
             transfer(staged, 1, 2, second)
         },
-        Result::Err($reason) => {
+        Result::Err(reason) => {
             Result::Err(reason)
         },
     }
 }
 
-fn audit($i32[] accounts) {
+fn audit(accounts: i32[]) {
     $total = 0;
 
     * $balance:accounts {
@@ -55,7 +55,7 @@ fn audit($i32[] accounts) {
     io::print("");
 }
 
-fn increment($counter) {
+fn increment(counter) {
     &counter += 1;
 }
 
@@ -68,11 +68,11 @@ fn main() {
     audit(accounts);
 
     settle(accounts, 30, 100) => {
-        Result::Ok($updated) => {
+        Result::Ok(updated) => {
             accounts = updated;
             increment(success);
         },
-        Result::Err($reason) => {
+        Result::Err(reason) => {
             io::print(reason);
             increment(failed);
         },
@@ -82,11 +82,11 @@ fn main() {
     audit(accounts);
 
     settle(accounts, 30, 50) => {
-        Result::Ok($updated) => {
+        Result::Ok(updated) => {
             accounts = updated;
             increment(success);
         },
-        Result::Err($reason) => {
+        Result::Err(reason) => {
             io::print(reason);
             increment(failed);
         },

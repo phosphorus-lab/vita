@@ -2,7 +2,7 @@ use vita_parser::{ast::*, parse};
 
 #[test]
 fn binding_sharing_and_precedence() {
-    let program = parse("$i32[3] a = [1, 2 * 3, 4]; $b = a[0..2]; &b[0] += 1;").unwrap();
+    let program = parse("$a: i32[3] = [1, 2 * 3, 4]; $b = a[0..2]; &b[0] += 1;").unwrap();
     let [
         Stmt::Bind {
             ty: Some(Type::Array { len: Some(3), .. }),
@@ -41,17 +41,17 @@ fn parses_design_item_and_control_forms() {
     let source = r#"
         #network::{http, https};
         enum Result<D, E> { Ok(D), Err(E), }
-        struct Counter { $value, $i32 limit, }
+        struct Counter { value, limit: i32, }
         impl Counter {
             @fn init() { .{ value = 10, limit = 20, } }
             fn get() { .value }
-            fn add($n) { .value += n; }
+            fn add(n) { .value += n; }
         }
-        fn result($Result<i32, Result<i32, i32>> input) {
-            input => { Result::Ok($n) => n, Result::Err($err) => 0, }
+        fn result(input: Result<i32, Result<i32, i32>>) {
+            input => { Result::Ok(n) => n, Result::Err(err) => 0, }
         }
         $counter = Counter::init();
-        $add = |$i32 n| (&counter).add(n);
+        $add = |n: i32| (&counter).add(n);
         * $n:[1, 2, 3] { add(n); }
         ? true { add(1); }!? false { add(2); }! { add(3); }
         $count = true ? { 1 }! { 2 };
@@ -59,6 +59,62 @@ fn parses_design_item_and_control_forms() {
     let program = parse(source).unwrap();
     assert_eq!(program.items.len(), 5);
     assert_eq!(program.body.statements.len(), 5);
+}
+
+#[test]
+fn declaration_and_parameter_names_keep_their_spans() {
+    let source = "
+        struct Record { field: Container<i32[2]>, inferred }
+        fn get(argument: Container<i32[2]>, other) {
+            $local: Container<i32[2]> = argument;
+            |typed: i32, untyped| local.value[typed] + untyped
+        }
+    ";
+    let program = parse(source).unwrap();
+    let [Item::Struct { fields, .. }, Item::Function(function)] = program.items.as_slice() else {
+        panic!("expected a struct and a function");
+    };
+    let [Stmt::Bind { name_span, .. }] = function.body.statements.as_slice() else {
+        panic!("expected a local binding");
+    };
+    let ExprKind::Lambda { params, .. } = &function.body.tail.as_ref().unwrap().kind else {
+        panic!("expected a closure");
+    };
+    assert_eq!(&source[name_span.start..name_span.end], "local");
+    for (bindings, expected_names) in [
+        (fields, ["field", "inferred"]),
+        (&function.params, ["argument", "other"]),
+        (params, ["typed", "untyped"]),
+    ] {
+        assert_eq!(bindings.len(), 2);
+        assert!(bindings[0].ty.is_some());
+        assert!(bindings[1].ty.is_none());
+        for (binding, name) in bindings.iter().zip(expected_names) {
+            let span = binding.name_span.unwrap();
+            assert_eq!(&source[span.start..span.end], name);
+        }
+    }
+}
+
+#[test]
+fn rejects_old_declarations_and_parameter_markers() {
+    for (source, token) in [
+        ("$i32 value = 1;", "value"),
+        ("$i32[2] value = [1, 2];", "["),
+        ("struct Record { i32 field }", "field"),
+        ("struct Record { $field: i32 }", "$"),
+        ("struct Record { $field }", "$"),
+        ("fn f($value) {}", "$"),
+        ("fn f($i32 value) {}", "$"),
+        ("fn f(i32 value) {}", "value"),
+        ("impl Record { fn f($value) {} }", "$"),
+        ("x => { Result::Ok($value) => value }", "$"),
+        ("|$value| value", "$"),
+        ("|$i32 value| value", "$"),
+    ] {
+        let error = parse(source).expect_err(source);
+        assert_eq!(&source[error.span.start..error.span.end], token, "{source}");
+    }
 }
 
 #[test]
@@ -95,7 +151,7 @@ fn deeply_nested_and_flat_chains_have_diagnostics() {
     let binary = format!("1{}", " + 1".repeat(500));
     let qualifier = format!("{}value", "owner::".repeat(500));
     let branches = format!("? true {{}} {}", "!? false {} ".repeat(500));
-    let types = format!("$i32{} data = [];", "[]".repeat(500));
+    let types = format!("$data: i32{} = [];", "[]".repeat(500));
     for input in [
         parentheses,
         unary,

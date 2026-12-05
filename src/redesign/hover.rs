@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn resolves_bindings_and_uses_in_their_scopes() {
         let (checked, facts) = facts(
-            "$i64 n = 1; ? true { $n = true; print(n); } n += 2; print((n)); \
+            "$n: i64 = 1; ? true { $n = true; print(n); } n += 2; print((n)); \
              $items = [1, 2]; * $item : items { print(item); }",
         );
         checked.unwrap();
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn omits_conflicting_specializations_and_keeps_agreeing_facts() {
         let (checked, facts) =
-            facts("fn echo($n) { $ok = true; print(ok); n } print(echo(3)); print(echo(false));");
+            facts("fn echo(n) { $ok = true; print(ok); n } print(echo(3)); print(echo(false));");
         checked.unwrap();
         assert_eq!(
             facts,
@@ -187,8 +187,8 @@ mod tests {
     fn displays_generic_array_arguments_and_pattern_bindings() {
         let (checked, facts) = facts(
             "enum Case<T> { Selected(T), Empty }
-             $Case<i32[2]> selected = Case::Selected([1, 2]);
-             selected => { Case::Selected($items) => print(items[0]), Case::Empty => print(0) };",
+             $selected: Case<i32[2]> = Case::Selected([1, 2]);
+             selected => { Case::Selected(items) => print(items[0]), Case::Empty => print(0) };",
         );
         checked.unwrap();
         let facts: Vec<_> = facts
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn resolves_lambda_parameters_and_captured_names() {
-        let (checked, facts) = facts("$step = 2; $advance = |$i32 n| n + step; print(advance(5));");
+        let (checked, facts) = facts("$step = 2; $advance = |n: i32| n + step; print(advance(5));");
         checked.unwrap();
         let facts: Vec<_> = facts
             .iter()

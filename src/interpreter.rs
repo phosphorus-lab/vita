@@ -1,13 +1,20 @@
 use crate::diagnostic::{FailureKind, Span};
 use crate::ir::{
-    Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Program, Scalar,
-    Statement, Type,
+    Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Program,
+    ReceiverCallee, Scalar, Statement, Type,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, BufRead};
 use std::rc::Rc;
+
+mod c_buffer;
+mod host_cli;
+mod host_text;
+mod primitives;
+pub use c_buffer::CBufferLibrary;
+pub(crate) use host_cli::Host as CliHost;
 
 type Cell = Rc<RefCell<Value>>;
 // The outer allocation identifies a map. Its immutable entries can be saved across evaluation.
@@ -156,6 +163,14 @@ pub enum RuntimeError {
     },
     FuelExhausted(Span),
     StackExhausted(Span),
+    CBuffer {
+        message: String,
+        span: Span,
+    },
+    CText {
+        message: String,
+        span: Span,
+    },
     /// Internal: `?` returning an `Err` to the nearest caller. Never escapes `call`.
     Propagate(Box<Value>),
 }
@@ -176,6 +191,20 @@ impl fmt::Display for RuntimeError {
                 "vita: interpreter stack limit reached at {}:{}",
                 span.line, span.column
             ),
+            Self::CBuffer { message, span } => {
+                write!(
+                    formatter,
+                    "vita: C buffer at {}:{}: {message}",
+                    span.line, span.column
+                )
+            }
+            Self::CText { message, span } => {
+                write!(
+                    formatter,
+                    "vita: C text at {}:{}: {message}",
+                    span.line, span.column
+                )
+            }
             Self::Propagate(_) => write!(formatter, "vita: internal error propagation"),
         }
     }
@@ -210,12 +239,36 @@ pub fn execute_with_io(
     input: &mut dyn BufRead,
     output: &mut dyn FnMut(&str),
 ) -> Result<Value, RuntimeError> {
+    execute_with_callbacks(program, fuel, input, output, None, None)
+}
+
+/// Runs with explicit input and output and resolves C buffer calls in the supplied library.
+pub fn execute_with_c_library(
+    program: &Program,
+    fuel: u64,
+    input: &mut dyn BufRead,
+    output: &mut dyn FnMut(&str),
+    library: &CBufferLibrary,
+) -> Result<Value, RuntimeError> {
+    execute_with_callbacks(program, fuel, input, output, Some(library), None)
+}
+
+pub(crate) fn execute_with_callbacks(
+    program: &Program,
+    fuel: u64,
+    input: &mut dyn BufRead,
+    output: &mut dyn FnMut(&str),
+    c_library: Option<&CBufferLibrary>,
+    cli_host: Option<&CliHost>,
+) -> Result<Value, RuntimeError> {
     let mut interpreter = Interpreter {
         program,
         fuel,
         input,
         output,
         observations: None,
+        c_library,
+        cli_host,
         current: program.entry,
         stack: StackBudget::current(),
         last_span: Span { line: 1, column: 1 },
@@ -260,6 +313,8 @@ pub fn observe(program: &Program, fuel: u64) -> (Result<Value, RuntimeError>, St
         input: &mut input,
         output: &mut print,
         observations: Some(Trace::default()),
+        c_library: None,
+        cli_host: None,
         current: program.entry,
         stack: StackBudget::current(),
         last_span: Span { line: 1, column: 1 },
@@ -271,9 +326,20 @@ pub fn observe(program: &Program, fuel: u64) -> (Result<Value, RuntimeError>, St
 
 enum Flow {
     Normal,
-    Return(Value),
     Break,
     Continue,
+}
+
+// An expression can leave its containing function before producing a value.
+enum EvalExit {
+    Return(Value),
+    Error(RuntimeError),
+}
+
+impl From<RuntimeError> for EvalExit {
+    fn from(error: RuntimeError) -> Self {
+        Self::Error(error)
+    }
 }
 
 struct Interpreter<'program, 'io> {
@@ -282,6 +348,8 @@ struct Interpreter<'program, 'io> {
     input: &'io mut dyn BufRead,
     output: &'io mut dyn FnMut(&str),
     observations: Option<Trace>,
+    c_library: Option<&'io CBufferLibrary>,
+    cli_host: Option<&'io CliHost>,
     current: usize,
     stack: StackBudget,
     last_span: Span,
@@ -390,10 +458,10 @@ impl Interpreter<'_, '_> {
             locals[parameter] = Some(argument);
         }
         let result = match self.block(&function.body, &mut locals) {
-            Ok(Flow::Return(value)) => value,
+            Err(EvalExit::Return(value)) => value,
             Ok(_) => Value::Unit,
-            Err(RuntimeError::Propagate(value)) => *value,
-            Err(error) => return Err(error),
+            Err(EvalExit::Error(RuntimeError::Propagate(value))) => *value,
+            Err(EvalExit::Error(error)) => return Err(error),
         };
         let receiver = if function.receiver {
             locals[function.parameters[0]].take()
@@ -403,19 +471,19 @@ impl Interpreter<'_, '_> {
         Ok((result, receiver))
     }
 
-    fn block(&mut self, block: &Block, locals: &mut [Option<Value>]) -> Result<Flow, RuntimeError> {
-        let flow = self.block_statements(block, locals)?;
+    fn block(&mut self, block: &Block, locals: &mut [Option<Value>]) -> Result<Flow, EvalExit> {
+        let flow = self.block_statements(block, locals);
         for &local in block.locals.iter().rev() {
             locals[local] = None;
         }
-        Ok(flow)
+        flow
     }
 
     fn block_statements(
         &mut self,
         block: &Block,
         locals: &mut [Option<Value>],
-    ) -> Result<Flow, RuntimeError> {
+    ) -> Result<Flow, EvalExit> {
         self.stack.check(self.last_span)?;
         let mut flow = Flow::Normal;
         for statement in &block.statements {
@@ -498,46 +566,29 @@ impl Interpreter<'_, '_> {
                     path,
                     value,
                     dynamic_shape_depth,
-                    shared_array,
+                    shared,
                     span,
                 } => {
                     let Some(Value::CellMap(mut root, granted)) = locals[*local].clone() else {
                         unreachable!("checked rebind target")
                     };
-                    let shared_array =
-                        *shared_array || (granted && matches!(value.ty, Type::CellArray(..)));
-                    let (selected, snapshot) =
-                        self.project_path(&root, path, locals, !granted && !shared_array)?;
-                    if granted && !shared_array && !matches!(selected, Value::Cell(..)) {
-                        return Err(RuntimeError::Failure {
-                            kind: FailureKind::SharedAggregateRebind,
-                            span: *span,
-                        });
-                    }
+                    let shared = *shared || granted;
+                    let (selected, snapshot) = self.project_path(&root, path, locals, !shared)?;
                     let replacement = self.expression(value, locals)?;
                     if *dynamic_shape_depth != 0 {
                         check_array_shape(&selected, &replacement, *dynamic_shape_depth, *span)?;
                     }
-                    if shared_array {
-                        let (Value::CellMap(destination, _), Value::CellMap(source, _)) =
-                            (selected, replacement)
-                        else {
-                            unreachable!("checked shared array rebind")
-                        };
-                        rebind_shared_array(
-                            &destination,
-                            &source,
-                            value.ty.contains_recursive_map(),
-                            *span,
-                        )?;
-                    } else if granted {
-                        let (Value::Cell(destination, _), Value::Cell(source, _)) =
-                            (selected, replacement)
-                        else {
-                            unreachable!("checked shared scalar rebind")
-                        };
-                        let data = source.borrow().clone();
-                        *destination.borrow_mut() = data;
+                    if shared {
+                        match (selected, replacement) {
+                            (Value::CellMap(destination, _), Value::CellMap(source, _)) => {
+                                rebind_shared_map(&destination, &source, &value.ty, *span)?;
+                            }
+                            (Value::Cell(destination, _), Value::Cell(source, _)) => {
+                                let data = source.borrow().clone();
+                                *destination.borrow_mut() = data;
+                            }
+                            _ => unreachable!("checked shared path rebind operands"),
+                        }
                     } else {
                         locals[*local] = None;
                         drop(selected);
@@ -640,7 +691,7 @@ impl Interpreter<'_, '_> {
                     };
                 }
                 Statement::Return(value) => {
-                    flow = Flow::Return(self.expression(value, locals)?);
+                    return Err(EvalExit::Return(self.expression(value, locals)?));
                 }
                 Statement::Evaluate(value) => {
                     self.expression(value, locals)?;
@@ -703,15 +754,11 @@ impl Interpreter<'_, '_> {
                         self.record(*span, |observation| observation.iterations += 1);
                         locals[*index] = Some(Value::Integer(current));
                         let outcome = self.block(body, locals);
-                        if matches!(outcome, Err(RuntimeError::Failure { .. })) {
+                        if matches!(outcome, Err(EvalExit::Error(RuntimeError::Failure { .. }))) {
                             self.record(*span, |observation| observation.failures += 1);
                         }
                         match outcome? {
                             Flow::Break => break,
-                            Flow::Return(value) => {
-                                flow = Flow::Return(value);
-                                break;
-                            }
                             Flow::Normal | Flow::Continue => {}
                         }
                         current = checked(current.checked_add(1), Scalar::Usize, *span)?;
@@ -727,10 +774,6 @@ impl Interpreter<'_, '_> {
                         self.tick(*span)?;
                         match self.block(body, locals)? {
                             Flow::Break => break,
-                            Flow::Return(value) => {
-                                flow = Flow::Return(value);
-                                break;
-                            }
                             Flow::Normal | Flow::Continue => {}
                         }
                     }
@@ -739,10 +782,6 @@ impl Interpreter<'_, '_> {
                     self.tick(*span)?;
                     match self.block(body, locals)? {
                         Flow::Break => break,
-                        Flow::Return(value) => {
-                            flow = Flow::Return(value);
-                            break;
-                        }
                         Flow::Normal | Flow::Continue => {}
                     }
                 },
@@ -765,15 +804,18 @@ impl Interpreter<'_, '_> {
         path: &[CellProjection],
         locals: &mut [Option<Value>],
         save_path: bool,
-    ) -> Result<(Value, PathSnapshot), RuntimeError> {
-        let mut map = root.clone();
+    ) -> Result<(Value, PathSnapshot), EvalExit> {
+        let mut selected = Value::CellMap(root.clone(), false);
         let mut snapshot = if save_path {
             Vec::with_capacity(path.len())
         } else {
             Vec::new()
         };
-        for (position, part) in path.iter().enumerate() {
-            let (index, selected) = match part {
+        for part in path {
+            let Value::CellMap(map, _) = selected else {
+                unreachable!("checked intermediate projection")
+            };
+            let (index, child) = match part {
                 CellProjection::Field(index) => (*index, map.borrow()[*index].clone()),
                 CellProjection::Index(index) => {
                     let offset = self.expression(index, locals)?.integer() as usize;
@@ -783,15 +825,9 @@ impl Interpreter<'_, '_> {
             if save_path {
                 snapshot.push((index, map.borrow().clone()));
             }
-            if position + 1 == path.len() {
-                return Ok((selected, snapshot));
-            }
-            let Value::CellMap(inner, _) = selected else {
-                unreachable!("checked intermediate projection")
-            };
-            map = inner;
+            selected = child;
         }
-        unreachable!("checked path is nonempty")
+        Ok((selected, snapshot))
     }
 
     fn block_value(
@@ -799,24 +835,23 @@ impl Interpreter<'_, '_> {
         block: &Block,
         value: &Expression,
         locals: &mut [Option<Value>],
-    ) -> Result<Value, RuntimeError> {
-        let flow = self.block_statements(block, locals)?;
-        assert!(
-            matches!(flow, Flow::Normal),
-            "checked value block completes"
-        );
-        let result = self.expression(value, locals)?;
+    ) -> Result<Value, EvalExit> {
+        let result = match self.block_statements(block, locals) {
+            Ok(Flow::Normal) => self.expression(value, locals),
+            Ok(Flow::Break | Flow::Continue) => unreachable!("checked value block loop control"),
+            Err(exit) => Err(exit),
+        };
         for &local in block.locals.iter().rev() {
             locals[local] = None;
         }
-        Ok(result)
+        result
     }
 
     fn expression(
         &mut self,
         expression: &Expression,
         locals: &mut [Option<Value>],
-    ) -> Result<Value, RuntimeError> {
+    ) -> Result<Value, EvalExit> {
         self.tick(expression.span)?;
         let span = expression.span;
         Ok(match &expression.kind {
@@ -836,23 +871,55 @@ impl Interpreter<'_, '_> {
             }
             ExpressionKind::Integer(value) => Value::Integer(*value),
             ExpressionKind::Text(value) => Value::Text(Rc::from(value.as_str())),
+            ExpressionKind::CTextCall { symbol, value } => {
+                let Value::Text(input) = self.expression(value, locals)? else {
+                    unreachable!("checked C text argument")
+                };
+                let error = |message| RuntimeError::CText { message, span };
+                if symbol.starts_with(crate::ir::HOST_TEXT_PREFIX) {
+                    if let Some(text) = host_text::evaluate(symbol, &input)
+                        .map_err(|message| error(message.into()))?
+                    {
+                        return Ok(Value::Text(text));
+                    }
+                    if let Some(host) = self.cli_host
+                        && let Some(text) = host.text(symbol, &input).map_err(error)?
+                    {
+                        return Ok(Value::Text(text));
+                    }
+                    return Err(
+                        error("operation requires the hosted standard library".into()).into(),
+                    );
+                }
+                let library = self.c_library.ok_or_else(|| {
+                    error(format!(
+                        "{symbol} requires a C library (pass --c-lib <path>)"
+                    ))
+                })?;
+                let text =
+                    library
+                        .text(symbol, &input)
+                        .map_err(error)?
+                        .ok_or(RuntimeError::Failure {
+                            kind: FailureKind::InvalidCText,
+                            span,
+                        })?;
+                Value::Text(text)
+            }
             ExpressionKind::ReadInput { line } => {
                 let result = if *line {
                     read_line(self.input).map(|line| Value::Text(Rc::from(line)))
                 } else {
                     read_character(self.input).map(Value::Character)
                 };
-                let (tag, payload) = match result {
-                    Ok(value) => (0, value),
-                    Err(message) => (1, Value::Text(Rc::from(message))),
-                };
-                Value::CellMap(
-                    cell_map(CellMapStorage::Entries(vec![
-                        Value::Cell(Rc::new(RefCell::new(Value::Integer(tag))), false),
-                        Value::Cell(Rc::new(RefCell::new(payload)), false),
-                    ])),
-                    false,
-                )
+                result_value(result)
+            }
+            ExpressionKind::Primitive { op, args } => {
+                let values = args
+                    .iter()
+                    .map(|argument| self.expression(argument, locals))
+                    .collect::<Result<Vec<_>, _>>()?;
+                primitives::evaluate(*op, args, &values, span)?
             }
             ExpressionKind::Boolean(value) => Value::Boolean(*value),
             ExpressionKind::Unit => Value::Unit,
@@ -935,7 +1002,8 @@ impl Interpreter<'_, '_> {
                     return Err(RuntimeError::Failure {
                         kind: FailureKind::ArrayLength,
                         span,
-                    });
+                    }
+                    .into());
                 }
                 value
             }
@@ -1114,7 +1182,7 @@ impl Interpreter<'_, '_> {
                 Value::Boolean(result)
             }
             ExpressionKind::CellMethodCall {
-                function,
+                callee,
                 receiver,
                 arguments,
                 shared,
@@ -1138,14 +1206,38 @@ impl Interpreter<'_, '_> {
                 let Value::CellMap(original, granted) = receiver else {
                     unreachable!("checked method receiver")
                 };
-                let mut values = Vec::with_capacity(arguments.len() + 1);
-                values.push(Value::CellMap(original.clone(), *shared || granted));
-                for argument in arguments {
-                    values.push(self.expression(argument, locals)?);
-                }
-                let (result, receiver) = self.call_values(*function, values)?;
-                let Some(Value::CellMap(updated, _)) = receiver else {
-                    unreachable!("checked method result receiver")
+                let write_shared = *shared || granted;
+                let (result, updated) = match callee {
+                    ReceiverCallee::Function(function) => {
+                        let mut values = Vec::with_capacity(arguments.len() + 1);
+                        values.push(Value::CellMap(original.clone(), write_shared));
+                        for argument in arguments {
+                            values.push(self.expression(argument, locals)?);
+                        }
+                        let (result, receiver) = self.call_values(*function, values)?;
+                        let Some(Value::CellMap(updated, _)) = receiver else {
+                            unreachable!("checked method result receiver")
+                        };
+                        (result, updated)
+                    }
+                    ReceiverCallee::CBuffer {
+                        symbol,
+                        element,
+                        writable,
+                    } => {
+                        let error = |message| RuntimeError::CBuffer { message, span };
+                        let library = self.c_library.ok_or_else(|| {
+                            error(format!(
+                                "{symbol} requires a C library (pass --c-lib <path>)"
+                            ))
+                        })?;
+                        let changes = library
+                            .changes(&original, symbol, *element, *writable)
+                            .map_err(error)?;
+                        let mut updated = original.clone();
+                        c_buffer::apply_changes(&mut updated, write_shared, changes);
+                        (Value::Unit, updated)
+                    }
                 };
                 if let Some((local, mut root, granted, snapshot)) = destination
                     && !Rc::ptr_eq(&original, &updated)
@@ -1183,7 +1275,7 @@ impl Interpreter<'_, '_> {
                     for &local in cleanups {
                         self.drop(local, locals)?;
                     }
-                    return Err(RuntimeError::Propagate(Box::new(error)));
+                    return Err(RuntimeError::Propagate(Box::new(error)).into());
                 }
             },
         })
@@ -1199,6 +1291,20 @@ impl Interpreter<'_, '_> {
         }
         Ok(())
     }
+}
+
+fn result_value(result: Result<Value, &'static str>) -> Value {
+    let (tag, payload) = match result {
+        Ok(value) => (0, value),
+        Err(message) => (1, Value::Text(Rc::from(message))),
+    };
+    Value::CellMap(
+        cell_map(CellMapStorage::Entries(vec![
+            Value::Cell(Rc::new(RefCell::new(Value::Integer(tag))), false),
+            Value::Cell(Rc::new(RefCell::new(payload)), false),
+        ])),
+        false,
+    )
 }
 
 fn read_line(input: &mut dyn BufRead) -> Result<String, &'static str> {
@@ -1318,23 +1424,23 @@ fn dimensions(root: CellMap) -> impl Iterator<Item = usize> {
     })
 }
 
-fn rebind_shared_array(
+fn rebind_shared_map(
     destination: &CellMap,
     source: &CellMap,
-    check_cycle: bool,
+    ty: &Type,
     span: Span,
 ) -> Result<(), RuntimeError> {
     if Rc::ptr_eq(destination, source) {
         return Ok(());
     }
 
-    if check_cycle {
+    if ty.contains_recursive_map() {
         let mut visited = HashSet::new();
         let mut pending = vec![source.clone()];
         while let Some(map) = pending.pop() {
             if Rc::ptr_eq(destination, &map) {
                 return Err(RuntimeError::Failure {
-                    kind: FailureKind::CyclicRowRebind,
+                    kind: ty.shared_cycle_failure(),
                     span,
                 });
             }

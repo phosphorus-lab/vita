@@ -64,18 +64,22 @@ Build `vitac` once, then pass it a `.vita` file to compile. By default the execu
 
 ```sh
 cargo build --offline -p vita-cli
-./target/debug/vitac lex '$i32 score'
+./target/debug/vitac lex '$score: i32'
 ./target/debug/vitac check examples/redesign/readings.vita
 ./target/debug/vitac run examples/redesign/readings.vita
 ./target/debug/vitac examples/redesign/readings.vita -o readings
 ./readings
 ```
 
-An array binding declared with `$i32[]` takes its current length from the assigned value and can be rebound to another `i32` array of a different length. A binding declared with `$i32[3]` or inferred from a three-element array literal requires length three. When the source length is known only at runtime, Vita checks it before rebinding. A successful check preserves element sharing. A statically known length mismatch is a compile error.
+Declare a local with `$name = value;` or supply a type with `$name: T = value;`. Struct fields use `field` or `field: T`. Function, method and closure parameters use bare names, as in `fn double(n: i32)` and `|n: i32| n * 2`. A variant pattern such as `Result::Ok(value)` binds `value` within its match arm.
 
-Multidimensional arrays are rectangular and have one element type. Dimensions are written outermost first, so `$i32[2][3] samples = [[1, 2, 3], [4, 5, 6]];` declares two rows of three integers. Each `[]` takes its length from the assigned value. Sibling subarrays must have the same shape, including their inner dimensions. Vita rejects statically known mismatches and checks runtime shapes when constructing arrays, assigning to fixed dimensions, or replacing a subarray. Whole-array assignment can change dimensions declared with `[]`. Subarray replacement preserves the selected subarray’s existing shape. Zero-length dimensions are allowed.
+An array binding declared as `$values: i32[]` takes its current length from the assigned value and can be rebound to another `i32` array of a different length. A binding declared as `$values: i32[3]` or inferred from a three-element array literal requires length three. When the source length is known only at runtime, Vita checks it before rebinding. A successful check preserves element sharing. A statically known length mismatch is a compile error.
 
-Shared assignment to an array field (`&obj.items = source;`) or a subarray (`&samples[0] = source;`) preserves the destination array's shape. Every alias of that array sees the replacement elements. References to its former elements and slices taken from the destination keep the cells they captured. The destination shares the new element cells with the source. Ordinary element assignment still detaches the written location. Vita rejects a shared assignment that would create a cycle in recursive data.
+Multidimensional arrays are rectangular and have one element type. Dimensions are written outermost first, so `$samples: i32[2][3] = [[1, 2, 3], [4, 5, 6]];` declares two rows of three integers. Each `[]` takes its length from the assigned value. Sibling subarrays must have the same shape, including their inner dimensions. Vita rejects statically known mismatches and checks runtime shapes when constructing arrays, assigning to fixed dimensions, or replacing a subarray. Whole-array assignment can change dimensions declared with `[]`. Subarray replacement preserves the selected subarray’s existing shape. Zero-length dimensions are allowed.
+
+Shared assignment to an array binding (`&b = source;`), an array field (`&obj.items = source;`) or a subarray (`&samples[0] = source;`) preserves the destination array's shape. Every alias of that array sees the replacement elements. References to its former elements and slices taken from the destination keep the cells they captured. The destination shares the new element cells with the source. Ordinary element assignment still detaches the written location. Vita rejects a shared assignment that would create a cycle in recursive data.
+
+For a struct or enum, `&pos = next;`, `&player.pos = next;` and `&states[i] = next;` replace the whole value in the selected cell. Every alias of that cell sees the new fields or the new enum variant and payload. A reference previously taken to an individual field or payload still points to its original cell. The replacement must have the same type as the destination. Ordinary assignment to a name (`pos = next;`) rebinds that name, including when it names a parameter.
 
 An empty slice changes only the sliced axis. Taking zero rows from a matrix with three columns gives a shape of zero rows and three columns, even through an `i32[][]` annotation. In a typed empty literal, trailing `[]` dimensions default to zero when the literal provides no length for them.
 
@@ -86,15 +90,128 @@ The example prints `20`, `25` and `65` on separate lines. It passes an array to 
 | Scalars and text | Signed 32/64/128-bit integers, unsigned 32/64-bit integers, `usize`, `f32`, `f64`, `f128`, `bool`, Unicode `char` and UTF-8 `str`. Numeric defaults are `i32`, `u32` and `f32`. Checked integer arithmetic and bounds checks survive native optimization. Floating arithmetic uses IEEE semantics. |
 | Sharing | Declarations share a logical cell. Rebinding changes the binding. An ordinary update detaches its written location, and a shared update through `&` reaches other aliases. Calls and returned references preserve these rules. |
 | Aggregates | Fixed-size and length-inferred rectangular arrays, checked runtime slices, element iteration, nested field/index updates, generic structs and enums, recursive data, `impl`, implicit receivers and constructors. Native slices reuse backing chunks. Constant `i32` arrays use packed data with sparse entries for materialized element references and detached writes. |
-| Functions | Typed or inferred parameters, function specialization from argument types, trailing-expression returns and closures with pipe-delimited parameters. A closure can capture, escape its declaring function, and be passed to another function. |
-| Control flow | `?`/ `!?`/ `!` branches, conditional expressions, infinite and conditional loops, array iteration, `break`, `continue`, qualified enum patterns and literal patterns. A value-producing match must cover all inputs. |
+| Functions | Parameters written as `name: T` or `name`, function specialization from argument types, trailing-expression returns and closures with pipe-delimited parameters. A closure can capture, escape its declaring function, and be passed to another function. |
+| Control flow | `?`/ `!?`/ `!` branches, conditional expressions, infinite and conditional loops, array iteration, `break`, `continue`, qualified enum patterns and literal patterns. A value-producing match must cover all inputs. A `return` inside an `if` or match expression exits the enclosing function, method or closure. Only branches that continue supply a value to the expression. |
 | Errors | `Result<D, E>` with `Result::Ok` and `Result::Err`. A function can handle a payload or return an error using `match`. |
 | Modules | Single and grouped imports, module-local functions and exported `@fn` functions/methods. `#a::b;` resolves `a/b.vita` relative to the importing file. `#stdlib::io;` exposes `io::write`, `io::writeln`, `io::read` and `io::readln`. Duplicate bindings, private access and import cycles receive diagnostics. |
 | Storage | Last-use analysis releases owning locals on control-flow paths. Closures and returned values extend the lifetime of captured storage. Native text literals use frame storage when proven local and managed storage when they may escape. Eligible scalar-only entry functions can eliminate cell allocation under the independently checked `scalar-locals/v1` rule. Use `--no-proofs` to emit or build the baseline. |
 
 The hosted redesign target is x86-64 GNU/Linux. Building the compiler uses a C compiler and archiver for the interpreter’s binary128 operations and host stack query. Native builds use Clang, and native tests also use LLVM `opt`. Building is offline and requires no third-party Rust crates.
 
-Floating-point remainder and user-defined resource cleanup are outside this implementation. A generic enum constructor needs enough context to determine every type parameter. Shared aggregate assignment supports array-valued fields and indexed subarrays. Compiler nesting and specialization limits produce diagnostics. Logical indexing and slicing work on noncontiguous storage. Source syntax for a general logical pointer and a mutable native-buffer interface remain open in the language draft. The [implementation plan](docs/redesign-implementation.md) tracks the design milestones.
+Floating-point remainder and user-defined resource cleanup are outside this implementation. A generic enum constructor needs enough context to determine every type parameter. Compiler nesting and specialization limits produce diagnostics. Logical indexing and slicing work on noncontiguous storage. Source syntax for a general logical pointer remains open in the language draft. The [implementation plan](docs/redesign-implementation.md) tracks the design milestones.
+
+### Hosted standard library
+
+Vita programs on x86-64 GNU/Linux can import `stdlib::file`, `stdlib::process`, `stdlib::path` and `stdlib::text`. The compiler bundles these modules and links the Linux runtime functions they use.
+
+```vita
+#stdlib::{file, io, process};
+
+fn main() {
+    $source = file::read("venus.toml");
+    io::write(source);
+    $status = process::run("vitac", ["check", "src/main.vita"]);
+    process::exit(status);
+}
+```
+
+| Module | Operations |
+| --- | --- |
+| `file` | Read UTF-8 files with `read`, create a new file with `create`, or atomically create or replace contents with `write`. Inspect paths with `exists`, `is_file`, `is_dir`, `cwd`, and `absolute`. Create, rename, publish, lock and remove paths using the [file module](stdlib/file.vita). |
+| `process` | Read arguments with `argc` and `arg`, read environment variables with `env`, locate executables with `which` and `executable`, write a line to stderr with `error`, and set the exit status with `exit`. `run(program, arguments)` passes each string as one argument and waits for the child's exit status. `run_forwarded(program, start)` forwards the current arguments starting at an index. |
+| `path` | Compute `parent` and `basename` lexically, and use `relative(base, path)` with two canonical absolute paths. |
+| `text` | Split around the first delimiter with `before` and `after`, test prefixes and suffixes with `starts` and `ends`, and scan or slice using UTF-8 byte offsets. |
+
+`file::read` reports an error for a missing file or invalid UTF-8. File I/O failures print a diagnostic and terminate the program. A child that cannot be launched returns status 127 if missing, or 126 on other launch failures. Argument zero identifies the program. To pass guest arguments when interpreting, use `vitac run program.vita -- arg1 arg2`. In this mode `process::executable()` identifies the interpreter executable.
+
+### Venus projects
+
+Venus manages Vita project targets and local library dependencies. `venus add ../geometry` makes an exported function from the library available through `#geometry;`. Run `venus check` after checking out a project or editing its dependencies. Venus resolves each project's immediate imports into `build/.venus/imports`; both `vitac` and `vita-lsp` use the map nearest to the importing file. A local module with the same name as a dependency produces a diagnostic. Existing `.venus/imports` files remain readable when the build map is absent. Library-only source files can be checked with `vitac check lib.vita --lib` and compiled to a relocatable object with `vitac -c --lib lib.vita -o library.o`.
+
+Venus invokes `vitac build <entry> --incremental <cache-dir> -o <target>`. This mode generates one native object per planet with instantiated functions and links those objects. Venus keeps the cache under `build/incremental/<profile>/`. After a source change the compiler rechecks the program and reuses objects whose generated LLVM IR and native toolchain inputs still match. Unchanged builds resolve the source imports, skip lowering and code generation, and reuse the linked output. A library object contains concrete functions emitted for that build. Consumers still need the Vita sources for type checking and generic specialization.
+
+### Primitive functions in `vitac`
+
+Primitive functions are available without an import. Use a type name to construct a result and a dot to operate on a value.
+
+| Types | Functions |
+| --- | --- |
+| `i32`, `i64`, `i128` | `T::parse(text)`, `n.abs()`, `n.min(other)`, `n.max(other)` |
+| `u32`, `u64`, `usize` | `T::parse(text)`, `n.min(other)`, `n.max(other)` |
+| `f32`, `f64`, `f128` | `T::parse(text)`, `x.abs()`, `x.sqrt()`, `x.is_nan()`, `x.is_finite()` |
+| `bool` | `bool::parse(text)` accepts `"true"` and `"false"` |
+| `char` | `c.is_whitespace()` tests Unicode whitespace. `c.is_ascii_digit()` tests `'0'` through `'9'`. |
+| `str` | `str::format(literal)`, `s.trim()`, `s.contains(text)`, `s.byte_len()`, `s.char_count()` |
+
+`T::parse` returns `Result<T, str>`. Numeric parsing consumes the entire decimal string. Floats accept a decimal point and a signed exponent. An invalid spelling or overflow yields `Err("invalid input")`. Use `trim()` to remove surrounding Unicode whitespace before parsing input. Integer `abs()` on the minimum signed value raises the usual overflow error.
+
+```vita
+#stdlib::io;
+$name = "Vita";
+$raw = " 42 ";
+i32::parse(raw.trim()) => {
+    Result::Ok(score) => io::writeln(str::format("{name} scored {score}")),
+    Result::Err(reason) => io::writeln(reason),
+};
+```
+
+A format literal captures primitive values by name from the calling scope. Each value uses the same representation as `io::write`. Write `{{` and `}}` for literal braces. Ordinary string literals preserve braces verbatim. The returned string can be assigned, shared or returned from a function.
+
+Hosted builds link the system math library. When linking emitted LLVM IR or objects that use floating-point square roots directly with Clang, add `-lm`.
+
+Both length methods return `usize`. For example, `"ก".byte_len()` is 3 and `"ก".char_count()` is 1. The latter counts Unicode scalar values. `contains` searches for a substring, including embedded NUL characters.
+
+### Calling C with an array
+
+Import `#stdlib::c;` to pass a one-dimensional numeric array or slice to a C buffer function. In this example, save the Vita code as `demo.vita` and the C code as `ops.c`.
+
+```vita
+#stdlib::c;
+#stdlib::io;
+$a = [10, 20, 30];
+$b = a;
+c::write_buffer("increment_first", b);
+io::writeln(b[0]); // 11
+io::writeln(a[0]); // 10
+$alias = a;
+c::write_buffer("increment_first", &a);
+io::writeln(alias[0]); // 11
+```
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+
+void vita_buffer_i32_increment_first(int32_t *data, size_t length) {
+    if (length) data[0] += 1;
+}
+```
+
+```sh
+cc -shared -fPIC ops.c -o libops.so
+./target/debug/vitac run demo.vita --c-lib ./libops.so
+./target/debug/vitac demo.vita --c-lib ./libops.so -o demo
+./demo
+```
+
+The first argument is a string literal naming the operation. Export `vita_buffer_<element type>_<name>` with return type `void` and parameters `T *data, size_t length`. For `c::read_buffer`, declare the first parameter as `const T *data`. The library must follow this ABI and access the pointer only during the call and within the supplied element count. An empty array calls C with length zero. Supported Vita element types are `i32`, `u32`, `i64`, `u64`, `i128`, `usize`, `f32`, `f64` and `f128`. On the hosted target these correspond to the fixed-width integer types, signed `__int128`, `size_t`, `float`, `double` and IEEE binary128 (`__float128`).
+
+Vita presents elements in index order. Read-only calls can borrow suitable packed storage directly. Writable calls use temporary storage and write back only elements whose final bits changed. Passing `b` detaches changed elements as for ordinary indexed assignment. Passing `&b` updates their shared cells. When several changed indices share one cell, writeback proceeds in ascending index order. A named slice supports both modes. To write through a slice expression directly, pass `&a[start..end]`.
+
+### Calling C with text
+
+With `#stdlib::c;`, use `c::text("name", input)` to pass a `str` to a C callback and receive a `str`. The name must be a string literal containing an ASCII C identifier. Use the same `--c-lib` option for interpretation and native builds as in the array example.
+
+```c
+#include <stddef.h>
+
+const char *vita_text_echo(const char *data, size_t len, size_t *out_len) {
+    *out_len = len;
+    return data;
+}
+```
+
+`c::text("echo", "Hello")` calls `vita_text_echo`. Both lengths are byte counts and either string can contain embedded NUL bytes. The callback must leave the input untouched and write the output length through `out_len`. It must return a non-null pointer even for an empty result. The result may alias the input and must remain readable until Vita copies it immediately after the call. Vita owns the copy. The library is responsible for releasing any memory it allocated for the result. Vita rejects a null result, an out-of-range length or invalid UTF-8 as a runtime failure. The library is trusted to supply readable memory for the complete reported result and may only access the input and length slot during the call.
 
 ### Standard input and output
 
@@ -113,22 +230,22 @@ Both readers consume the same UTF-8 input stream. For input `กข\n`, a call t
 #stdlib::io;
 io::write("Name? ");
 io::readln() => {
-    Result::Ok($name) => { io::writeln(name); },
-    Result::Err($reason) => { io::writeln(reason); },
+    Result::Ok(name) => { io::writeln(name); },
+    Result::Err(reason) => { io::writeln(reason); },
 };
 ```
 
 ### Generic structs
 
 ```vita
-struct Pair<T> { $T first, $T second }
+struct Pair<T> { first: T, second: T }
 impl Pair<T> {
-    fn new($T a, $T b) { .{ first = a, second = b } }
+    fn new(a: T, b: T) { .{ first = a, second = b } }
     fn first() -> T { .first }
 }
 
 $numbers = Pair::new(3, 4);
-$Pair<str> names = .{ first = "Ada", second = "Lin" };
+$names: Pair<str> = .{ first = "Ada", second = "Lin" };
 ```
 
 Generic struct fields require type annotations. A constructor can infer type arguments from the values passed to it or from the expected result type. In `impl Pair<T>`, the header declares a fresh type parameter for that block. Parameters correspond to the struct’s slots by position, so `impl Pair<U>` also works. A same-named struct outside the block is shadowed in type-parameter uses. Concrete records follow the usual field-sharing rules.
@@ -140,10 +257,10 @@ An enum payload or record field can refer to its own type or to another type in 
 ```vita
 enum List { End, Next(List) }
 
-fn length($List list) -> i32 {
+fn length(list: List) -> i32 {
     list => {
         List::End => 0,
-        List::Next($tail) => 1 + length(tail),
+        List::Next(tail) => 1 + length(tail),
     }
 }
 
@@ -155,7 +272,7 @@ length(List::Next(List::Next(List::End)))  // 2
 Functions can call themselves or each other. The compiler can infer a return type from a base case, a typed operand, or a function reached through the cycle. A function that falls through after its statements returns unit. If the cycle supplies no result-type information, give one function a return annotation to anchor inference. A recursive generic function keeps the same concrete type arguments on each recursive call.
 
 ```vita
-fn fact($i32 n) {
+fn fact(n: i32) {
     n == 0 ? { 1 }! { n * fact(n - 1) }
 }
 

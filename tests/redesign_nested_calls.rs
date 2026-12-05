@@ -5,7 +5,7 @@ use redesign_support::assert_output;
 #[test]
 fn a_callable_in_the_capture_environment_can_be_invoked() {
     assert_output(
-        "$double = |$i32 n| n * 2; $twice = |$i32 n| double(double(n)); twice(3)",
+        "$double = |n: i32| n * 2; $twice = |n: i32| double(double(n)); twice(3)",
         "12\n",
     );
 }

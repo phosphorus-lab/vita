@@ -80,7 +80,7 @@ fn live_imports_diagnostics_and_utf16_hover() {
         hover(2),
         change(&lib, "@fn seed() { true }", 2),
         hover(3),
-        change(&app, "$label = \"🌱\"; $i32 score = false;", 2),
+        change(&app, "$label = \"🌱\"; $score: i32 = false;", 2),
         change(&app, text, 3),
         hover(4),
         notification("textDocument/didClose", json!({"textDocument":{"uri":app}})),
@@ -114,7 +114,7 @@ fn live_imports_diagnostics_and_utf16_hover() {
     };
     let error = &diagnostics(2)[0];
     assert!(error["message"].as_str().unwrap().contains("expected i32"));
-    let prefix = "$label = \"🌱\"; $i32 score = ";
+    let prefix = "$label = \"🌱\"; $score: i32 = ";
     assert_eq!(
         error["range"]["start"],
         json!({"line":0,"character":prefix.encode_utf16().count()})

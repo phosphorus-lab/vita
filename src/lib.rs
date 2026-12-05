@@ -1,9 +1,13 @@
 mod check;
 mod editor;
+#[cfg(target_os = "linux")]
+mod incremental;
 pub use vita_core::{diagnostic, ir};
 pub mod driver;
 pub mod interpreter;
 pub use vita_codegen as llvm;
+#[cfg(target_os = "linux")]
+mod planet_build;
 pub mod profile;
 pub mod prove;
 mod quad;
@@ -30,5 +34,5 @@ pub fn compile_redesign_file(path: &std::path::Path) -> Result<Program, Diagnost
             format!("{}: {error}", path.display()),
         )
     })?;
-    redesign_prepare::compile_path(path, &source, None)
+    redesign_prepare::compile_path(path, &source, None, false)
 }

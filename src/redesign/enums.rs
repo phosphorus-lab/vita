@@ -1,6 +1,7 @@
 use super::{
-    Checker, Tail, annotation, array_type, block_value, cell, empty_block, expression, integer,
-    number, origin, read, require_type, return_abi, source_type, unconstrained, unit,
+    Checker, Tail, annotation, array_type, block_value, cell, effect_terminates, empty_block,
+    expression, expression_terminates, integer, number, origin, read, require_type, return_abi,
+    source_type, unconstrained, unit,
 };
 use super::{
     records::{Records, check_layout_growth, validation_arguments},
@@ -452,18 +453,18 @@ impl Checker<'_, '_> {
         expected: Option<&Type>,
         span: Span,
     ) -> Result<Expression, Diagnostic> {
+        let source = read(self.expr(source, None)?);
+        if expression_terminates(&source) {
+            return Ok(source);
+        }
         let builder = self.match_cases(source, cases, true, expected, span)?;
-        let (_, result) = builder
-            .result
-            .as_ref()
-            .expect("exhaustive value match has a result");
-        let result = *result;
+        let result = builder.result.as_ref().and_then(|(_, result)| *result);
         let value = result.map_or_else(|| unit(span), |local| self.local(local, span));
         let statement = builder.statement(self, span);
         let block = ir::Block {
+            returns: effect_terminates(&statement),
             statements: vec![statement],
             locals: result.into_iter().collect(),
-            returns: false,
         };
         Ok(block_value(block, value, span))
     }
@@ -474,6 +475,10 @@ impl Checker<'_, '_> {
         cases: &[Case],
         span: Span,
     ) -> Result<Statement, Diagnostic> {
+        let source = read(self.expr(source, None)?);
+        if expression_terminates(&source) {
+            return Ok(Statement::Evaluate(source));
+        }
         Ok(self
             .match_cases(source, cases, false, None, span)?
             .statement(self, span))
@@ -487,13 +492,18 @@ impl Checker<'_, '_> {
         cases: &[Case],
         span: Span,
     ) -> Result<Option<Type>, Diagnostic> {
-        let Some(base) = cases
-            .first()
-            .and_then(|case| Self::constructor_payload(&case.body))
-            .map(|(parent, _, _)| parent.join("::"))
-        else {
+        // Result-free blocks may return directly from the function. The full
+        // match check still rejects any such arm that falls through with unit.
+        let mut cases = cases.iter().filter(
+            |case| !matches!(&case.body.kind, ExprKind::Block(block) if block.tail.is_none()),
+        );
+        let Some(first) = cases.next() else {
             return Ok(None);
         };
+        let Some((parent, _, _)) = Self::constructor_payload(&first.body) else {
+            return Ok(None);
+        };
+        let base = parent.join("::");
         let Some(definition) = self.compiler.enums.0.get(&base) else {
             return Ok(None);
         };
@@ -501,7 +511,7 @@ impl Checker<'_, '_> {
             return Ok(None);
         }
         let mut samples: Vec<Option<(&Case, &Expr)>> = vec![None; definition.parameters.len()];
-        for case in cases {
+        for case in std::iter::once(first).chain(cases) {
             let Some((parent, variant, argument)) = Self::constructor_payload(&case.body) else {
                 return Ok(None);
             };
@@ -592,13 +602,12 @@ impl Checker<'_, '_> {
 
     fn match_cases(
         &mut self,
-        source: &Expr,
+        source: Expression,
         cases: &[Case],
         needs_value: bool,
         expected: Option<&Type>,
         span: Span,
     ) -> Result<MatchBuilder, Diagnostic> {
-        let source = read(self.expr(source, None)?);
         let required = match &source.ty {
             Type::CellEnum { variants, .. } => Some(variants.len()),
             Type::Scalar(Scalar::Bool) => Some(2),
@@ -645,44 +654,51 @@ impl Checker<'_, '_> {
                     .cloned()
                     .or_else(|| result.as_ref().map(|(ty, _)| ty.clone()));
                 let value = cell(self.expr(&case.body, expected.as_ref())?, false);
-                if !matches!(
-                    value.ty,
-                    Type::Unit
-                        | Type::Cell(_)
-                        | Type::CellEnum { .. }
-                        | Type::CellArray(..)
-                        | Type::CellRecord { .. }
-                ) {
-                    return Err(Diagnostic::new(
-                        case_span,
-                        "unsupported result type in match expression",
-                    ));
-                }
-                let (_, local) = result.get_or_insert_with(|| {
-                    let ty = expected
-                        .as_ref()
-                        .filter(|ty| ty.dynamic_shape_depth() > 0)
-                        .cloned()
-                        .unwrap_or_else(|| source_type(&value.ty));
-                    let local = (ty != Type::Unit).then(|| {
-                        self.temporary(return_abi(ty.clone(), false), true, "<match result>")
-                    });
-                    (ty, local)
-                });
-                block.statements.push(if let Some(local) = local {
-                    Statement::Initialize {
-                        local: *local,
-                        value,
-                    }
+                if expression_terminates(&value) {
+                    block.returns = true;
+                    block.statements.push(Statement::Evaluate(value));
                 } else {
-                    Statement::Evaluate(value)
-                });
+                    if !matches!(
+                        value.ty,
+                        Type::Unit
+                            | Type::Cell(_)
+                            | Type::CellEnum { .. }
+                            | Type::CellArray(..)
+                            | Type::CellRecord { .. }
+                    ) {
+                        return Err(Diagnostic::new(
+                            case_span,
+                            "unsupported result type in match expression",
+                        ));
+                    }
+                    let (_, local) = result.get_or_insert_with(|| {
+                        let ty = expected
+                            .as_ref()
+                            .filter(|ty| ty.dynamic_shape_depth() > 0)
+                            .cloned()
+                            .unwrap_or_else(|| source_type(&value.ty));
+                        let local = (ty != Type::Unit).then(|| {
+                            self.temporary(return_abi(ty.clone(), false), true, "<match result>")
+                        });
+                        (ty, local)
+                    });
+                    block.statements.push(if let Some(local) = local {
+                        Statement::Initialize {
+                            local: *local,
+                            value,
+                        }
+                    } else {
+                        Statement::Evaluate(value)
+                    });
+                }
             } else if let ExprKind::Block(body) = &case.body.kind {
                 let lowered = self.block_contents(body, Tail::Discard)?;
                 block.returns = lowered.returns;
                 block.statements.extend(lowered.statements);
             } else {
-                block.statements.push(self.evaluate(&case.body)?);
+                let statement = self.evaluate(&case.body)?;
+                block.returns = effect_terminates(&statement);
+                block.statements.push(statement);
             }
             block
                 .locals

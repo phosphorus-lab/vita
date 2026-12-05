@@ -34,13 +34,13 @@ A string returned by reference needs backing storage that covers the caller's us
 
 In `$name = expression;`, the compiler infers the binding's type from the initializer and the available type context.
 
-When the context leaves the numeric type open, an ordinary integer literal defaults to `i32`, a floating-point literal to `f32`, and an unsigned integer literal to `u32`. For example, `$n = 10;` infers `i32`, while `$i64 n = 10;` uses the declared `i64`.
+When the context leaves the numeric type open, an ordinary integer literal defaults to `i32`, a floating-point literal to `f32`, and an unsigned integer literal to `u32`. For example, `$n = 10;` infers `i32`, while `$n: i64 = 10;` uses the declared `i64`.
 
-An explicit type follows `$`, then the declaration gives the binding name and initializer. `$i32 count = 10;` declares `count` as a signed 32-bit integer initialized to `10`.
+A local declaration starts with `$` followed by the binding name. An optional type follows a colon. `$count: i32 = 10;` declares `count` as a signed 32-bit integer initialized to `10`.
 
 ```text
-$i32 a = 5;
-$i32 b = a;
+$a: i32 = 5;
+$b: i32 = a;
 b += 1; // a = 5, b = 6
 ```
 
@@ -86,7 +86,7 @@ As an expression, the match yields the selected case's value and must cover ever
 
 ### Enum variants and payloads
 
-An enum variant can carry a value. In a match pattern, `$n` binds the variant's payload for use within that case. Matching both variants of `Reading` covers every possible value.
+An enum variant can carry a value. In a match pattern such as `Reading::Ready(n)`, the name `n` binds the payload for the duration of that case. Matching both variants of `Reading` covers every possible value.
 
 ```text
 enum Reading {
@@ -95,7 +95,7 @@ enum Reading {
 }
 
 $value = reading => {
-    Reading::Ready($n) => n,
+    Reading::Ready(n) => n,
     Reading::Pending   => 0,
 };
 ```
@@ -115,18 +115,20 @@ enum Result<D, E> {
 }
 
 parse_int(input) => {
-    Result::Ok($n)    => counter.add(n),
-    Result::Err($err) => report_error(err),
+    Result::Ok(n)    => counter.add(n),
+    Result::Err(err) => report_error(err),
 }
 ```
 
 Vita has no `try` keyword. A function can pass an error to its caller by returning the value of a match expression.
 
+An explicit `return` inside a block, conditional expression or match arm exits the current function, method or closure. Its operand must match that function's result type. Only arms that reach the end of the expression must agree on the expression's type. For example, in `$n = ready ? { 4 }! { return "unavailable"; };` the binding receives an integer on the first path, and the function returns a string immediately on the second. Already evaluated effects are preserved and pending operands and assignments are skipped.
+
 ```text
-fn parse_double($str input) {
+fn parse_double(input: str) {
     parse_int(input) => {
-        Result::Ok($n)    => Result::Ok(n * 2),
-        Result::Err($err) => Result::Err(err),
+        Result::Ok(n)    => Result::Ok(n * 2),
+        Result::Err(err) => Result::Err(err),
     }
 }
 ```
@@ -161,6 +163,7 @@ After the loop, `sum` is `60`.
 3. `b += 1;` updates only `b`. If the cell is shared, `b` leaves that cell and receives its own value. This applies symmetrically to every binding in the group.
 4. `&b += 1;` updates the cell that `b` currently refers to. Every binding to that cell sees the new value.
 5. Passing `&b` to a function, as in `increment(&b)`, gives its parameter shared-write access to the cell of `b`.
+6. `&b = value;` replaces the contents of the cell captured from `b` before evaluating `value`. Whole arrays retain their shape on every axis, including runtime-sized axes. Whole structs and enums require the same nominal type. Every alias observes the replacement, while references to previous members keep their original cells.
 
 An arithmetic update computes the checked result before changing a cell or moving a binding to another cell. Two independently declared values can be equal and still belong to different cells. In the shared-write examples, `&` grants access to a logical cell. The compiler chooses its physical representation.
 
@@ -181,11 +184,11 @@ After `$a = 5;`, `$b = a;`, and `$c = 20;`, running `b = c;` and then `&b += 1;`
 
 ## Methods with an implicit receiver
 
-A `struct` defines a data type that can be used on its own. An `impl` block adds functions and methods for that type. `Counter::init()` is called on the type, and `.{ ... }` constructs a fresh value of the enclosing type. An instance method receives the instance implicitly, and a leading dot accesses one of its fields. The parameter list contains only the explicit arguments.
+A `struct` defines a data type that can be used on its own. An `impl` block adds functions and methods for that type. `Counter::init()` is called on the type, and `.{ ... }` constructs a fresh value of the enclosing type. An instance method receives the instance implicitly, and a leading dot accesses one of its fields. The parameter list contains only the explicit arguments. Declare a field as `field: T` or leave its type inferred with `field`. Generic struct fields require explicit types.
 
 ```text
 struct Counter {
-    $value,
+    value,
 }
 
 impl Counter {
@@ -199,7 +202,7 @@ impl Counter {
         .value
     }
 
-    fn add($n) {
+    fn add(n) {
         .value += n;
     }
 }
@@ -227,6 +230,8 @@ The write in `add` gives `other.value` its own storage. If both records also had
 
 Shared receiver calls follow the same `&` rule as `&b += 1;`. For each write, the target is the current logical cell of the field selected by the method. Every live reference to that cell sees the update. If an earlier ordinary write gave the field a separate cell, the shared write reaches that cell.
 
+If `player.pos` holds a struct, `&player.pos = next;` replaces its fields together. A previous binding to `player.pos` sees the new fields. A previous binding to `player.pos.x` keeps its original cell. For an enum, the variant and its active payload change together. The replacement must have the same nominal type, including type arguments. The destination shares the source's member cells. This rule also applies to a struct or enum selected by an array index. The target is selected before evaluating the right-hand side. Self-assignment succeeds, and a replacement that would introduce an ownership cycle fails before changing the destination.
+
 For a two-field `Counter`, start with `value = 10` and `limit = 20`, then create `$other = counter;`. In this example, `raise_limit(n)` adds to `.limit`, and the draft spelling `(&other).method()` denotes a call with shared-write permission. The rows show consecutive operations with both bindings available for inspection.
 
 | Operation | `counter.value` | `other.value` | `counter.limit` | `other.limit` |
@@ -241,13 +246,13 @@ The first write gives `other.value` a new cell. The next write reaches the `limi
 
 An array type such as `i32[3]` stores exactly three `i32` elements. Array indices have type `usize`. An index must be less than the array length. An out-of-range index is a bounds failure.
 
-In an array declaration, empty brackets take the length from the initializer. The element count must be known when the value is created and may be determined at runtime. For example, `$i32[] a = [10, 20, 30];` declares an array of length three. Given a runtime `usize` value `n` within the slice bounds, `$i32[] middle = a[0..n];` declares an array of length `n` that initially shares the selected element cells.
+In an array declaration, empty brackets take the length from the initializer. The element count must be known when the value is created and may be determined at runtime. For example, `$a: i32[] = [10, 20, 30];` declares an array of length three. Given a runtime `usize` value `n` within the slice bounds, `$middle: i32[] = a[0..n];` declares an array of length `n` that initially shares the selected element cells.
 
 `$a = [10, 20, 30];` infers `i32[3]` because the elements default to `i32` and the literal contains three elements.
 
-Dimensions in a multidimensional array type are written outermost first. The declaration `$i32[2][3] a = [[10, 20, 30], [40, 50, 60]];` creates an array with two rows of three `i32` values. `a[1][2]` selects `60`. Every axis can have its own length, and every sibling subarray must have the same shape. This rule applies recursively, so two planes in a three-dimensional array must agree in both their row count and their row length. All leaf elements have the same type. A dimension can be zero, as in `$i32[2][0] a = [[], []];`.
+Dimensions in a multidimensional array type are written outermost first. The declaration `$a: i32[2][3] = [[10, 20, 30], [40, 50, 60]];` creates an array with two rows of three `i32` values. `a[1][2]` selects `60`. Every axis can have its own length, and every sibling subarray must have the same shape. This rule applies recursively, so two planes in a three-dimensional array must agree in both their row count and their row length. All leaf elements have the same type. A dimension can be zero, as in `$a: i32[2][0] = [[], []];`.
 
-Empty brackets allow an axis to take its length from the value. For example, `$i32[][3]` accepts any row count and requires three elements per row. `$i32[][]` accepts any rectangular two-dimensional `i32` array. A whole-array rebind can change lengths on the axes declared with empty brackets. Assignment through an index that replaces a subarray must match the selected subarray's shape. A statically known mismatch is a compile error. A mismatch discovered while constructing a value or attempting an assignment is an array length failure. Successful assignments preserve the usual element sharing.
+Empty brackets allow an axis to take its length from the value. For example, `i32[][3]` accepts any row count and requires three elements per row. `i32[][]` accepts any rectangular two-dimensional `i32` array. A whole-array rebind can change lengths on the axes declared with empty brackets. Assignment through an index that replaces a subarray must match the selected subarray's shape. A statically known mismatch is a compile error. A mismatch discovered while constructing a value or attempting an assignment is an array length failure. Successful assignments preserve the usual element sharing.
 
 A shared assignment such as `&obj.items = source;` or `&a[0] = source;` replaces the element mapping in the selected array cell. Both forms require the source to match the destination's existing shape on every axis. Assignment to the same field or index through a receiver or parameter with shared-write access follows this rule. The target and any indices are resolved before the right-hand expression runs. Aliases of the destination array see the new mapping. References to former elements and slices within the array retain their selected cells. The destination and source share the replacement's element cells and use independent mappings for ordinary writes. Self-assignment leaves the mapping intact. An assignment that would make the destination cell reachable through its new contents fails before it changes the mapping.
 
@@ -256,8 +261,8 @@ An ordinary assignment such as `a[0] = source;` changes the indexed location thr
 An array element follows the same sharing rule as a record field. An ordinary write separates the selected element if it is shared. A write through `&` updates the current cell of that element, and every reference to that cell sees the update. Other elements keep their existing references.
 
 ```text
-$i32[3] a = [10, 20, 30];
-$i32[3] b = a;
+$a: i32[3] = [10, 20, 30];
+$b: i32[3] = a;
 
 b[1] += 5;   // a[1] = 20, b[1] = 25
 &b[0] += 1;  // a[0] = 11, b[0] = 11
@@ -281,6 +286,8 @@ A logical pointer into an array or slice identifies its captured view and an ind
 
 A native interface that requires a contiguous span needs consecutive addresses in logical index order. A read-only call can borrow an existing contiguous span or use a temporary buffer assembled in that order.
 
+For a writable C call, the buffer initially contains the logical values in index order. On return, compare each element's final bit pattern with its entry value and commit only changes, in ascending index order. An ordinary argument applies ordinary indexed writes, preserving sharing for unchanged positions. A shared-write argument or a parameter with a shared grant updates the selected cells. If two changed positions share a cell, the later index supplies its final value. The C function may access the buffer only for the duration of the call. Direct access is permissible when it produces the same observable result as temporary storage and writeback.
+
 ## Logical storage for compound values
 
 A compound type defines its logical positions. A record selects a position by field name, while an array or slice selects by index. The compiler resolves each selection to its backing cell. It can use direct addressing or compact mapping rules where sharing changes the layout. Nested paths such as `b.samples[1]` compose field and index selections.
@@ -298,14 +305,14 @@ Suppose `a` and `b` initially share a record whose `samples` array contains `[10
 
 The first write detaches the path through `b`. The second writes the cell that `saved[1]` and `a.samples[1]` still share.
 
-An ordinary nested write captures the selected path before evaluating the right-hand side. A projected method call captures the receiver path before evaluating arguments. If evaluation replaces the contents of an ancestor subarray through shared assignment, an ordinary write or method writeback rebuilds its destination using the captured path. Other aliases to that subarray observe the shared replacement.
+An ordinary nested write captures the selected path before evaluating the right-hand side. A projected method call captures the receiver path before evaluating arguments. If evaluation replaces the contents of an ancestor aggregate through shared assignment, an ordinary write or method writeback rebuilds its destination using the captured path. Other aliases to that aggregate observe the shared replacement.
 
 ## Function arguments and returned references
 
-An ordinary argument such as `a` initializes a local parameter binding to the same cell. An ordinary write through that parameter uses the detach-on-write rule. An argument marked `&a` grants the callee shared-write access to that cell, as with shared receiver access.
+Function and method parameters use bare names. Write `name: T` to declare a type or `name` to infer it from the call. An ordinary argument such as `a` initializes a local parameter binding to the same cell. An ordinary write through that parameter uses the detach-on-write rule. An argument marked `&a` grants the callee shared-write access to that cell, as with shared receiver access.
 
 ```text
-fn inc($x) {
+fn inc(x) {
     x += 1;
     x
 }
@@ -318,7 +325,7 @@ $c = inc(&a); // a = 6, c = 6
 The callee can also explicitly write through `&x` when `x` is an ordinary parameter. This writes to the cell that `x` currently refers to. The caller sees the update if its binding still refers to that cell.
 
 ```text
-fn bump($x) {
+fn bump(x) {
     &x += 1;
 }
 
@@ -340,14 +347,14 @@ In the same example, an ordinary `n += 1;` would detach `n` on write. If a later
 
 ## Anonymous functions
 
-An anonymous function encloses its parameters in vertical bars and takes the following expression as its body. Calling the function evaluates that expression with the supplied arguments and returns its value.
+An anonymous function encloses its parameters in vertical bars and takes the following expression as its body. Each parameter is written as `name: T` or `name`, just as in a named function. Calling the function evaluates that expression with the supplied arguments and returns its value.
 
 ```text
-$double = |$i32 n| n * 2;
+$double = |n: i32| n * 2;
 $result = double(5); // 10
 ```
 
-A function automatically captures the outer local bindings its body uses when the anonymous function is created. For example, in `$advance = |$i32 n| n + step;`, the captured binding initially shares the current cell of `step`. Rebinding the outer `step` leaves the captured binding on its original cell. A shared write through `&step` reaches the captured binding while both still share that cell.
+A function automatically captures the outer local bindings its body uses when the anonymous function is created. For example, in `$advance = |n: i32| n + step;`, the captured binding initially shares the current cell of `step`. Rebinding the outer `step` leaves the captured binding on its original cell. A shared write through `&step` reaches the captured binding while both still share that cell.
 
 ## Module visibility and imports
 
@@ -391,7 +398,6 @@ When implemented, the examples should agree in the Checked IR interpreter and in
 ## Open decisions
 
 - How module paths map to source files and how imports handle name collisions.
-- Type annotation syntax for fields and parameters.
 - Call syntax for shared receivers, forwarding shared-write permissions, and the lifetime of those permissions.
 - Slice type syntax.
 - Logical pointer syntax and lifetime, and native address exposure for shared layouts.

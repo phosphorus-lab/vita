@@ -27,6 +27,7 @@ mod host {
         fn vita_quad_parse(text: *const c_char, out: *mut Bits) -> c_int;
         fn vita_quad_binary(op: c_uint, left: *const Bits, right: *const Bits, out: *mut Bits);
         fn vita_quad_cmp(left: *const Bits, right: *const Bits) -> c_int;
+        fn vita_quad_sqrt(value: *const Bits, out: *mut Bits);
         fn vita_quad_format(out: *mut c_char, capacity: usize, bits: *const Bits) -> c_int;
     }
     pub fn parse(text: &str) -> Option<i128> {
@@ -42,6 +43,11 @@ mod host {
     }
     pub fn cmp(left: i128, right: i128) -> i32 {
         unsafe { vita_quad_cmp(&left.into(), &right.into()) }
+    }
+    pub fn sqrt(value: i128) -> i128 {
+        let mut bits = Bits::default();
+        unsafe { vita_quad_sqrt(&value.into(), &mut bits) };
+        bits.into()
     }
     pub fn format(bits: i128) -> String {
         let mut text = [0u8; 64];
@@ -67,11 +73,25 @@ mod host {
     pub fn cmp(_: i128, _: i128) -> i32 {
         unreachable!("binary128 requires the hosted x86_64 GNU/Linux target")
     }
+    pub fn sqrt(_: i128) -> i128 {
+        unreachable!("binary128 requires the hosted x86_64 GNU/Linux target")
+    }
     pub fn format(_: i128) -> String {
         unreachable!("binary128 requires the hosted x86_64 GNU/Linux target")
     }
 }
-pub(crate) use host::{format, parse};
+pub(crate) use host::{format, parse, sqrt};
+
+const EXPONENT: i128 = 0x7fff_i128 << 112;
+const FRACTION: i128 = (1_i128 << 112) - 1;
+
+pub(crate) fn is_nan(bits: i128) -> bool {
+    !is_finite(bits) && (bits & FRACTION != 0)
+}
+
+pub(crate) fn is_finite(bits: i128) -> bool {
+    bits & EXPONENT != EXPONENT
+}
 
 pub(crate) fn binary(operation: Binary, left: i128, right: i128) -> i128 {
     let op = match operation {

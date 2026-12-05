@@ -39,21 +39,23 @@ pub enum FailureKind {
     DivisionByZero,
     Bounds,
     ArrayLength,
-    SharedAggregateRebind,
     CyclicRowRebind,
+    CyclicAggregateRebind,
+    InvalidCText,
 }
 
 impl FailureKind {
     pub fn message(self) -> &'static str {
         match self {
+            Self::InvalidCText => "invalid text returned by C",
             Self::Overflow => "integer overflow",
             Self::DivisionByZero => "division by zero",
             Self::ArrayLength => "array length mismatch",
             Self::Bounds => "index out of bounds",
-            Self::SharedAggregateRebind => {
-                "a shared receiver cannot replace a record or enum as a whole"
-            }
             Self::CyclicRowRebind => "shared array assignment would create an ownership cycle",
+            Self::CyclicAggregateRebind => {
+                "shared aggregate assignment would create an ownership cycle"
+            }
         }
     }
 

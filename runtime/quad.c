@@ -47,3 +47,10 @@ int vita_quad_cmp(const Bits *left, const Bits *right) {
 int vita_quad_format(char *out, size_t capacity, const Bits *bits) {
     return strfromf128(out, capacity, "%.35e", unpack(bits));
 }
+
+extern Quad sqrtf128(Quad);
+
+void vita_quad_sqrt(const Bits *bits, Bits *out) {
+    Quad value = sqrtf128(unpack(bits));
+    memcpy(out, &value, sizeof(value));
+}

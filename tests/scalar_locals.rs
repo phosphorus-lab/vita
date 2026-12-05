@@ -48,10 +48,10 @@ fn forged_certificates_cannot_elide_shared_or_escaping_storage() {
     other_function.function += 1;
     assert!(!scalar_locals::verify(&ordinary, &other_function));
     for source in [
-        "fn echo($i32 x) { x } $a = 5; echo(a)",
+        "fn echo(x: i32) { x } $a = 5; echo(a)",
         "$a = [1, 2]; a[0]",
         "$a = \"text\"; a",
-        "fn bump($i32 x) { x += 1; } $a = 5; bump(&a); a",
+        "fn bump(x: i32) { x += 1; } $a = 5; bump(&a); a",
     ] {
         let program = redesign::check(source).unwrap();
         assert!(scalar_locals::optimize(&program).1.is_empty(), "{source}");

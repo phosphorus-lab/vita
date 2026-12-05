@@ -1,0 +1,46 @@
+#stdlib::io;
+
+fn transform(data: i32[], factor: i32) -> i32[] {
+    $index: usize = 0;
+
+    * $value:data {
+        data[index] = value * factor + 1;
+        index += 1;
+    }
+
+    data
+}
+
+fn sum(data: i32[]) -> i32 {
+    $total = 0;
+
+    * $value:data {
+        total += value;
+    }
+
+    total
+}
+
+fn mean(data: i32[]) -> Result<i32, str> {
+    data.len() > 0 ? {
+        Result::Ok(sum(data) / 10)
+    }! {
+        Result::Err("Empty dataset")
+    }
+}
+
+fn main() {
+    $data = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    $transformed = transform(data, 3);
+
+    io::print("Original sum:");
+    io::print(sum(data));
+
+    io::print("Transformed sum:");
+    io::print(sum(transformed));
+
+    mean(transformed) => {
+        Result::Ok(value) => io::print(value),
+        Result::Err(reason) => io::print(reason),
+    };
+}

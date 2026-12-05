@@ -29,7 +29,7 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
     let program = Parser {
         tokens: tokenize(source)?,
         cursor: 0,
-        end: source.len(),
+        source,
         nesting: 0,
     }
     .program()?;
@@ -39,11 +39,11 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
 
 type Parsed<T> = Result<T, ParseError>;
 
-struct Parser {
+struct Parser<'a> {
     nesting: usize,
     tokens: Vec<(Token, Span)>,
     cursor: usize,
-    end: usize,
+    source: &'a str,
 }
 
 enum Entry {
@@ -51,7 +51,7 @@ enum Entry {
     Tail(Expr),
 }
 
-impl Parser {
+impl Parser<'_> {
     fn program(&mut self) -> Parsed<Program> {
         let mut items = Vec::new();
         let mut statements = Vec::new();
@@ -197,7 +197,6 @@ impl Parser {
     }
 
     fn param(&mut self) -> Parsed<Param> {
-        self.expect("$")?;
         let (name, ty, name_span) = self.binding_name()?;
         Ok(Param {
             name,
@@ -207,26 +206,14 @@ impl Parser {
     }
 
     fn binding_name(&mut self) -> Parsed<(String, Option<Type>, Span)> {
-        if self.is("(") {
-            let ty = self.ty()?;
-            let span = self.span();
-            return Ok((self.name()?, Some(ty), span));
-        }
-        let start = self.cursor;
         let span = self.span();
-        let first = self.name()?;
-        if self.is("::")
-            || self.is("<")
-            || self.is("[")
-            || matches!(self.peek(), Some(Token::Identifier(_)))
-        {
-            self.cursor = start;
-            let ty = self.ty()?;
-            let span = self.span();
-            Ok((self.name()?, Some(ty), span))
+        let name = self.name()?;
+        let ty = if self.eat(":") {
+            Some(self.ty()?)
         } else {
-            Ok((first, None, span))
-        }
+            None
+        };
+        Ok((name, ty, span))
     }
 
     fn ty(&mut self) -> Parsed<Type> {
@@ -504,7 +491,10 @@ impl Parser {
         let mut chain = 0;
         loop {
             let kind = if self.eat("(") {
-                let args = self.list(")", |parser| parser.expression(0))?;
+                let mut args = self.list(")", |parser| parser.expression(0))?;
+                if matches!(&expression.kind, ExprKind::Name(path) if path == &["str", "format"]) {
+                    args = self.format_arguments(&args, expression.span)?;
+                }
                 ExprKind::Call {
                     callee: Box::new(expression),
                     args,
@@ -539,6 +529,94 @@ impl Parser {
             expression = self.expr(start, kind);
         }
         Ok(expression)
+    }
+
+    fn format_arguments(&self, args: &[Expr], callee_span: Span) -> Parsed<Vec<Expr>> {
+        let [
+            Expr {
+                kind: ExprKind::Literal(Literal::String(template)),
+                span,
+            },
+        ] = args
+        else {
+            return Err(ParseError::new(
+                callee_span,
+                "`str::format` expects one string literal",
+            ));
+        };
+        let first = self
+            .tokens
+            .partition_point(|(_, token)| token.start < span.start);
+        let quoted = self.tokens[first..]
+            .iter()
+            .take_while(|(_, token)| token.end <= span.end)
+            .find_map(|(token, span)| matches!(token, Token::String(_)).then_some(span))
+            .expect("the parsed string literal has a token");
+        let raw = &self.source[quoted.start..quoted.end];
+        let mut braces = raw.match_indices(['{', '}']);
+        let mut chars = template.char_indices().peekable();
+        let mut chunk = String::new();
+        let mut values = Vec::new();
+        let push_chunk = |values: &mut Vec<Expr>, chunk: &mut String| {
+            if !chunk.is_empty() {
+                values.push(Expr {
+                    kind: ExprKind::Literal(Literal::String(std::mem::take(chunk))),
+                    span: *span,
+                });
+            }
+        };
+        while let Some((offset, ch)) = chars.next() {
+            if !matches!(ch, '{' | '}') {
+                chunk.push(ch);
+                continue;
+            }
+            let (raw_offset, _) = braces.next().expect("braces are not escaped by the lexer");
+            let start = quoted.start + raw_offset;
+            if chars.next_if(|&(_, next)| ch == next).is_some() {
+                braces.next();
+                chunk.push(ch);
+                continue;
+            }
+            let error = |message| {
+                ParseError::new(
+                    Span {
+                        start,
+                        end: start + 1,
+                    },
+                    message,
+                )
+            };
+            if ch == '}' {
+                return Err(error("unmatched '}' in format string"));
+            }
+            let end = loop {
+                match chars.next() {
+                    Some((end, '}')) => break end,
+                    Some((_, '{')) | None => return Err(error("unclosed '{' in format string")),
+                    _ => (),
+                }
+            };
+            braces.next();
+            let name = &template[offset + 1..end];
+            let mut bytes = name.bytes();
+            if !bytes
+                .next()
+                .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+                || !bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+            {
+                return Err(error("format placeholder must contain a binding name"));
+            }
+            push_chunk(&mut values, &mut chunk);
+            values.push(Expr {
+                kind: ExprKind::Name(vec![name.into()]),
+                span: Span {
+                    start: start + 1,
+                    end: start + 1 + name.len(),
+                },
+            });
+        }
+        push_chunk(&mut values, &mut chunk);
+        Ok(values)
     }
 
     fn primary(&mut self) -> Parsed<Expr> {
@@ -617,7 +695,9 @@ impl Parser {
             return Err(self.error("expected a qualified enum variant pattern"));
         }
         let (payload, payload_span) = if self.eat("(") {
-            self.expect("$")?;
+            if self.is("$") {
+                return Err(self.error("write the payload name directly in a variant pattern, as in `Result::Ok(value)`"));
+            }
             let span = self.span();
             let name = self.name()?;
             self.expect(")")?;
@@ -763,8 +843,8 @@ impl Parser {
     fn span(&self) -> Span {
         self.tokens.get(self.cursor).map_or(
             Span {
-                start: self.end,
-                end: self.end,
+                start: self.source.len(),
+                end: self.source.len(),
             },
             |(_, span)| *span,
         )
@@ -794,8 +874,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format_binding_span_points_inside_original_literal() {
+        let source = r#"str::format((
+            // {ignore this}
+            "ก\n {{}} {name}"
+        ))"#;
+        let program = parse(source).unwrap();
+        let ExprKind::Call { args, .. } = &program.body.tail.unwrap().kind else {
+            panic!("expected a call");
+        };
+        let [chunk, binding] = args.as_slice() else {
+            panic!("expected a literal chunk and a binding");
+        };
+        assert!(
+            matches!(&chunk.kind, ExprKind::Literal(Literal::String(text)) if text == "ก\n {} ")
+        );
+        assert!(matches!(&binding.kind, ExprKind::Name(path) if path == &["name"]));
+        assert_eq!(&source[binding.span.start..binding.span.end], "name");
+    }
+
+    #[test]
     fn first_array_dimension_is_outermost() {
-        let program = parse("fn shape($i32[2][3] grid) {}").unwrap();
+        let program = parse("fn shape(grid: i32[2][3]) {}").unwrap();
         let Item::Function(function) = &program.items[0] else {
             panic!("expected a function");
         };

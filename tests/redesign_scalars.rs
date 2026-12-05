@@ -6,10 +6,10 @@ use redesign_support::assert_output;
 fn i128_literals_cells_and_native_output_preserve_full_width() {
     assert_output(
         "
-        fn read($i128 source) { source }
-        $i128 min = -170141183460469231731687303715884105728;
-        $i128 max = 170141183460469231731687303715884105727;
-        $i128 big = 18446744073709551616;
+        fn read(source: i128) { source }
+        $min: i128 = -170141183460469231731687303715884105728;
+        $max: i128 = 170141183460469231731687303715884105727;
+        $big: i128 = 18446744073709551616;
         $alias = big;
         &alias += 2;
         print(read(big));
@@ -24,7 +24,7 @@ fn i128_literals_cells_and_native_output_preserve_full_width() {
 fn text_and_character_values_use_utf8_and_shared_cells() {
     assert_output(
         r#"
-        fn label($str x) { x }
+        fn label(x: str) { x }
         $s = label("สวัสดี\0🌸");
         $alias = s;
         &alias = "ok\0é";
@@ -41,11 +41,11 @@ fn text_and_character_values_use_utf8_and_shared_cells() {
 fn floating_point_defaults_context_and_expressions() {
     assert_output(
         "
-        fn reciprocal($f64 value) { 1.0 / value }
+        fn reciprocal(value: f64) { 1.0 / value }
         $f = 16777216.0;
         $g = f;
         &g += 1.0;
-        $f64 wide = 16777216.0;
+        $wide: f64 = 16777216.0;
         wide += 1.0;
         print(f == 16777216.0f32);
         print(wide == 16777217.0f64);
@@ -61,7 +61,7 @@ fn floating_point_defaults_context_and_expressions() {
 fn projected_float_updates_preserve_the_numeric_type_and_sharing() {
     assert_output(
         "
-        struct Samples { $f32 scale, $f64[1] data, $f128 precise, }
+        struct Samples { scale: f32, data: f64[1], precise: f128, }
         impl Samples {
             fn init() { .{scale = 1.5f32, data = [1.5f64], precise = 18446744073709551616.0f128} }
         }
@@ -82,11 +82,11 @@ fn projected_float_updates_preserve_the_numeric_type_and_sharing() {
 fn binary128_keeps_precision_beyond_f64() {
     assert_output(
         "
-        fn adjust($f128 source) {
+        fn adjust(source: f128) {
             &source += 1.0;
             source
         }
-        $f128 big = 18446744073709551616.0;
+        $big: f128 = 18446744073709551616.0;
         $result = adjust(big);
         print(big == 18446744073709551617.0f128);
         print(result);
@@ -100,7 +100,7 @@ fn binary128_keeps_precision_beyond_f64() {
 #[test]
 fn i128_overflow_is_checked_in_interpreter_and_native_builds() {
     let source = "
-        fn double($i128 n) { n * 2 }
+        fn double(n: i128) { n * 2 }
         print(double(170141183460469231731687303715884105727i128));
     ";
     let program = vita::redesign::check(source).unwrap();

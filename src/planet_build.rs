@@ -1,0 +1,101 @@
+//! Build hosted Venus targets from per-planet native translation units.
+use crate::{incremental, llvm, redesign_prepare, scalar_locals};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub(crate) struct Options<'a> {
+    pub output: &'a Path,
+    pub cache: Option<&'a Path>,
+    pub optimization: &'a str,
+    pub proofs: bool,
+    pub library: bool,
+    pub native_source: Option<&'a Path>,
+    pub c_library: Option<&'a Path>,
+}
+
+impl Options<'_> {
+    pub fn build(&self, source_path: &Path, source: &str) -> Result<(), String> {
+        let diagnostic = |error: crate::Diagnostic| format!("{}:{error}", source_path.display());
+        let prepared =
+            redesign_prepare::prepare_path(source_path, source, Some(self.output), self.library)
+                .map_err(diagnostic)?;
+        let mut key = prepared.fingerprint();
+        key.extend([u8::from(self.proofs), u8::from(self.library)]);
+        if self.cache.is_some() {
+            // The embedded standard library, lowering and ABI are part of this binary.
+            // On Linux /proc/self/exe identifies the running executable even after replacement.
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata("/proc/self/exe")
+                .map_err(|e| format!("compiler identity: {e}"))?;
+            for part in [
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.ctime() as u64,
+                meta.ctime_nsec() as u64,
+            ] {
+                key.extend(part.to_le_bytes());
+            }
+        }
+        let generate = || {
+            let (program, provenance) = prepared.lower().map_err(diagnostic)?;
+            let optimized;
+            let program = if self.proofs && !self.library {
+                optimized = scalar_locals::optimize(&program).0;
+                &optimized
+            } else {
+                &program
+            };
+            let owners = &provenance.owners;
+            let keys = &provenance.function_keys;
+            Ok(if self.library {
+                BTreeMap::from([llvm::emit_library_unit(program, owners, keys)])
+            } else {
+                llvm::emit_units(program, owners, keys)
+            })
+        };
+        if let Some(cache) = self.cache {
+            if self.library {
+                incremental::build_object(&key, self.output, cache, self.optimization, generate)
+            } else {
+                incremental::build(
+                    &key,
+                    self.output,
+                    cache,
+                    self.optimization,
+                    self.native_source,
+                    self.c_library,
+                    generate,
+                )
+            }
+        } else {
+            let units = generate()?;
+            let ir = units.values().next().expect("one standalone library unit");
+            let mut child = Command::new("clang")
+                .args([
+                    "-target",
+                    llvm::TARGET,
+                    "-x",
+                    "ir",
+                    "-",
+                    self.optimization,
+                    "-c",
+                    "-o",
+                ])
+                .arg(self.output)
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("cannot start clang: {e}"))?;
+            let write = child.stdin.take().unwrap().write_all(ir.as_bytes());
+            let status = child
+                .wait()
+                .map_err(|e| format!("cannot wait for clang: {e}"))?;
+            if !status.success() {
+                return Err(format!("clang failed with {status}"));
+            }
+            write.map_err(|e| format!("cannot send LLVM IR to clang: {e}"))
+        }
+    }
+}

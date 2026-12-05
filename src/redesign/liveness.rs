@@ -305,6 +305,7 @@ impl Pass<'_> {
                 before
             }
             ExpressionKind::CellNew(inner)
+            | ExpressionKind::CTextCall { value: inner, .. }
             | ExpressionKind::CellRead(inner)
             | ExpressionKind::CheckArrayLength { array: inner, .. }
             | ExpressionKind::CellArrayLength(inner)
@@ -387,6 +388,7 @@ impl Pass<'_> {
             }
             ExpressionKind::CellArrayNew(elements)
             | ExpressionKind::CellRecordNew(elements)
+            | ExpressionKind::Primitive { args: elements, .. }
             | ExpressionKind::Variant {
                 values: elements, ..
             }

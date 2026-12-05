@@ -1,6 +1,6 @@
 use super::visit::{self, Visit};
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Give each lexical lambda a receiver type and an invoke method. Its fields
 /// hold the references visible when that particular closure value was created.
@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 struct Lift {
     locals: BTreeSet<String>,
     items: Vec<Item>,
-    next: usize,
+    next_by_module: BTreeMap<Option<usize>, usize>,
     module: Option<usize>,
     in_impl: bool,
 }
@@ -71,8 +71,9 @@ impl Visit for Lift {
                 }
                 self.expr(body)?;
                 self.locals = scope;
-                let id = self.next;
-                self.next += 1;
+                let next = self.next_by_module.entry(self.module).or_default();
+                let id = *next;
+                *next += 1;
                 let suffix = self.module.map(|m| format!("#m{m}.")).unwrap_or_default();
                 let id = format!("{id}{suffix}");
                 let name = format!("#closure{id}");

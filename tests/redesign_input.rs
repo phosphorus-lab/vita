@@ -14,8 +14,8 @@ fn reads_lines_in_order() {
 #stdlib::io;
 fn echo() {
     io::readln() => {
-        Result::Ok($line) => io::print(line),
-        Result::Err($reason) => io::print(reason),
+        Result::Ok(line) => io::print(line),
+        Result::Err(reason) => io::print(reason),
     };
 }
 io::print(1);
@@ -34,14 +34,14 @@ fn next_character() -> Result<char, str> { io::read() }
 fn next_line() -> Result<str, str> { io::readln() }
 fn character() {
     next_character() => {
-        Result::Ok($value) => io::print(value),
-        Result::Err($reason) => io::print(reason),
+        Result::Ok(value) => io::print(value),
+        Result::Err(reason) => io::print(reason),
     };
 }
 fn line() {
     next_line() => {
-        Result::Ok($value) => io::print(value),
-        Result::Err($reason) => io::print(reason),
+        Result::Ok(value) => io::print(value),
+        Result::Err(reason) => io::print(reason),
     };
 }
 character(); character(); character(); character();
@@ -58,12 +58,12 @@ fn reports_read_failures() {
     let source = r#"
 #stdlib::io;
 io::read() => {
-    Result::Ok($value) => io::print(value),
-    Result::Err($reason) => io::print(reason),
+    Result::Ok(value) => io::print(value),
+    Result::Err(reason) => io::print(reason),
 };
 io::readln() => {
-    Result::Ok($value) => io::print(value),
-    Result::Err($reason) => io::print(reason),
+    Result::Ok(value) => io::print(value),
+    Result::Err(reason) => io::print(reason),
 };
 "#;
     // Linux rejects reading a directory descriptor with EISDIR.

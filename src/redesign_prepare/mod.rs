@@ -1,30 +1,26 @@
 use crate::diagnostic::{Diagnostic, Span};
-use std::path::Path;
 use vita_parser::ast::*;
 mod closures;
 mod modules;
-pub(crate) use modules::analyze;
+mod package_imports;
+mod spans;
+pub(crate) use modules::{analyze, compile_inline, compile_path, prepare_path};
 pub(crate) const WRITE: &str = "stdlib::io::write";
 pub(crate) const WRITELN: &str = "stdlib::io::writeln";
 
 pub(crate) const READ: &str = "stdlib::io::read";
 pub(crate) const READLN: &str = "stdlib::io::readln";
+pub(crate) const HOST_TEXT: &str = "stdlib::host::text";
+pub(crate) const C_TEXT: &str = "stdlib::c::text";
+pub(crate) const READ_BUFFER: &str = "stdlib::c::read_buffer";
+pub(crate) const WRITE_BUFFER: &str = "stdlib::c::write_buffer";
 pub(crate) mod visit;
 
 fn problem(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Span { line: 1, column: 1 }, message)
 }
 
-pub(crate) fn compile_path(
-    path: &Path,
-    source: &str,
-    output: Option<&Path>,
-) -> Result<crate::Program, Diagnostic> {
-    modules::compile_path(path, source, output)
-}
-
 pub(crate) fn prepare(mut program: Program) -> Result<Program, Diagnostic> {
-    modules::resolve_inline(&mut program)?;
     closures::lower(&mut program)?;
     Ok(program)
 }

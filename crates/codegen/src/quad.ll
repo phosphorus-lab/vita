@@ -1,7 +1,6 @@
 
 @.vita.f128fmt = private constant [6 x i8] c"%.35e\00"
 @.vita.f128nan = private constant [3 x i8] c"nan"
-declare i32 @strfromf128(ptr, i64, ptr, fp128)
 define internal void @__vita_print_f128(i128 %bits) {
 entry:
   %n = bitcast i128 %bits to fp128

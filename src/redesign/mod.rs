@@ -1,15 +1,17 @@
+mod c_buffer;
 mod closures;
 mod enums;
 mod hover;
 pub use hover::HoverInfo;
 mod liveness;
+mod primitives;
 mod records;
 mod returns;
 mod scalars;
 
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{self, Binary, Expression, ExpressionKind as IrExpr, Scalar, Statement, Type};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use vita_parser::ast::{
     self, AssignOp, BinaryOp, Expr, ExprKind, Item, Literal, LoopHeader, Stmt, UnaryOp,
 };
@@ -20,13 +22,19 @@ const I32: Scalar = Scalar::Integer {
 };
 
 pub fn check(source: &str) -> Result<ir::Program, Diagnostic> {
-    let program = vita_parser::parse(source)
-        .map_err(|error| Diagnostic::new(source_span(source, error.span.start), error.message))?;
-    lower(program, source)
+    crate::redesign_prepare::compile_inline(source)
 }
 
 pub(crate) fn lower(program: ast::Program, source: &str) -> Result<ir::Program, Diagnostic> {
-    lower_inner(program, source, None)
+    lower_inner(program, source, None, None)
+}
+
+pub(crate) fn lower_with_keys(
+    program: ast::Program,
+    source: &str,
+    keys: &mut Vec<String>,
+) -> Result<ir::Program, Diagnostic> {
+    lower_inner(program, source, None, Some(keys))
 }
 
 pub(crate) fn lower_with_hovers(
@@ -35,7 +43,7 @@ pub(crate) fn lower_with_hovers(
     hovers: &mut Vec<HoverInfo>,
 ) -> Result<ir::Program, Diagnostic> {
     let mut collector = hover::Collector::default();
-    let result = lower_inner(program, source, Some(&mut collector));
+    let result = lower_inner(program, source, Some(&mut collector), None);
     collector.append(hovers);
     result
 }
@@ -44,6 +52,7 @@ fn lower_inner(
     program: ast::Program,
     source: &str,
     hovers: Option<&mut hover::Collector>,
+    keys: Option<&mut Vec<String>>,
 ) -> Result<ir::Program, Diagnostic> {
     let mut program = crate::redesign_prepare::prepare(program)?;
     let enums = enums::EnumDefinitions::collect(&program.items)?;
@@ -149,6 +158,13 @@ fn lower_inner(
         compiler.ensure(index, parameters, HashMap::new(), None, origin())?;
     }
     compiler.check_recursive_signatures()?;
+    if let Some(keys) = keys {
+        keys.extend(compiler.instances.iter().map(|instance| {
+            let declaration = &functions[instance.declaration].name;
+            let generics: BTreeMap<_, _> = instance.generics.iter().collect();
+            format!("{declaration}|{:?}|{generics:?}", instance.parameters)
+        }));
+    }
     let functions = compiler
         .instances
         .into_iter()
@@ -515,26 +531,17 @@ impl<'a, 'b> Checker<'a, 'b> {
 
     fn return_value(&mut self, value: Option<&Expr>) -> Result<Statement, Diagnostic> {
         let span = value.map_or_else(origin, |value| self.span(value));
-        if !self.value_loop_depths.is_empty() {
-            return Err(Diagnostic::new(
-                span,
-                "return inside a value block is not implemented",
-            ));
-        }
         let mut expected = self.result.clone();
-        // A default-width literal in an early return must not pre-empt a
-        // concrete numeric type supplied by another return in the same body.
-        if expected.is_none()
-            && self.compiler.return_probe.is_none()
-            && value.is_some_and(unconstrained)
-        {
+        // An early return can give a concrete type to a default-width value
+        // elsewhere in the function, including another arm of the same tail.
+        if expected.is_none() && self.compiler.return_probe.is_none() && value.is_some() {
             let index = *self
                 .compiler
                 .active_calls
                 .last()
                 .expect("checking a function body");
             let declaration = self.compiler.instances[index].declaration;
-            if returns::has_value_return(&self.compiler.functions[declaration].body) {
+            if returns::has_explicit_return(&self.compiler.functions[declaration].body) {
                 expected = self.compiler.infer_result(index, false);
             }
         }
@@ -542,8 +549,12 @@ impl<'a, 'b> Checker<'a, 'b> {
             Some(value) => self.expr(value, expected.as_ref())?,
             None => unit(span),
         };
+        if expression_terminates(&value) {
+            return Ok(Statement::Evaluate(value));
+        }
+        let expected = self.result.clone().or(expected);
+        let value = expression_type(value, expected.as_ref(), span)?;
         let actual = source_type(&value.ty);
-        require_type(expected.as_ref(), &actual, span)?;
         if self.entry && !matches!(actual, Type::Scalar(_) | Type::Unit) {
             return Err(Diagnostic::new(
                 span,
@@ -594,6 +605,9 @@ impl<'a, 'b> Checker<'a, 'b> {
                     .map(|ty| self.compiler.annotation(ty, &self.generics, span))
                     .transpose()?;
                 let value = self.expr(value, expected.as_ref())?;
+                if expression_terminates(&value) {
+                    return Ok((Statement::Evaluate(value), true));
+                }
                 if value.ty == Type::Unit {
                     return Err(Diagnostic::new(
                         span,
@@ -649,7 +663,8 @@ impl<'a, 'b> Checker<'a, 'b> {
                 ));
             }
         };
-        Ok((lowered, false))
+        let ends = effect_terminates(&lowered);
+        Ok((lowered, ends))
     }
 
     fn evaluate(&mut self, value: &Expr) -> Result<Statement, Diagnostic> {
@@ -758,6 +773,9 @@ impl<'a, 'b> Checker<'a, 'b> {
             unreachable!("conditional has a branch")
         };
         let condition = self.scalar(condition, Some(Scalar::Bool))?;
+        if expression_terminates(&condition) {
+            return Ok((Statement::Evaluate(condition), true));
+        }
         let then_block = self.block(yes, Tail::Discard)?;
         let else_block = if !remaining.is_empty() {
             let (statement, returns) = self.conditional(remaining, fallback)?;
@@ -801,6 +819,10 @@ impl<'a, 'b> Checker<'a, 'b> {
             LoopHeader::While(condition) => {
                 let span = self.span(condition);
                 let condition = self.scalar(condition, Some(Scalar::Bool))?;
+                if expression_terminates(&condition) {
+                    self.loops.pop();
+                    return Ok((Statement::Evaluate(condition), true));
+                }
                 let body = self.block(body, Tail::Discard)?;
                 Statement::While {
                     condition,
@@ -815,7 +837,8 @@ impl<'a, 'b> Checker<'a, 'b> {
             } => self.each(name, *name_span, iterable, body)?,
         };
         let breaks = self.loops.pop().unwrap();
-        Ok((statement, matches!(header, LoopHeader::Always) && !breaks))
+        let ends = effect_terminates(&statement) || matches!(header, LoopHeader::Always) && !breaks;
+        Ok((statement, ends))
     }
 
     fn each(
@@ -827,6 +850,9 @@ impl<'a, 'b> Checker<'a, 'b> {
     ) -> Result<Statement, Diagnostic> {
         let span = self.span(iterable);
         let iterable = self.expr(iterable, None)?;
+        if expression_terminates(&iterable) {
+            return Ok(Statement::Evaluate(iterable));
+        }
         let Type::CellArray(element, _) = &iterable.ty else {
             return Err(Diagnostic::new(
                 span,
@@ -890,14 +916,13 @@ impl<'a, 'b> Checker<'a, 'b> {
         let operation = compound(op);
         if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
             let (local, path, ty) = self.place(target)?;
-            let shared_array = shared && matches!(ty, Type::CellArray(..));
-            if operation.is_none() && (!shared || shared_array) {
+            if operation.is_none() && (!shared || !matches!(ty, Type::Cell(_))) {
                 let value = cell(self.expr(value, Some(&source_type(&ty)))?, false);
                 return Ok(Statement::CellPathRebind {
                     local,
                     path,
                     value,
-                    shared_array,
+                    shared,
                     dynamic_shape_depth: ty.dynamic_shape_depth(),
                     span,
                 });
@@ -931,17 +956,24 @@ impl<'a, 'b> Checker<'a, 'b> {
         self.hover_local(target.span, local);
         let declared = self.locals[local].ty.clone();
         let Type::Cell(scalar) = declared else {
-            if operation.is_some() || shared {
+            if operation.is_some() {
                 return Err(Diagnostic::new(
                     span,
-                    "whole-array and enum updates require an ordinary assignment",
+                    "compound assignment requires a numeric scalar",
                 ));
             }
-            let value = self.expr(value, Some(&declared))?;
-            return Ok(Statement::Assign {
-                local,
-                value: cell(value, false),
-            });
+            let value = cell(self.expr(value, Some(&declared))?, false);
+            if shared {
+                return Ok(Statement::CellPathRebind {
+                    local,
+                    path: Vec::new(),
+                    value,
+                    shared,
+                    dynamic_shape_depth: declared.dynamic_shape_depth(),
+                    span,
+                });
+            }
+            return Ok(Statement::Assign { local, value });
         };
         if let Some(operation) = operation {
             require_arithmetic(scalar, operation, span)?;
@@ -970,7 +1002,10 @@ impl<'a, 'b> Checker<'a, 'b> {
     }
 
     fn scalar(&mut self, value: &Expr, expected: Option<Scalar>) -> Result<Expression, Diagnostic> {
-        let value = read(self.expr(value, expected.map(Type::Scalar).as_ref())?);
+        let mut value = read(self.expr(value, expected.map(Type::Scalar).as_ref())?);
+        if expression_terminates(&value) {
+            value.ty = Type::Scalar(expected.or_else(|| value.ty.scalar()).unwrap_or(I32));
+        }
         if !matches!(value.ty, Type::Scalar(_)) {
             return Err(Diagnostic::new(value.span, "expected a scalar value"));
         }
@@ -1009,6 +1044,9 @@ impl<'a, 'b> Checker<'a, 'b> {
             ExprKind::Array(values) => self.array(values, expected, span)?,
             ExprKind::Index { base, index } => {
                 let array = self.array_expression(base)?;
+                if expression_terminates(&array) {
+                    return expression_type(array, expected, span);
+                }
                 let Type::CellArray(element, _) = &array.ty else {
                     unreachable!()
                 };
@@ -1057,25 +1095,32 @@ impl<'a, 'b> Checker<'a, 'b> {
             }
             ExprKind::If { condition, yes, no } => {
                 let condition = self.scalar(condition, Some(Scalar::Bool))?;
+                if expression_terminates(&condition) {
+                    return expression_type(condition, expected, span);
+                }
                 let (then_block, then_value, else_block, else_value) =
                     if expected.is_none() && unconstrained_block(yes) && !unconstrained_block(no) {
                         let (else_block, else_value) = self.value_block(no, None, span)?;
+                        let context = (!else_block.returns).then(|| source_type(&else_value.ty));
                         let (then_block, then_value) =
-                            self.value_block(yes, Some(&source_type(&else_value.ty)), span)?;
+                            self.value_block(yes, context.as_ref(), span)?;
                         (then_block, then_value, else_block, else_value)
                     } else {
                         let (then_block, then_value) = self.value_block(yes, expected, span)?;
-                        let (else_block, else_value) = self.value_block(
-                            no,
-                            expected.or(Some(&source_type(&then_value.ty))),
-                            span,
-                        )?;
+                        let context = (!then_block.returns).then(|| source_type(&then_value.ty));
+                        let (else_block, else_value) =
+                            self.value_block(no, expected.or(context.as_ref()), span)?;
                         (then_block, then_value, else_block, else_value)
                     };
+                let yielded = if then_block.returns {
+                    &else_value
+                } else {
+                    &then_value
+                };
                 let ty = expected
                     .filter(|ty| ty.dynamic_shape_depth() > 0)
                     .cloned()
-                    .unwrap_or_else(|| then_value.ty.clone());
+                    .unwrap_or_else(|| yielded.ty.clone());
                 expression(
                     ty,
                     IrExpr::IfValue {
@@ -1107,6 +1152,9 @@ impl<'a, 'b> Checker<'a, 'b> {
             ExprKind::Literal(Literal::Float(raw)) => scalars::float(raw, expected_scalar, span)?,
             ExprKind::Slice { base, start, end } => {
                 let array = self.array_expression(base)?;
+                if expression_terminates(&array) {
+                    return expression_type(array, expected, span);
+                }
                 let Type::CellArray(element, _) = &array.ty else {
                     unreachable!()
                 };
@@ -1126,6 +1174,9 @@ impl<'a, 'b> Checker<'a, 'b> {
             ExprKind::Field { receiver, name } => {
                 let implicit = receiver.is_none();
                 let receiver = self.receiver(receiver.as_deref(), span)?;
+                if expression_terminates(&receiver) {
+                    return expression_type(receiver, expected, span);
+                }
                 let (field, ty) = record_field(&receiver.ty, name, span)?;
                 if implicit {
                     self.compiler.hover(value.span, name, &ty);
@@ -1162,13 +1213,28 @@ impl<'a, 'b> Checker<'a, 'b> {
         self.scopes.push(HashMap::new());
         self.value_loop_depths.push(self.loops.len());
         let mut lowered = self.block_contents(block, Tail::Deferred)?;
-        if lowered.returns {
-            return Err(Diagnostic::new(span, "a value block must reach its result"));
-        }
         let value = match &block.tail {
+            Some(value) if lowered.returns => {
+                return Err(Diagnostic::new(self.span(value), "unreachable expression"));
+            }
             Some(value) => self.expr(value, expected)?,
             None => unit(span),
         };
+        let value = if expression_terminates(&value) {
+            lowered.returns = true;
+            lowered.statements.push(Statement::Evaluate(value));
+            unit(span)
+        } else {
+            value
+        };
+        self.value_loop_depths.pop();
+        lowered
+            .locals
+            .extend(self.scopes.pop().unwrap().into_values());
+        lowered.locals.sort_unstable();
+        if lowered.returns {
+            return Ok((lowered, value));
+        }
         let source = source_type(&value.ty);
         require_type(expected, &source, span)?;
         if !matches!(
@@ -1184,11 +1250,6 @@ impl<'a, 'b> Checker<'a, 'b> {
                 "this type cannot be yielded from a value block",
             ));
         }
-        self.value_loop_depths.pop();
-        lowered
-            .locals
-            .extend(self.scopes.pop().unwrap().into_values());
-        lowered.locals.sort_unstable();
         Ok((lowered, cell(value, false)))
     }
 
@@ -1305,6 +1366,11 @@ impl<'a, 'b> Checker<'a, 'b> {
         let mut block = empty_block();
         let mut slots = vec![None; fields.len()];
         for (field, value) in indexed {
+            if expression_terminates(&value) {
+                block.statements.push(Statement::Evaluate(value));
+                block.returns = true;
+                return Ok(block_value(block, unit(span), span));
+            }
             let local = self.temporary(value.ty.clone(), false, "<record field>");
             block
                 .statements
@@ -1322,7 +1388,7 @@ impl<'a, 'b> Checker<'a, 'b> {
 
     fn array_expression(&mut self, value: &Expr) -> Result<Expression, Diagnostic> {
         let value = self.expr(value, None)?;
-        if !matches!(value.ty, Type::CellArray(..)) {
+        if !expression_terminates(&value) && !matches!(value.ty, Type::CellArray(..)) {
             return Err(Diagnostic::new(value.span, "expected an array or slice"));
         }
         Ok(value)
@@ -1334,28 +1400,45 @@ impl<'a, 'b> Checker<'a, 'b> {
         expected: Option<&Type>,
         span: Span,
     ) -> Result<Expression, Diagnostic> {
-        let (mut element, mut sample) = match expected {
-            Some(Type::CellArray(element, _)) => (source_type(element), None),
-            _ => {
-                let (index, sample) = elements
-                    .iter()
-                    .enumerate()
-                    .find(|(_, value)| !unconstrained(value))
-                    .or_else(|| elements.first().map(|value| (0, value)))
-                    .ok_or_else(|| {
-                        Diagnostic::new(span, "an empty array requires an element type")
-                    })?;
+        let mut samples = HashMap::new();
+        let mut element = if let Some(Type::CellArray(element, _)) = expected {
+            source_type(element)
+        } else {
+            let mut element = None;
+            for (index, sample) in elements
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| !unconstrained(value))
+                .chain(
+                    elements
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, value)| unconstrained(value)),
+                )
+            {
                 let lowered = self.expr(sample, None)?;
-                (source_type(&lowered.ty), Some((index, lowered)))
+                if !expression_terminates(&lowered) {
+                    element = Some(source_type(&lowered.ty));
+                }
+                samples.insert(index, lowered);
+                if element.is_some() {
+                    break;
+                }
+            }
+            if let Some(element) = element {
+                element
+            } else if let Some(first) = samples.remove(&0) {
+                return Ok(first);
+            } else {
+                return Err(Diagnostic::new(
+                    span,
+                    "an empty array requires an element type",
+                ));
             }
         };
         let mut values = Vec::with_capacity(elements.len());
         for (index, value) in elements.iter().enumerate() {
-            let value = if sample
-                .as_ref()
-                .is_some_and(|(position, _)| *position == index)
-            {
-                let value = sample.take().unwrap().1;
+            let value = if let Some(value) = samples.remove(&index) {
                 let span = value.span;
                 expression_type(value, Some(&element), span)?
             } else {
@@ -1406,8 +1489,15 @@ impl<'a, 'b> Checker<'a, 'b> {
                         shared,
                     }
                 } else {
-                    Self::method_receiver(self.receiver(receiver, span)?, shared)
+                    let value = self.receiver(receiver, span)?;
+                    if expression_terminates(&value) {
+                        return Ok(value);
+                    }
+                    Self::method_receiver(value, shared)
                 };
+                if let Type::Scalar(scalar) | Type::Cell(scalar) = resolved.ty {
+                    return self.primitive_method(resolved, scalar, name, arguments, span);
+                }
                 if name == "len" && matches!(resolved.ty, Type::CellArray(..)) {
                     if shared || !arguments.is_empty() {
                         return Err(Diagnostic::new(
@@ -1452,8 +1542,37 @@ impl<'a, 'b> Checker<'a, 'b> {
                 self.method(resolved, name, arguments, expected, span)
             }
             ExprKind::Name(path) => {
+                if let Some(value) = self.primitive_call(path, arguments, span)? {
+                    return Ok(value);
+                }
+                if let [name] = path.as_slice()
+                    && matches!(
+                        name.as_str(),
+                        crate::redesign_prepare::READ_BUFFER
+                            | crate::redesign_prepare::WRITE_BUFFER
+                    )
+                {
+                    return self.c_buffer_call(
+                        arguments,
+                        name == crate::redesign_prepare::WRITE_BUFFER,
+                        span,
+                    );
+                }
+                if let [name] = path.as_slice()
+                    && matches!(
+                        name.as_str(),
+                        crate::redesign_prepare::C_TEXT | crate::redesign_prepare::HOST_TEXT
+                    )
+                {
+                    return self.c_text_call(
+                        arguments,
+                        name == crate::redesign_prepare::HOST_TEXT,
+                        span,
+                    );
+                }
                 if let Some(output) = self.output_call(path, arguments, span)? {
                     let mut block = empty_block();
+                    block.returns = effect_terminates(&output);
                     block.statements.push(output);
                     return Ok(block_value(block, unit(span), span));
                 }
@@ -1513,6 +1632,9 @@ impl<'a, 'b> Checker<'a, 'b> {
             }
             _ => {
                 let callable = self.expr(callee, None)?;
+                if expression_terminates(&callable) {
+                    return Ok(callable);
+                }
                 self.call_record(callable, arguments, expected, span)
             }
         }
@@ -1636,6 +1758,9 @@ impl<'a, 'b> Checker<'a, 'b> {
             let (value, actual) = if let Some(ty) = &parameter.ty {
                 if has_unknown_parameter(ty, &template.generics, &generics) {
                     let value = self.expr(argument, None)?;
+                    if expression_terminates(&value) {
+                        return Ok(self.diverging_call(receiver, lowered, value, span));
+                    }
                     self.compiler.records.infer_arguments(
                         ty,
                         &value.ty,
@@ -1662,6 +1787,9 @@ impl<'a, 'b> Checker<'a, 'b> {
                 let actual = source_type(&value.ty);
                 (value, actual)
             };
+            if expression_terminates(&value) {
+                return Ok(self.diverging_call(receiver, lowered, value, span));
+            }
             if shared
                 && !matches!(
                     value.ty,
@@ -1710,7 +1838,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             .expect("checked or forward-declared result");
         let kind = if let Some(receiver) = receiver {
             IrExpr::CellMethodCall {
-                function,
+                callee: ir::ReceiverCallee::Function(function),
                 receiver: receiver.access,
                 arguments: lowered,
                 shared: receiver.shared,
@@ -1722,6 +1850,71 @@ impl<'a, 'b> Checker<'a, 'b> {
             }
         };
         Ok(expression(result, kind, span))
+    }
+
+    fn read_receiver(&self, receiver: MethodReceiver, span: Span) -> Expression {
+        match receiver.access {
+            ir::CellReceiver::Value(value) => *value,
+            ir::CellReceiver::Place { local, path } => {
+                path.into_iter()
+                    .fold(self.local(local, span), |base, projection| {
+                        let (ty, kind) = match projection {
+                            ir::CellProjection::Index(index) => {
+                                let Type::CellArray(element, _) = &base.ty else {
+                                    unreachable!("checked receiver index");
+                                };
+                                (
+                                    (**element).clone(),
+                                    IrExpr::CellArrayIndex {
+                                        array: Box::new(base),
+                                        index,
+                                    },
+                                )
+                            }
+                            ir::CellProjection::Field(field) => {
+                                let Type::CellRecord { fields, .. } = &base.ty else {
+                                    unreachable!("checked receiver field");
+                                };
+                                (
+                                    fields[field].1.clone(),
+                                    IrExpr::CellRecordField {
+                                        receiver: Box::new(base),
+                                        field,
+                                    },
+                                )
+                            }
+                        };
+                        let ty = self.compiler.records.expand_edge(&ty).unwrap_or(ty);
+                        expression(ty, kind, span)
+                    })
+            }
+        }
+    }
+
+    // A non-completing argument provides no type to specialize the callee.
+    // Evaluate the receiver projection and earlier arguments in source order.
+    fn diverging_call(
+        &self,
+        receiver: Option<MethodReceiver>,
+        earlier: Vec<Expression>,
+        argument: Expression,
+        span: Span,
+    ) -> Expression {
+        let receiver = receiver.map(|receiver| self.read_receiver(receiver, span));
+        if receiver.is_none() && earlier.is_empty() {
+            return argument;
+        }
+        let block = ir::Block {
+            statements: receiver
+                .into_iter()
+                .chain(earlier)
+                .chain([argument])
+                .map(Statement::Evaluate)
+                .collect(),
+            locals: Vec::new(),
+            returns: true,
+        };
+        block_value(block, unit(span), span)
     }
 
     fn binary_expr(
@@ -1743,13 +1936,15 @@ impl<'a, 'b> Checker<'a, 'b> {
         let (left, right, scalar) =
             if preferred.is_none() && unconstrained(left) && !unconstrained(right) {
                 let right = self.scalar(right, None)?;
-                let scalar = right.ty.scalar().unwrap();
-                let left = self.scalar(left, Some(scalar))?;
+                let scalar = (!expression_terminates(&right)).then(|| right.ty.scalar().unwrap());
+                let left = self.scalar(left, scalar)?;
+                let scalar = left.ty.scalar().unwrap();
                 (left, right, scalar)
             } else {
                 let left = self.scalar(left, preferred)?;
-                let scalar = left.ty.scalar().unwrap();
-                let right = self.scalar(right, Some(scalar))?;
+                let scalar = (!expression_terminates(&left)).then(|| left.ty.scalar().unwrap());
+                let right = self.scalar(right, preferred.or(scalar))?;
+                let scalar = right.ty.scalar().unwrap();
                 (left, right, scalar)
             };
         if operation.arithmetic() {
@@ -1905,14 +2100,81 @@ impl SourceLocations {
     }
 }
 
-fn source_span(source: &str, offset: usize) -> Span {
-    SourceLocations::from(source).span(offset)
-}
-
 fn effect_terminates(statement: &Statement) -> bool {
     match statement {
         Statement::Block(block) => block.returns,
-        Statement::Match { arms, .. } => arms.iter().all(|arm| arm.body.returns),
+        Statement::Match { value, arms } => {
+            expression_terminates(value) || arms.iter().all(|arm| arm.body.returns)
+        }
+        Statement::Evaluate(value)
+        | Statement::Initialize { value, .. }
+        | Statement::Assign { value, .. }
+        | Statement::CellUpdate { value, .. }
+        | Statement::Print { value, .. } => expression_terminates(value),
+        Statement::CellPathRebind { path, value, .. }
+        | Statement::CellPathUpdate { path, value, .. } => {
+            projection_terminates(path) || expression_terminates(value)
+        }
+        _ => false,
+    }
+}
+
+fn projection_terminates(path: &[ir::CellProjection]) -> bool {
+    path.iter().any(|projection| match projection {
+        ir::CellProjection::Index(index) => expression_terminates(index),
+        _ => false,
+    })
+}
+
+/// A returning subexpression stops the rest of an eager operation.
+fn expression_terminates(value: &Expression) -> bool {
+    match &value.kind {
+        IrExpr::BlockValue { block, value } => block.returns || expression_terminates(value),
+        IrExpr::IfValue {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => expression_terminates(condition) || then_block.returns && else_block.returns,
+        IrExpr::CellAccess { cell: value, .. }
+        | IrExpr::CellNew(value)
+        | IrExpr::CellRead(value)
+        | IrExpr::CTextCall { value, .. }
+        | IrExpr::CellArrayLength(value)
+        | IrExpr::CheckArrayLength { array: value, .. }
+        | IrExpr::CellRecordField {
+            receiver: value, ..
+        }
+        | IrExpr::CheckedNegate(value)
+        | IrExpr::Not(value) => expression_terminates(value),
+        IrExpr::CellArrayNew(values)
+        | IrExpr::CellRecordNew(values)
+        | IrExpr::Primitive { args: values, .. }
+        | IrExpr::Call {
+            arguments: values, ..
+        } => values.iter().any(expression_terminates),
+        IrExpr::CellArrayIndex {
+            array: left,
+            index: right,
+        }
+        | IrExpr::CheckedBinary { left, right, .. }
+        | IrExpr::Compare { left, right, .. } => {
+            expression_terminates(left) || expression_terminates(right)
+        }
+        IrExpr::Logical { left, .. } => expression_terminates(left),
+        IrExpr::CellArraySlice { array, start, end } => [array, start, end]
+            .into_iter()
+            .any(|value| expression_terminates(value)),
+        IrExpr::CellMethodCall {
+            receiver,
+            arguments,
+            ..
+        } => {
+            (match receiver {
+                ir::CellReceiver::Place { path, .. } => projection_terminates(path),
+                ir::CellReceiver::Value(value) => expression_terminates(value),
+            }) || arguments.iter().any(expression_terminates)
+        }
         _ => false,
     }
 }
@@ -1969,6 +2231,12 @@ fn expression_type(
     expected: Option<&Type>,
     span: Span,
 ) -> Result<Expression, Diagnostic> {
+    if expression_terminates(&lowered) {
+        if let Some(expected) = expected {
+            lowered.ty = return_abi(expected.clone(), false);
+        }
+        return Ok(lowered);
+    }
     if let Some(expected @ Type::CellArray(..)) = expected {
         if expected == &lowered.ty {
             return Ok(lowered);

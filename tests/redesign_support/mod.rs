@@ -52,6 +52,7 @@ pub fn assert_program(program: &vita::Program, expected: &str) {
         let clang = Command::new("clang")
             .arg(opt)
             .arg(&ll)
+            .arg("-lm")
             .arg("-o")
             .arg(&bin)
             .output()

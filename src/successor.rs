@@ -127,7 +127,8 @@ fn children(expression: &Expression) -> Vec<&Expression> {
             children
         }
 
-        ExpressionKind::CellRecordNew(values)
+        ExpressionKind::Primitive { args: values, .. }
+        | ExpressionKind::CellRecordNew(values)
         | ExpressionKind::CellArrayNew(values)
         | ExpressionKind::Array(values)
         | ExpressionKind::Construct(values)
@@ -143,6 +144,7 @@ fn children(expression: &Expression) -> Vec<&Expression> {
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
         | ExpressionKind::CellRead(value)
+        | ExpressionKind::CTextCall { value, .. }
         | ExpressionKind::CellAccess { cell: value, .. }
         | ExpressionKind::Length(value)
         | ExpressionKind::Field { base: value, .. }
@@ -381,7 +383,8 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
             rewrite_block(else_block, certificates, site);
             rewrite_expression(else_value, certificates, site);
         }
-        ExpressionKind::CellRecordNew(values)
+        ExpressionKind::Primitive { args: values, .. }
+        | ExpressionKind::CellRecordNew(values)
         | ExpressionKind::CellArrayNew(values)
         | ExpressionKind::Array(values)
         | ExpressionKind::Construct(values)
@@ -399,6 +402,7 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
         | ExpressionKind::CellRead(value)
+        | ExpressionKind::CTextCall { value, .. }
         | ExpressionKind::CellAccess { cell: value, .. }
         | ExpressionKind::Length(value)
         | ExpressionKind::Field { base: value, .. }

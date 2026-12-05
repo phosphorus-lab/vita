@@ -65,7 +65,7 @@ done:
   ret void
 }
 
-define internal i1 @__vita_array_contains_map(ptr %source, ptr %dest) {
+define internal i1 @__vita_map_contains_map(ptr %source, ptr %dest) {
 entry:
   %same = icmp eq ptr %source, %dest
   br i1 %same, label %self, label %start

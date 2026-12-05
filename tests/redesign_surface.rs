@@ -4,16 +4,16 @@ use redesign_support::{Scratch, assert_error, assert_output, assert_program};
 #[test]
 fn closure_captures_current_cell() {
     assert_output(
-        "$step = 2; $advance = |$i32 n| n + step; $saved = step; step = 10; &saved += 1; advance(5)",
+        "$step = 2; $advance = |n: i32| n + step; $saved = step; step = 10; &saved += 1; advance(5)",
         "8\n",
     );
-    assert_output("$double = |$i32 x| x * 2; $also = double; also(5)", "10\n");
+    assert_output("$double = |x: i32| x * 2; $also = double; also(5)", "10\n");
 }
 
 #[test]
 fn generic_calls_share_and_specialize_by_argument() {
     assert_output(
-        "fn Inc<T>($T n) { n += 1; n } $i64 a = 2; $b = Inc(&a); print(a); print(b); Inc(10)",
+        "fn Inc<T>(n: T) { n += 1; n } $a: i64 = 2; $b = Inc(&a); print(a); print(b); Inc(10)",
         "3\n3\n11\n",
     );
 }
@@ -50,7 +50,7 @@ fn grouped_file_imports_respect_visibility() {
     std::fs::create_dir(&net).unwrap();
     std::fs::write(
         net.join("http.vita"),
-        "fn private($i32 n) { n + 1 } @fn port() { private(79) }",
+        "fn private(n: i32) { n + 1 } @fn port() { private(79) }",
     )
     .unwrap();
     std::fs::write(net.join("https.vita"), "@fn port() { 443 }").unwrap();
@@ -73,7 +73,7 @@ fn grouped_file_imports_respect_visibility() {
 #[test]
 fn closure_escapes_its_defining_function() {
     assert_output(
-        "fn adder($i32 step) { |$i32 x| step + x } fn apply($f, $i32 x) { f(x) } $plus = adder(3); apply(plus, 7)",
+        "fn adder(step: i32) { |x: i32| step + x } fn apply(f, x: i32) { f(x) } $plus = adder(3); apply(plus, 7)",
         "10\n",
     );
 }
@@ -82,12 +82,12 @@ fn closure_escapes_its_defining_function() {
 fn generic_enums_distinguish_closure_environment_types() {
     assert_output(
         r#"
-        fn make($value) { || value }
-        fn wrap<T>($T value) -> Result<T, str> { Result::Ok(value) }
+        fn make(value) { || value }
+        fn wrap<T>(value: T) -> Result<T, str> { Result::Ok(value) }
         $one = wrap(make(5));
         $two = wrap(make("hello"));
-        one => { Result::Ok($cb) => print(cb()), Result::Err($msg) => print(msg) };
-        two => { Result::Ok($cb) => print(cb()), Result::Err($msg) => print(msg) };
+        one => { Result::Ok(cb) => print(cb()), Result::Err(msg) => print(msg) };
+        two => { Result::Ok(cb) => print(cb()), Result::Err(msg) => print(msg) };
         "#,
         "5\nhello\n",
     );
@@ -105,8 +105,8 @@ fn ordinary_writes_detach_the_closure_environment() {
 fn nested_array_and_record_elements_share_only_the_selected_paths() {
     assert_output(
         r#"
-        struct Reading { $i32 value, }
-        impl Reading { fn init($i32 n) { .{ value = n, } } }
+        struct Reading { value: i32, }
+        impl Reading { fn init(n: i32) { .{ value = n, } } }
         $a = [[Reading::init(3), Reading::init(4)], [Reading::init(5), Reading::init(6)]];
         $b = a;
         $saved = a[0];
@@ -125,7 +125,7 @@ fn imported_instances_enforce_method_visibility() {
     std::fs::write(
         dir.0.join("readings.vita"),
         r#"
-        struct Reading { $i32 value, }
+        struct Reading { value: i32, }
         impl Reading {
             fn hidden() { .value }
             @fn get() { .hidden() }
@@ -159,7 +159,7 @@ fn readings_example_conforms_on_both_backends() {
 fn closure_captures_a_method_receiver() {
     assert_output(
         r#"
-        struct Sample { $value, }
+        struct Sample { value, }
         impl Sample {
             fn init() { .{ value = 3, } }
             fn reader() { || .value }

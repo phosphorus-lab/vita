@@ -376,9 +376,9 @@ done:
   ret void
 }
 
-; The checker and runtime have already established that all axes match.
-; Only the map root changes. Slices and escaped element cells retain their owners.
-define internal void @__vita_array_replace_contents(ptr %dest, ptr %source) {
+; Keep the destination identity while sharing the new mapping. For enums the
+; number of slots may change with the active variant. Array shapes already match.
+define internal void @__vita_map_replace_contents(ptr %dest, ptr %source) {
 entry:
   %dest.slot = getelementptr inbounds %vita.map, ptr %dest, i32 0, i32 2
   %source.slot = getelementptr inbounds %vita.map, ptr %source, i32 0, i32 2
@@ -388,6 +388,9 @@ entry:
   br i1 %same, label %done, label %replace
 replace:
   call void @__vita_cell_retain(ptr %new)
+  %length = call i64 @__vita_array_length(ptr %source)
+  %dest.length.slot = getelementptr inbounds %vita.map, ptr %dest, i32 0, i32 1
+  store i64 %length, ptr %dest.length.slot
   store ptr %new, ptr %dest.slot
   %pending = alloca ptr
   store ptr null, ptr %pending

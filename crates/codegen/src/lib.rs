@@ -1,10 +1,16 @@
+mod buffer;
+mod host;
+mod primitives;
 mod scalars;
+#[cfg(test)]
+mod units_tests;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use vita_core::diagnostic::{FailureKind, Span};
 use vita_core::ir::{
     Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Program,
-    Scalar, Statement, Type,
+    ReceiverCallee, Scalar, Statement, Type,
 };
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -154,6 +160,18 @@ detach:
   call void @__vita_cell_release(ptr %cell)
   ret ptr %new
 }
+
+define internal ptr @__vita_cell_update_path(ptr %cell, i128 %value) {
+entry:
+  %missing = icmp eq ptr %cell, null
+  br i1 %missing, label %create, label %update
+create:
+  %new = call ptr @__vita_cell_new(i128 %value, i1 false)
+  ret ptr %new
+update:
+  %updated = call ptr @__vita_cell_update(ptr %cell, i1 false, i128 %value)
+  ret ptr %updated
+}
 "#;
 
 const CELL_ARRAY_RUNTIME: &str = include_str!("cell_map.ll");
@@ -170,15 +188,126 @@ pub fn emit(program: &Program) -> String {
 
 /// Emits LLVM IR for the hosted (libc) or freestanding (platform hook) target.
 pub fn emit_for(program: &Program, freestanding: bool) -> String {
+    let symbols: Vec<_> = (0..program.functions.len())
+        .map(|index| format!("@__vita_function_{index}"))
+        .collect();
+    emit_module(
+        program,
+        &symbols,
+        0..program.functions.len(),
+        true,
+        None,
+        freestanding,
+    )
+}
+
+/// Emits one hosted LLVM module per planet with an instantiated function.
+/// The entry planet also defines the hosted entry wrapper and process state.
+///
+/// `owners` and `function_keys` are indexed by Checked IR function. The caller
+/// supplies a stable key for each function that is unique within its owner.
+pub fn emit_units(
+    program: &Program,
+    owners: &[String],
+    function_keys: &[String],
+) -> BTreeMap<String, String> {
+    let symbols = planet_symbols(program, owners, function_keys);
+    let mut units = BTreeMap::<_, Vec<_>>::new();
+    for (index, owner) in owners.iter().enumerate() {
+        units.entry(owner).or_default().push(index);
+    }
+    units
+        .into_iter()
+        .map(|(owner, mut indices)| {
+            indices.sort_unstable_by_key(|&index| &symbols[index]);
+            let output = emit_module(
+                program,
+                &symbols,
+                indices,
+                owner == &owners[program.entry],
+                Some((owner, owners)),
+                false,
+            );
+            (owner.clone(), output)
+        })
+        .collect()
+}
+
+/// Emits a hosted library planet's LLVM module. The checked program's entry
+/// selects the library owner and serves only to drive checking.
+pub fn emit_library_unit(
+    program: &Program,
+    owners: &[String],
+    function_keys: &[String],
+) -> (String, String) {
+    let symbols = planet_symbols(program, owners, function_keys);
+    let owner = &owners[program.entry];
+    let mut indices: Vec<_> = (0..owners.len())
+        .filter(|&index| index != program.entry && &owners[index] == owner)
+        .collect();
+    indices.sort_unstable_by_key(|&index| &symbols[index]);
+    let output = emit_module(
+        program,
+        &symbols,
+        indices,
+        false,
+        Some((owner, owners)),
+        false,
+    );
+    (owner.clone(), output)
+}
+
+fn planet_symbols(program: &Program, owners: &[String], function_keys: &[String]) -> Vec<String> {
+    assert_eq!(program.functions.len(), owners.len());
+    assert_eq!(program.functions.len(), function_keys.len());
+    let symbols: Vec<_> = owners
+        .iter()
+        .zip(function_keys)
+        .map(|(owner, key)| {
+            format!(
+                "@__vita_planet_{}_{}",
+                symbol_component(owner),
+                symbol_component(key)
+            )
+        })
+        .collect();
+    assert_eq!(symbols.iter().collect::<BTreeSet<_>>().len(), symbols.len());
+    symbols
+}
+
+fn symbol_component(name: &str) -> String {
+    let mut encoded = String::with_capacity(name.len() * 2);
+    for byte in name.bytes() {
+        write!(encoded, "{byte:02x}").unwrap();
+    }
+    encoded
+}
+
+fn emit_module(
+    program: &Program,
+    symbols: &[String],
+    indices: impl IntoIterator<Item = usize>,
+    has_entry: bool,
+    unit: Option<(&str, &[String])>,
+    freestanding: bool,
+) -> String {
     let mut globals = Globals {
         freestanding,
         ..Globals::default()
     };
     let mut bodies = String::new();
-    for (index, function) in program.functions.iter().enumerate() {
-        bodies.push_str(&Emitter::new(program, function, &mut globals).function(index));
+    for index in indices {
+        let emitter = Emitter::new(program, &program.functions[index], &mut globals, symbols);
+        bodies.push_str(&emitter.function(index, unit.is_some()));
     }
-    bodies.push_str(&entry(program, &mut globals));
+    if has_entry {
+        bodies.push_str(&entry(
+            program,
+            &mut globals,
+            &symbols[program.entry],
+            unit.is_some(),
+        ));
+    }
     let mut output = format!(
         "target triple = \"{}\"\n\n",
         if freestanding {
@@ -232,11 +361,31 @@ pub fn emit_for(program: &Program, freestanding: bool) -> String {
         output.push_str(CELL_ARRAY_RUNTIME);
         output.push_str(PACKED_ARRAY_RUNTIME);
     }
-    if globals.row_cycle_check {
+    for symbol in &globals.buffer_symbols {
+        writeln!(output, "declare void @{symbol}(ptr, i64)").unwrap();
+    }
+    for symbol in &globals.c_text_symbols {
+        if symbol.starts_with(vita_core::ir::HOST_TEXT_PREFIX) {
+            assert!(
+                host::provides(symbol),
+                "unknown hosted text operation {symbol}"
+            );
+        } else {
+            writeln!(output, "declare ptr @{symbol}(ptr, i64, ptr)").unwrap();
+        }
+    }
+    buffer::emit_runtime(&mut output, &globals.buffer_layouts);
+    if globals.map_cycle_check {
         output.push_str(include_str!("row_cycle.ll"));
     }
     if globals.print_i128 || globals.text_scalar || globals.print_char || globals.print_f128 {
         output.push_str(scalars::stdout_runtime(freestanding));
+    }
+    if globals.read_input || globals.primitive_parse {
+        output.push_str(include_str!("scalar_result.ll"));
+    }
+    if globals.read_input || !globals.c_text_symbols.is_empty() {
+        output.push_str(include_str!("utf8.ll"));
     }
     if globals.read_input {
         assert!(!freestanding, "checked read input requires hosted stdin");
@@ -248,14 +397,50 @@ pub fn emit_for(program: &Program, freestanding: bool) -> String {
     if globals.print_float {
         output.push_str(scalars::PRINT_FLOAT);
     }
+    if globals.print_f128 || globals.primitive_runtime {
+        output.push_str("\ndeclare i32 @strfromf128(ptr, i64, ptr, fp128)\n");
+    }
     if globals.print_f128 {
         output.push_str(include_str!("quad.ll"));
     }
+    if globals.primitive_runtime {
+        output.push_str(include_str!("primitives.ll"));
+    }
+    primitives::emit_sqrt_declarations(&mut output, globals.primitive_sqrt);
     if globals.text_scalar {
         output.push_str(scalars::TEXT);
     }
     if globals.print_char {
         output.push_str(scalars::PRINT_CHAR);
+    }
+    host::emit(
+        &mut output,
+        &globals.c_text_symbols,
+        unit.map(|_| has_entry),
+    );
+    if let Some((owner, owners)) = unit {
+        let mut references: Vec<_> = globals
+            .function_references
+            .into_iter()
+            .filter(|&index| owners[index] != owner)
+            .collect();
+        references.sort_unstable_by_key(|&index| &symbols[index]);
+        for index in references {
+            let function = &program.functions[index];
+            let parameters = function
+                .parameters
+                .iter()
+                .map(|&local| ty(&function.locals[local].ty))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(
+                output,
+                "declare hidden {} {}({parameters})",
+                abi_result(function),
+                symbols[index]
+            )
+            .unwrap();
+        }
     }
     output.push_str(&bodies);
     output
@@ -284,12 +469,13 @@ fn is_cell_map(ty: &Type) -> bool {
     )
 }
 
-fn may_replace_array(expression: &Expression) -> bool {
+fn may_replace_map(expression: &Expression) -> bool {
     use ExpressionKind::*;
     match &expression.kind {
         Call { .. } | CellMethodCall { .. } | BlockValue { .. } | IfValue { .. } => true,
         CellNew(value)
         | CellRead(value)
+        | CTextCall { value, .. }
         | CellArrayLength(value)
         | Length(value)
         | CheckedNegate(value)
@@ -301,12 +487,13 @@ fn may_replace_array(expression: &Expression) -> bool {
             receiver: value, ..
         }
         | Field { base: value, .. }
-        | CheckArrayLength { array: value, .. } => may_replace_array(value),
+        | CheckArrayLength { array: value, .. } => may_replace_map(value),
         CellArrayNew(values)
         | CellRecordNew(values)
         | Array(values)
         | Construct(values)
-        | Variant { values, .. } => values.iter().any(may_replace_array),
+        | Primitive { args: values, .. }
+        | Variant { values, .. } => values.iter().any(may_replace_map),
         CellArrayIndex {
             array: left,
             index: right,
@@ -321,9 +508,9 @@ fn may_replace_array(expression: &Expression) -> bool {
         }
         | CheckedBinary { left, right, .. }
         | Compare { left, right, .. }
-        | Logical { left, right, .. } => may_replace_array(left) || may_replace_array(right),
+        | Logical { left, right, .. } => may_replace_map(left) || may_replace_map(right),
         CellArraySlice { array, start, end } => {
-            may_replace_array(array) || may_replace_array(start) || may_replace_array(end)
+            may_replace_map(array) || may_replace_map(start) || may_replace_map(end)
         }
         Integer(_)
         | Text(_)
@@ -400,6 +587,9 @@ fn ty(ty: &Type) -> String {
 #[derive(Default)]
 struct Globals {
     read_input: bool,
+    primitive_runtime: bool,
+    primitive_parse: bool,
+    primitive_sqrt: [bool; 3],
     print_i128: bool,
     print_float: bool,
     print_f128: bool,
@@ -408,10 +598,14 @@ struct Globals {
     print_char: bool,
     texts: Vec<String>,
     packed_i32: Vec<Vec<i32>>,
+    buffer_symbols: Vec<String>,
+    c_text_symbols: Vec<String>,
+    buffer_layouts: Vec<(u32, bool)>,
     freestanding: bool,
     cells: bool,
     cell_arrays: bool,
-    row_cycle_check: bool,
+    map_cycle_check: bool,
+    function_references: BTreeSet<usize>,
 }
 
 impl Globals {
@@ -474,16 +668,25 @@ fn path_projection(projection: &CellProjection) -> PathProjection<'_> {
     }
 }
 
+enum Temporary {
+    Text(String),
+    Cell(String),
+    Map(String),
+}
+
 struct Emitter<'program, 'globals> {
     program: &'program Program,
     function: &'program Function,
     globals: &'globals mut Globals,
+    symbols: &'program [String],
     output: String,
     register: usize,
     next_label: usize,
     current_label: String,
     terminated: bool,
     loops: Vec<(String, String, usize)>,
+    temporaries: Vec<Temporary>,
+    primitive_slots: Vec<String>,
     cell_scopes: Vec<Vec<usize>>,
     text_slots: Vec<String>,
     text_stack_bytes: usize,
@@ -495,17 +698,21 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         program: &'program Program,
         function: &'program Function,
         globals: &'globals mut Globals,
+        symbols: &'program [String],
     ) -> Self {
         Self {
             program,
             function,
             globals,
+            symbols,
             output: String::new(),
             register: 0,
             next_label: 0,
             current_label: "entry".to_string(),
             terminated: false,
             loops: Vec::new(),
+            temporaries: Vec::new(),
+            primitive_slots: Vec::new(),
             cell_scopes: Vec::new(),
             text_slots: Vec::new(),
             text_stack_bytes: 0,
@@ -568,7 +775,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         self.label(&success);
     }
 
-    fn function(mut self, index: usize) -> String {
+    fn function_reference(&mut self, index: usize) -> &'program str {
+        self.globals.function_references.insert(index);
+        &self.symbols[index]
+    }
+
+    fn function(mut self, index: usize, split: bool) -> String {
         let parameters = self
             .function
             .parameters
@@ -582,10 +794,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let linkage = if split { "hidden" } else { "internal" };
         writeln!(
             self.output,
-            "define internal {} @__vita_function_{index}({parameters}) {{",
-            abi_result(self.function)
+            "define {linkage} {} {}({parameters}) {{",
+            abi_result(self.function),
+            self.symbols[index]
         )
         .unwrap();
         self.label("entry");
@@ -633,6 +847,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             )
             .unwrap();
         }
+        for (index, layout) in self.primitive_slots.iter().enumerate() {
+            writeln!(
+                text_initializers,
+                "  %primitive.slot.{index} = alloca {layout}, align 16"
+            )
+            .unwrap();
+        }
         self.output.insert_str(text_entry, &text_initializers);
         self.output.push_str("}\n\n");
         self.output
@@ -649,9 +870,8 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         self.line(format!("store i1 false, ptr %flag.{local}"));
         let layout = ty(&self.function.locals[local].ty);
         let value = self.value(format!("load {layout}, ptr %slot.{local}"));
-        self.line(format!(
-            "call void @__vita_function_{destructor}({layout} {value})"
-        ));
+        let symbol = self.function_reference(destructor);
+        self.line(format!("call void {symbol}({layout} {value})"));
         self.branch(&done);
         self.label(&done);
     }
@@ -698,7 +918,52 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         }
     }
 
+    fn track_reference(&mut self, pointer: &str, layout: &Type) {
+        self.temporaries.push(if is_cell_map(layout) {
+            Temporary::Map(pointer.to_owned())
+        } else {
+            Temporary::Cell(pointer.to_owned())
+        });
+    }
+
+    fn track_map(&mut self, pointer: &str) {
+        self.temporaries.push(Temporary::Map(pointer.to_owned()));
+    }
+
+    fn forget_map(&mut self, pointer: &str) {
+        let index = self
+            .temporaries
+            .iter()
+            .rposition(|temporary| matches!(temporary, Temporary::Map(map) if map == pointer))
+            .expect("owned projected parent");
+        self.temporaries.remove(index);
+    }
+
+    fn track_value(&mut self, value: &str, layout: &Type) {
+        if is_owned_cell(layout) {
+            let pointer = self.cell_pointer(value);
+            self.track_reference(&pointer, layout);
+        } else if *layout == Type::Scalar(Scalar::Str) {
+            self.globals.text_storage = true;
+            self.temporaries.push(Temporary::Text(value.to_owned()));
+        }
+    }
+
+    // These operands belong to the enclosing evaluation. Emitting cleanup on
+    // one control-flow edge leaves the list intact for alternate paths.
+    fn release_temporaries(&mut self, depth: usize) {
+        for index in (depth..self.temporaries.len()).rev() {
+            let (value, function) = match &self.temporaries[index] {
+                Temporary::Text(value) => (format!("i128 {value}"), "__vita_text_release"),
+                Temporary::Cell(value) => (format!("ptr {value}"), "__vita_cell_release"),
+                Temporary::Map(value) => (format!("ptr {value}"), "__vita_array_release"),
+            };
+            self.line(format!("call void @{function}({value})"));
+        }
+    }
+
     fn return_value(&mut self, value: &str) {
+        self.release_temporaries(0);
         let result_layout = abi_result(self.function);
         let result = if self.function.receiver {
             let receiver = self.load_owned_cell(self.function.parameters[0]);
@@ -869,25 +1134,30 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         Some(self.wrap_cell(&array))
     }
 
-    fn read_array_i32(&mut self, cell: &Expression) -> Option<String> {
+    // The outer option reports whether evaluation can continue. The inner
+    // option selects between the packed read and the ordinary cell read.
+    fn read_array_i32(&mut self, cell: &Expression) -> Option<Option<String>> {
         match &cell.kind {
             ExpressionKind::CellArrayIndex { array, index } => {
-                let value = self.expression(array);
+                let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
-                let at = self.expression(index);
+                self.track_reference(&pointer, &array.ty);
+                let at = self.expression(index)?;
                 self.check_array_index(&pointer, &at, index.span);
                 let result = self.value(format!(
                     "call i32 @__vita_array_read_i32(ptr {pointer}, i64 {at})"
                 ));
                 self.release_reference(&pointer, &array.ty);
-                Some(result)
+                Some(Some(result))
             }
             ExpressionKind::ReleaseCells { value, locals } => {
-                let result = self.read_array_i32(value)?;
+                let Some(result) = self.read_array_i32(value)? else {
+                    return Some(None);
+                };
                 self.release_cells(locals);
-                Some(result)
+                Some(Some(result))
             }
-            _ => None,
+            _ => Some(None),
         }
     }
 
@@ -895,13 +1165,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         &mut self,
         pointer: &str,
         path: impl IntoIterator<Item = PathProjection<'a>>,
-    ) -> (String, ProjectedPath) {
-        let projected = self.path_coordinates(pointer, path, true);
+    ) -> Option<(String, ProjectedPath)> {
+        let projected = self.path_coordinates(pointer, path, true)?;
         let index = projected.offsets.last().expect("checked nonempty path");
         let selected = self.array_cell(&projected.parent, index);
         self.line(format!("call void @__vita_cell_retain(ptr {selected})"));
         self.release_path_parent(&projected);
-        (selected, projected)
+        if projected.snapshots.len() > 1 {
+            self.forget_map(&projected.parent);
+        }
+        Some((selected, projected))
     }
 
     fn array_cell(&mut self, pointer: &str, index: &str) -> String {
@@ -909,6 +1182,20 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             "call ptr @__vita_array_at(ptr {pointer}, i64 {index})"
         ));
         self.value(format!("load ptr, ptr {slot}"))
+    }
+
+    fn replace_shared_map(&mut self, old: &str, new: &str, layout: &Type, span: Span) {
+        if layout.contains_recursive_map() {
+            self.globals.map_cycle_check = true;
+            let cyclic = self.value(format!(
+                "call i1 @__vita_map_contains_map(ptr {new}, ptr {old})"
+            ));
+            let valid = self.value(format!("xor i1 {cyclic}, true"));
+            self.guard(&valid, layout.shared_cycle_failure(), span);
+        }
+        self.line(format!(
+            "call void @__vita_map_replace_contents(ptr {old}, ptr {new})"
+        ));
     }
 
     fn check_array_shape(&mut self, left: &str, right: &str, depth: usize, span: Span) {
@@ -925,14 +1212,14 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         pointer: &str,
         path: impl IntoIterator<Item = PathProjection<'a>>,
         snapshot: bool,
-    ) -> ProjectedPath {
+    ) -> Option<ProjectedPath> {
         let mut parent = pointer.to_string();
         let mut offsets = Vec::new();
         let mut snapshots = Vec::new();
         let path: Vec<_> = path.into_iter().collect();
         let snapshot = snapshot
             || path.iter().skip(1).any(|projection| match projection {
-                PathProjection::Index(index) => may_replace_array(index),
+                PathProjection::Index(index) => may_replace_map(index),
                 PathProjection::Field(_) => false,
             });
         let mut path = path.into_iter().peekable();
@@ -940,22 +1227,26 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             let index = match projection {
                 PathProjection::Field(field) => field.to_string(),
                 PathProjection::Index(index) => {
-                    let at = self.expression(index);
+                    let at = self.expression(index)?;
                     self.check_array_index(&parent, &at, index.span);
                     at
                 }
             };
             if snapshot {
                 let length = self.value(format!("call i64 @__vita_array_length(ptr {parent})"));
-                snapshots.push(self.value(format!(
+                let snapshot = self.value(format!(
                     "call ptr @__vita_array_slice(ptr {parent}, i64 0, i64 {length}, i64 0)"
-                )));
+                ));
+                self.track_map(&snapshot);
+                snapshots.push(snapshot);
             }
             if path.peek().is_some() {
                 let child = self.array_cell(&parent, &index);
                 if snapshot {
                     self.line(format!("call void @__vita_cell_retain(ptr {child})"));
+                    self.track_map(&child);
                     if !offsets.is_empty() {
+                        self.forget_map(&parent);
                         self.line(format!("call void @__vita_array_release(ptr {parent})"));
                     }
                 }
@@ -963,11 +1254,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             }
             offsets.push(index);
         }
-        ProjectedPath {
+        Some(ProjectedPath {
             parent,
             offsets,
             snapshots,
-        }
+        })
     }
 
     fn release_path_parent(&mut self, projected: &ProjectedPath) {
@@ -1026,11 +1317,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         compound: Option<Binary>,
         shared: bool,
         span: Span,
-    ) {
+    ) -> Option<()> {
         let array = self.load_owned_cell(local);
         let pointer = self.cell_pointer(&array);
-        let rhs_effect = may_replace_array(value);
-        let projected = self.path_coordinates(&pointer, path, rhs_effect && !shared);
+        self.track_map(&pointer);
+        let rhs_effect = may_replace_map(value);
+        let projected = self.path_coordinates(&pointer, path, rhs_effect && !shared)?;
         let parent = &projected.parent;
         let index = projected.offsets.last().expect("checked nonempty path");
         let scalar = value.ty.scalar().unwrap();
@@ -1045,7 +1337,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             }
         });
         let selected = rhs_effect.then(|| self.pin_path_cell(parent, index));
-        let right = self.expression(value);
+        if let Some(selected) = &selected {
+            self.track_reference(selected, &Type::Cell(scalar));
+        }
+        let right = self.expression(value)?;
         let result = match compound {
             Some(operation) => self.arithmetic(operation, &left.unwrap(), &right, scalar, span),
             None => right,
@@ -1077,7 +1372,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     emitter.detach_projected_path(&pointer, &projected, &mut |emitter, child| {
                         if scalar == PACKED_I32 {
                             emitter.value(format!(
-                                "call ptr @__vita_cell_update_i32_path(ptr {child}, i128 {data})"
+                                "call ptr @__vita_cell_update_path(ptr {child}, i128 {data})"
                             ))
                         } else {
                             emitter.value(format!(
@@ -1088,6 +1383,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 emitter.store_cell(local, &updated);
             },
         );
+        Some(())
     }
 
     fn detach_path(
@@ -1173,102 +1469,148 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     fn block_statements(&mut self, block: &Block) {
         for statement in &block.statements {
-            match statement {
-                Statement::Drop(local) => self.drop(*local),
-                Statement::ReleaseCell(local) => self.release_slot(*local),
-                Statement::Initialize { local, value } | Statement::Assign { local, value } => {
-                    let result = self.expression(value);
-                    if owns_local(&value.ty) {
-                        self.release_slot(*local);
-                    }
-                    self.line(format!(
-                        "store {} {result}, ptr %slot.{local}",
-                        ty(&value.ty)
-                    ));
-                    if self.function.locals[*local].drop.is_some() {
-                        self.line(format!("store i1 true, ptr %flag.{local}"));
-                    }
+            if self.terminated {
+                break;
+            }
+            let depth = self.temporaries.len();
+            self.statement(statement);
+            self.temporaries.truncate(depth);
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement) -> Option<()> {
+        match statement {
+            Statement::Drop(local) => self.drop(*local),
+            Statement::ReleaseCell(local) => self.release_slot(*local),
+            Statement::Initialize { local, value } | Statement::Assign { local, value } => {
+                let result = self.expression(value)?;
+                if owns_local(&value.ty) {
+                    self.release_slot(*local);
                 }
-                Statement::CellUpdate {
-                    local,
-                    value,
-                    shared,
-                } => {
-                    let cell = self.load_owned_cell(*local);
-                    let pointer = self.cell_pointer(&cell);
-                    let result = self.expression(value);
-                    let data = self.widen_cell_data(result, value.ty.scalar().unwrap().bits());
-                    let layout = self.function.locals[*local].ty.clone();
-                    self.commit_update(
-                        *local,
-                        &cell,
-                        *shared,
-                        |emitter| {
-                            emitter.write_cell_data(&pointer, &data);
-                            emitter.release_reference(&pointer, &layout);
-                        },
-                        |emitter| {
-                            let updated = emitter.value(format!(
-                                "call ptr @__vita_cell_update(ptr {pointer}, i1 false, i128 {data})"
-                            ));
-                            emitter.store_cell(*local, &updated);
-                        },
-                    );
+                self.line(format!(
+                    "store {} {result}, ptr %slot.{local}",
+                    ty(&value.ty)
+                ));
+                if self.function.locals[*local].drop.is_some() {
+                    self.line(format!("store i1 true, ptr %flag.{local}"));
                 }
-                Statement::CellArrayUpdate {
-                    local,
-                    index,
+            }
+            Statement::CellUpdate {
+                local,
+                value,
+                shared,
+            } => {
+                let cell = self.load_owned_cell(*local);
+                let pointer = self.cell_pointer(&cell);
+                self.track_reference(&pointer, &self.function.locals[*local].ty);
+                let result = self.expression(value)?;
+                let data = self.widen_cell_data(result, value.ty.scalar().unwrap().bits());
+                let layout = self.function.locals[*local].ty.clone();
+                self.commit_update(
+                    *local,
+                    &cell,
+                    *shared,
+                    |emitter| {
+                        emitter.write_cell_data(&pointer, &data);
+                        emitter.release_reference(&pointer, &layout);
+                    },
+                    |emitter| {
+                        let updated = emitter.value(format!(
+                            "call ptr @__vita_cell_update(ptr {pointer}, i1 false, i128 {data})"
+                        ));
+                        emitter.store_cell(*local, &updated);
+                    },
+                );
+            }
+            Statement::CellArrayUpdate {
+                local,
+                index,
+                value,
+                compound,
+                shared,
+                span,
+            } => {
+                self.update_path(
+                    *local,
+                    [PathProjection::Index(index)],
                     value,
-                    compound,
-                    shared,
-                    span,
-                } => {
-                    self.update_path(
-                        *local,
-                        [PathProjection::Index(index)],
-                        value,
-                        *compound,
-                        *shared,
-                        *span,
-                    );
-                }
-                Statement::CellPathRebind {
-                    local,
-                    path,
-                    value,
-                    dynamic_shape_depth,
-                    shared_array,
-                    span,
-                } => {
-                    let root = self.load_owned_cell(*local);
-                    let (pointer, granted) = self.cell_pointer_and_grant(&root);
-                    let array_target = matches!(value.ty, Type::CellArray(..));
-                    let rhs_effect = may_replace_array(value);
-                    let projected = self.path_coordinates(
-                        &pointer,
-                        path.iter().map(path_projection),
-                        rhs_effect && !shared_array,
-                    );
-                    let parent = &projected.parent;
-                    let index = projected
-                        .offsets
-                        .last()
-                        .expect("checked nonempty rebind path");
-                    if is_cell_map(&value.ty) && !array_target {
-                        let valid = self.value(format!("xor i1 {granted}, true"));
-                        self.guard(&valid, FailureKind::SharedAggregateRebind, *span);
-                    }
-                    let selected = (array_target
-                        || *dynamic_shape_depth != 0
-                        || (rhs_effect && matches!(value.ty, Type::Cell(_))))
-                    .then(|| self.pin_path_cell(parent, index));
-                    let replacement = self.expression(value);
+                    *compound,
+                    *shared,
+                    *span,
+                )?;
+            }
+            Statement::CellPathRebind {
+                local,
+                path,
+                value,
+                dynamic_shape_depth,
+                shared,
+                span,
+            } => {
+                let root = self.load_owned_cell(*local);
+                let pointer = self.cell_pointer(&root);
+                self.track_map(&pointer);
+                if path.is_empty() {
+                    debug_assert!(*shared && is_cell_map(&value.ty));
+                    let replacement = self.expression(value)?;
                     let new = self.cell_pointer(&replacement);
                     if *dynamic_shape_depth != 0 {
-                        let old = selected.as_ref().expect("captured array for shape check");
-                        self.check_array_shape(old, &new, *dynamic_shape_depth, *span);
+                        self.check_array_shape(&pointer, &new, *dynamic_shape_depth, *span);
                     }
-                    let store_replacement = |emitter: &mut Self| {
+                    self.replace_shared_map(&pointer, &new, &value.ty, *span);
+                    self.release_reference(&new, &value.ty);
+                    self.release_reference(&pointer, &value.ty);
+                    return Some(());
+                }
+                let rhs_effect = may_replace_map(value);
+                let projected = self.path_coordinates(
+                    &pointer,
+                    path.iter().map(path_projection),
+                    rhs_effect && !shared,
+                )?;
+                let parent = &projected.parent;
+                let index = projected
+                    .offsets
+                    .last()
+                    .expect("checked nonempty rebind path");
+                let selected = (is_cell_map(&value.ty) || rhs_effect)
+                    .then(|| self.pin_path_cell(parent, index));
+                if let Some(selected) = &selected {
+                    self.track_reference(selected, &value.ty);
+                }
+                let replacement = self.expression(value)?;
+                let new = self.cell_pointer(&replacement);
+                if *dynamic_shape_depth != 0 {
+                    let old = selected.as_ref().expect("captured array for shape check");
+                    self.check_array_shape(old, &new, *dynamic_shape_depth, *span);
+                }
+                self.commit_update(
+                    *local,
+                    &root,
+                    *shared,
+                    |emitter| {
+                        let old = selected
+                            .clone()
+                            .unwrap_or_else(|| emitter.array_cell(parent, index));
+                        if let Type::Cell(scalar) = value.ty {
+                            let data = emitter.read_cell_data(&new, scalar.bits());
+                            if scalar == Scalar::Str {
+                                emitter.retain_text(&data);
+                            }
+                            let data = emitter.widen_cell_data(data, scalar.bits());
+                            emitter.write_cell_data(&old, &data);
+                        } else {
+                            emitter.replace_shared_map(&old, &new, &value.ty, *span);
+                        }
+                        if selected.is_some() {
+                            emitter.release_reference(&old, &value.ty);
+                        }
+                        emitter.release_reference(&new, &value.ty);
+                        emitter.release_path_snapshots(&projected);
+                        emitter.release_path_parent(&projected);
+                        emitter.release_reference(&pointer, &emitter.function.locals[*local].ty);
+                    },
+                    |emitter| {
                         if let Some(selected) = &selected {
                             emitter.release_reference(selected, &value.ty);
                         }
@@ -1282,260 +1624,189 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                             },
                         );
                         emitter.store_cell(*local, &updated);
-                    };
-                    if array_target || matches!(value.ty, Type::Cell(_)) {
-                        self.commit_update(
-                            *local,
-                            &root,
-                            *shared_array,
-                            |emitter| {
-                                let old = selected
-                                    .clone()
-                                    .unwrap_or_else(|| emitter.array_cell(parent, index));
-                                if let Type::Cell(scalar) = value.ty {
-                                    let data = emitter.read_cell_data(&new, scalar.bits());
-                                    if scalar == Scalar::Str {
-                                        emitter.retain_text(&data);
-                                    }
-                                    let data = emitter.widen_cell_data(data, scalar.bits());
-                                    emitter.write_cell_data(&old, &data);
-                                } else {
-                                    if value.ty.contains_recursive_map() {
-                                        emitter.globals.row_cycle_check = true;
-                                        let cyclic = emitter.value(format!(
-                                            "call i1 @__vita_array_contains_map(ptr {new}, ptr {old})"
-                                        ));
-                                        let valid = emitter.value(format!("xor i1 {cyclic}, true"));
-                                        emitter.guard(&valid, FailureKind::CyclicRowRebind, *span);
-                                    }
-                                    emitter.line(format!(
-                                        "call void @__vita_array_replace_contents(ptr {old}, ptr {new})"
-                                    ));
-                                }
-                                if selected.is_some() {
-                                    emitter.release_reference(&old, &value.ty);
-                                }
-                                emitter.release_reference(&new, &value.ty);
-                                emitter.release_path_snapshots(&projected);
-                                emitter.release_path_parent(&projected);
-                                emitter.release_reference(
-                                    &pointer,
-                                    &emitter.function.locals[*local].ty,
-                                );
-                            },
-                            store_replacement,
-                        );
-                    } else {
-                        self.release_slot(*local);
-                        store_replacement(self);
+                    },
+                );
+            }
+            Statement::CellPathUpdate {
+                local,
+                path,
+                value,
+                compound,
+                shared,
+                span,
+            } => {
+                self.update_path(
+                    *local,
+                    path.iter().map(path_projection),
+                    value,
+                    *compound,
+                    *shared,
+                    *span,
+                )?;
+            }
+            Statement::Store {
+                slice,
+                index,
+                value,
+                compound,
+                span,
+            } => {
+                let slice_value = self.expression(slice)?;
+                let index = self.expression(index)?;
+                let length = self.value(format!("extractvalue {{ ptr, i64 }} {slice_value}, 1"));
+                let valid = self.value(format!("icmp ult i64 {index}, {length}"));
+                self.guard(&valid, FailureKind::Bounds, slice.span);
+                let pointer = self.value(format!("extractvalue {{ ptr, i64 }} {slice_value}, 0"));
+                let element = ty(&value.ty);
+                let address = self.value(format!(
+                    "getelementptr {element}, ptr {pointer}, i64 {index}"
+                ));
+                let right = self.expression(value)?;
+                let stored = match compound {
+                    None => right,
+                    Some(operation) => {
+                        let left = self.value(format!("load {element}, ptr {address}"));
+                        self.arithmetic(
+                            *operation,
+                            &left,
+                            &right,
+                            value.ty.scalar().unwrap(),
+                            *span,
+                        )
+                    }
+                };
+                self.line(format!("store {element} {stored}, ptr {address}"));
+            }
+            Statement::SetField {
+                local,
+                field,
+                value,
+                compound,
+                span,
+            } => {
+                let right = self.expression(value)?;
+                let aggregate = ty(&self.function.locals[*local].ty);
+                let element = ty(&value.ty);
+                let address = self.value(format!(
+                    "getelementptr inbounds {aggregate}, ptr %slot.{local}, i32 0, i32 {field}"
+                ));
+                let stored = match compound {
+                    None => right,
+                    Some(operation) => {
+                        let left = self.value(format!("load {element}, ptr {address}"));
+                        self.arithmetic(
+                            *operation,
+                            &left,
+                            &right,
+                            value.ty.scalar().unwrap(),
+                            *span,
+                        )
+                    }
+                };
+                self.line(format!("store {element} {stored}, ptr {address}"));
+            }
+            Statement::Return(value) => {
+                let result = self.expression(value)?;
+                self.return_value(&result);
+            }
+            Statement::Evaluate(value) => {
+                let result = self.expression(value)?;
+                if is_owned_cell(&value.ty) {
+                    self.release_cell(&result, &value.ty);
+                } else if value.ty == Type::Scalar(Scalar::Str) {
+                    self.release_text(&result);
+                }
+            }
+            Statement::Match { value, arms } => {
+                let aggregate = self.expression(value)?;
+                let map = matches!(value.ty, Type::CellEnum { .. } | Type::CellNominal(_));
+                let (layout, slots, offsets, tag_type, tag) = if map {
+                    let pointer = self.cell_pointer(&aggregate);
+                    let tag_slot =
+                        self.value(format!("call ptr @__vita_array_at(ptr {pointer}, i64 0)"));
+                    let tag_cell = self.value(format!("load ptr, ptr {tag_slot}"));
+                    let tag = self.read_cell_data(&tag_cell, 64);
+                    (pointer, Vec::new(), Vec::new(), "i64", tag)
+                } else {
+                    let layout = ty(&value.ty);
+                    let (slots, offsets) = value.ty.enum_layout();
+                    let tag = self.value(format!("extractvalue {layout} {aggregate}, 0"));
+                    (layout, slots, offsets, "i32", tag)
+                };
+                let merge = self.fresh_label();
+                let labels = arms.iter().map(|_| self.fresh_label()).collect::<Vec<_>>();
+                let default = arms
+                    .iter()
+                    .position(|arm| arm.variant.is_none())
+                    .map_or_else(
+                        || labels[arms.len() - 1].clone(),
+                        |index| labels[index].clone(),
+                    );
+                let cases = arms
+                    .iter()
+                    .zip(&labels)
+                    .filter_map(|(arm, label)| {
+                        arm.variant
+                            .map(|variant| format!("{tag_type} {variant}, label %{label}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.line(format!(
+                    "switch {tag_type} {tag}, label %{default} [ {cases} ]"
+                ));
+                self.terminated = true;
+                let mut all_return = true;
+                for (arm, label) in arms.iter().zip(&labels) {
+                    self.label(label);
+                    if map {
+                        if let [Some(local)] = arm.bindings.as_slice() {
+                            let field = self
+                                .value(format!("call ptr @__vita_array_at(ptr {layout}, i64 1)"));
+                            let field = self.value(format!("load ptr, ptr {field}"));
+                            self.line(format!("call void @__vita_cell_retain(ptr {field})"));
+                            self.store_cell(*local, &field);
+                        }
+                        self.release_reference(&layout, &value.ty);
+                    } else if let Some(variant) = arm.variant {
+                        for (position, binding) in arm.bindings.iter().enumerate() {
+                            if let Some(local) = binding {
+                                let slot = offsets[variant] + position;
+                                let field = self.value(format!(
+                                    "extractvalue {layout} {aggregate}, {}",
+                                    slot + 1
+                                ));
+                                self.line(format!(
+                                    "store i{} {field}, ptr %slot.{local}",
+                                    slots[slot].bits()
+                                ));
+                            }
+                        }
+                    }
+                    self.block(&arm.body);
+                    if !self.terminated {
+                        all_return = false;
+                        self.branch(&merge);
                     }
                 }
-                Statement::CellPathUpdate {
-                    local,
-                    path,
-                    value,
-                    compound,
-                    shared,
-                    span,
-                } => {
-                    self.update_path(
-                        *local,
-                        path.iter().map(path_projection),
-                        value,
-                        *compound,
-                        *shared,
-                        *span,
-                    );
+                if all_return {
+                    self.terminated = true;
+                } else {
+                    self.label(&merge);
                 }
-                Statement::Store {
-                    slice,
-                    index,
-                    value,
-                    compound,
-                    span,
-                } => {
-                    let slice_value = self.expression(slice);
-                    let index = self.expression(index);
-                    let length =
-                        self.value(format!("extractvalue {{ ptr, i64 }} {slice_value}, 1"));
-                    let valid = self.value(format!("icmp ult i64 {index}, {length}"));
-                    self.guard(&valid, FailureKind::Bounds, slice.span);
-                    let pointer =
-                        self.value(format!("extractvalue {{ ptr, i64 }} {slice_value}, 0"));
-                    let element = ty(&value.ty);
-                    let address = self.value(format!(
-                        "getelementptr {element}, ptr {pointer}, i64 {index}"
-                    ));
-                    let right = self.expression(value);
-                    let stored = match compound {
-                        None => right,
-                        Some(operation) => {
-                            let left = self.value(format!("load {element}, ptr {address}"));
-                            self.arithmetic(
-                                *operation,
-                                &left,
-                                &right,
-                                value.ty.scalar().unwrap(),
-                                *span,
-                            )
-                        }
-                    };
-                    self.line(format!("store {element} {stored}, ptr {address}"));
-                }
-                Statement::SetField {
-                    local,
-                    field,
-                    value,
-                    compound,
-                    span,
-                } => {
-                    let right = self.expression(value);
-                    let aggregate = ty(&self.function.locals[*local].ty);
-                    let element = ty(&value.ty);
-                    let address = self.value(format!(
-                        "getelementptr inbounds {aggregate}, ptr %slot.{local}, i32 0, i32 {field}"
-                    ));
-                    let stored = match compound {
-                        None => right,
-                        Some(operation) => {
-                            let left = self.value(format!("load {element}, ptr {address}"));
-                            self.arithmetic(
-                                *operation,
-                                &left,
-                                &right,
-                                value.ty.scalar().unwrap(),
-                                *span,
-                            )
-                        }
-                    };
-                    self.line(format!("store {element} {stored}, ptr {address}"));
-                }
-                Statement::Return(value) => {
-                    let result = self.expression(value);
-                    self.return_value(&result);
-                }
-                Statement::Evaluate(value) => {
-                    let result = self.expression(value);
-                    if is_owned_cell(&value.ty) {
-                        self.release_cell(&result, &value.ty);
-                    } else if value.ty == Type::Scalar(Scalar::Str) {
+            }
+            Statement::Print { value, newline } => {
+                let result = self.expression(value)?;
+                let Type::Scalar(scalar) = value.ty else {
+                    unreachable!("checked print operand")
+                };
+                if let Some(printer) = self.globals.scalar_printer(scalar) {
+                    self.line(format!("call void {printer}(i{} {result})", scalar.bits()));
+                    if scalar == Scalar::Str {
                         self.release_text(&result);
                     }
-                }
-                Statement::Match { value, arms } => {
-                    let aggregate = self.expression(value);
-                    let map = matches!(value.ty, Type::CellEnum { .. } | Type::CellNominal(_));
-                    let (layout, slots, offsets, tag_type, tag) = if map {
-                        let pointer = self.cell_pointer(&aggregate);
-                        let tag_slot =
-                            self.value(format!("call ptr @__vita_array_at(ptr {pointer}, i64 0)"));
-                        let tag_cell = self.value(format!("load ptr, ptr {tag_slot}"));
-                        let tag = self.read_cell_data(&tag_cell, 64);
-                        (pointer, Vec::new(), Vec::new(), "i64", tag)
-                    } else {
-                        let layout = ty(&value.ty);
-                        let (slots, offsets) = value.ty.enum_layout();
-                        let tag = self.value(format!("extractvalue {layout} {aggregate}, 0"));
-                        (layout, slots, offsets, "i32", tag)
-                    };
-                    let merge = self.fresh_label();
-                    let labels = arms.iter().map(|_| self.fresh_label()).collect::<Vec<_>>();
-                    let default = arms
-                        .iter()
-                        .position(|arm| arm.variant.is_none())
-                        .map_or_else(
-                            || labels[arms.len() - 1].clone(),
-                            |index| labels[index].clone(),
-                        );
-                    let cases = arms
-                        .iter()
-                        .zip(&labels)
-                        .filter_map(|(arm, label)| {
-                            arm.variant
-                                .map(|variant| format!("{tag_type} {variant}, label %{label}"))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    self.line(format!(
-                        "switch {tag_type} {tag}, label %{default} [ {cases} ]"
-                    ));
-                    self.terminated = true;
-                    let mut all_return = true;
-                    for (arm, label) in arms.iter().zip(&labels) {
-                        self.label(label);
-                        if map {
-                            if let [Some(local)] = arm.bindings.as_slice() {
-                                let field = self.value(format!(
-                                    "call ptr @__vita_array_at(ptr {layout}, i64 1)"
-                                ));
-                                let field = self.value(format!("load ptr, ptr {field}"));
-                                self.line(format!("call void @__vita_cell_retain(ptr {field})"));
-                                self.store_cell(*local, &field);
-                            }
-                            self.release_reference(&layout, &value.ty);
-                        } else if let Some(variant) = arm.variant {
-                            for (position, binding) in arm.bindings.iter().enumerate() {
-                                if let Some(local) = binding {
-                                    let slot = offsets[variant] + position;
-                                    let field = self.value(format!(
-                                        "extractvalue {layout} {aggregate}, {}",
-                                        slot + 1
-                                    ));
-                                    self.line(format!(
-                                        "store i{} {field}, ptr %slot.{local}",
-                                        slots[slot].bits()
-                                    ));
-                                }
-                            }
-                        }
-                        self.block(&arm.body);
-                        if !self.terminated {
-                            all_return = false;
-                            self.branch(&merge);
-                        }
-                    }
-                    if all_return {
-                        self.terminated = true;
-                    } else {
-                        self.label(&merge);
-                    }
-                }
-                Statement::Print { value, newline } => {
-                    let result = self.expression(value);
-                    let Type::Scalar(scalar) = value.ty else {
-                        unreachable!("checked print operand")
-                    };
-                    if let Some(printer) = self.globals.scalar_printer(scalar) {
-                        self.line(format!("call void {printer}(i{} {result})", scalar.bits()));
-                        if scalar == Scalar::Str {
-                            self.release_text(&result);
-                        }
-                    } else if self.globals.freestanding {
-                        if scalar == Scalar::Bool {
-                            self.line(format!("call void @__vita_print_bool(i1 {result})"));
-                        } else {
-                            let bits = scalar.bits();
-                            let wide = if bits < 64 {
-                                let extension = if scalar.signed() { "sext" } else { "zext" };
-                                self.value(format!("{extension} i{bits} {result} to i64"))
-                            } else {
-                                result
-                            };
-                            self.line(format!(
-                                "call void @__vita_print_integer(i64 {wide}, i1 {})",
-                                scalar.signed()
-                            ));
-                        }
-                    } else if scalar == Scalar::Bool {
-                        let true_text = self.globals.text("true");
-                        let false_text = self.globals.text("false");
-                        let text = self.value(format!(
-                            "select i1 {result}, ptr {true_text}, ptr {false_text}"
-                        ));
-                        let format = self.globals.text("%s");
-                        self.value(format!(
-                            "call i32 (ptr, ...) @printf(ptr {format}, ptr {text})"
-                        ));
+                } else if self.globals.freestanding {
+                    if scalar == Scalar::Bool {
+                        self.line(format!("call void @__vita_print_bool(i1 {result})"));
                     } else {
                         let bits = scalar.bits();
                         let wide = if bits < 64 {
@@ -1544,136 +1815,158 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                         } else {
                             result
                         };
-                        let format =
-                            self.globals
-                                .text(if scalar.signed() { "%lld" } else { "%llu" });
-                        self.value(format!(
-                            "call i32 (ptr, ...) @printf(ptr {format}, i64 {wide})"
+                        self.line(format!(
+                            "call void @__vita_print_integer(i64 {wide}, i1 {})",
+                            scalar.signed()
                         ));
                     }
-                    if *newline {
-                        if self.globals.freestanding {
-                            let lf = self.globals.text("\n");
-                            self.line(format!("call void @vita_platform_write(ptr {lf}, i64 1)"));
-                        } else {
-                            self.line("call i32 @putchar(i32 10)");
-                        }
-                    }
-                }
-                Statement::Block(block) => self.block(block),
-                Statement::If {
-                    condition,
-                    then_block,
-                    else_block,
-                } => {
-                    let condition = self.expression(condition);
-                    let then_label = self.fresh_label();
-                    let else_label = self.fresh_label();
-                    let merge_label = self.fresh_label();
-                    self.conditional(&condition, &then_label, &else_label);
-                    self.label(&then_label);
-                    self.block(then_block);
-                    let then_returns = self.terminated;
-                    if !then_returns {
-                        self.branch(&merge_label);
-                    }
-                    self.label(&else_label);
-                    self.block(else_block);
-                    let else_returns = self.terminated;
-                    if !else_returns {
-                        self.branch(&merge_label);
-                    }
-                    if then_returns && else_returns {
-                        self.terminated = true;
+                } else if scalar == Scalar::Bool {
+                    let true_text = self.globals.text("true");
+                    let false_text = self.globals.text("false");
+                    let text = self.value(format!(
+                        "select i1 {result}, ptr {true_text}, ptr {false_text}"
+                    ));
+                    let format = self.globals.text("%s");
+                    self.value(format!(
+                        "call i32 (ptr, ...) @printf(ptr {format}, ptr {text})"
+                    ));
+                } else {
+                    let bits = scalar.bits();
+                    let wide = if bits < 64 {
+                        let extension = if scalar.signed() { "sext" } else { "zext" };
+                        self.value(format!("{extension} i{bits} {result} to i64"))
                     } else {
-                        self.label(&merge_label);
-                    }
+                        result
+                    };
+                    let format = self
+                        .globals
+                        .text(if scalar.signed() { "%lld" } else { "%llu" });
+                    self.value(format!(
+                        "call i32 (ptr, ...) @printf(ptr {format}, i64 {wide})"
+                    ));
                 }
-                Statement::For {
-                    index,
-                    start,
-                    end,
-                    body,
-                    span,
-                } => {
-                    let start = self.expression(start);
-                    let end = self.expression(end);
-                    self.line(format!("store i64 {start}, ptr %slot.{index}"));
-                    let header = self.fresh_label();
-                    let body_label = self.fresh_label();
-                    let step = self.fresh_label();
-                    let exit = self.fresh_label();
-                    self.branch(&header);
-                    self.label(&header);
-                    let current = self.value(format!("load i64, ptr %slot.{index}"));
-                    let condition = self.value(format!("icmp ult i64 {current}, {end}"));
-                    self.conditional(&condition, &body_label, &exit);
-                    self.label(&body_label);
-                    self.loops
-                        .push((step.clone(), exit.clone(), self.cell_scopes.len()));
-                    self.block(body);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.branch(&step);
+                if *newline {
+                    if self.globals.freestanding {
+                        let lf = self.globals.text("\n");
+                        self.line(format!("call void @vita_platform_write(ptr {lf}, i64 1)"));
+                    } else {
+                        self.line("call i32 @putchar(i32 10)");
                     }
-                    self.label(&step);
-                    {
-                        let current = self.value(format!("load i64, ptr %slot.{index}"));
-                        let next =
-                            self.arithmetic(Binary::Add, &current, "1", Scalar::Usize, *span);
-                        self.line(format!("store i64 {next}, ptr %slot.{index}"));
-                        self.branch(&header);
-                    }
-                    self.label(&exit);
-                }
-                Statement::While {
-                    condition, body, ..
-                } => {
-                    let header = self.fresh_label();
-                    let body_label = self.fresh_label();
-                    let exit = self.fresh_label();
-                    self.branch(&header);
-                    self.label(&header);
-                    let condition = self.expression(condition);
-                    self.conditional(&condition, &body_label, &exit);
-                    self.label(&body_label);
-                    self.loops
-                        .push((header.clone(), exit.clone(), self.cell_scopes.len()));
-                    self.block(body);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.branch(&header);
-                    }
-                    self.label(&exit);
-                }
-                Statement::Loop { body, breaks, .. } => {
-                    let header = self.fresh_label();
-                    let exit = self.fresh_label();
-                    self.branch(&header);
-                    self.label(&header);
-                    self.loops
-                        .push((header.clone(), exit.clone(), self.cell_scopes.len()));
-                    self.block(body);
-                    self.loops.pop();
-                    if !self.terminated {
-                        self.branch(&header);
-                    }
-                    if *breaks {
-                        self.label(&exit);
-                    }
-                }
-                Statement::Break => {
-                    let (_, exit, depth) = self.loops.last().unwrap().clone();
-                    self.release_loop_cells(depth);
-                    self.branch(&exit);
-                }
-                Statement::Continue => {
-                    let (next, _, depth) = self.loops.last().unwrap().clone();
-                    self.release_loop_cells(depth);
-                    self.branch(&next);
                 }
             }
+            Statement::Block(block) => self.block(block),
+            Statement::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                let condition = self.expression(condition)?;
+                let then_label = self.fresh_label();
+                let else_label = self.fresh_label();
+                let merge_label = self.fresh_label();
+                self.conditional(&condition, &then_label, &else_label);
+                self.label(&then_label);
+                self.block(then_block);
+                let then_returns = self.terminated;
+                if !then_returns {
+                    self.branch(&merge_label);
+                }
+                self.label(&else_label);
+                self.block(else_block);
+                let else_returns = self.terminated;
+                if !else_returns {
+                    self.branch(&merge_label);
+                }
+                if then_returns && else_returns {
+                    self.terminated = true;
+                } else {
+                    self.label(&merge_label);
+                }
+            }
+            Statement::For {
+                index,
+                start,
+                end,
+                body,
+                span,
+            } => {
+                let start = self.expression(start)?;
+                let end = self.expression(end)?;
+                self.line(format!("store i64 {start}, ptr %slot.{index}"));
+                let header = self.fresh_label();
+                let body_label = self.fresh_label();
+                let step = self.fresh_label();
+                let exit = self.fresh_label();
+                self.branch(&header);
+                self.label(&header);
+                let current = self.value(format!("load i64, ptr %slot.{index}"));
+                let condition = self.value(format!("icmp ult i64 {current}, {end}"));
+                self.conditional(&condition, &body_label, &exit);
+                self.label(&body_label);
+                self.loops
+                    .push((step.clone(), exit.clone(), self.cell_scopes.len()));
+                self.block(body);
+                self.loops.pop();
+                if !self.terminated {
+                    self.branch(&step);
+                }
+                self.label(&step);
+                {
+                    let current = self.value(format!("load i64, ptr %slot.{index}"));
+                    let next = self.arithmetic(Binary::Add, &current, "1", Scalar::Usize, *span);
+                    self.line(format!("store i64 {next}, ptr %slot.{index}"));
+                    self.branch(&header);
+                }
+                self.label(&exit);
+            }
+            Statement::While {
+                condition, body, ..
+            } => {
+                let header = self.fresh_label();
+                let body_label = self.fresh_label();
+                let exit = self.fresh_label();
+                self.branch(&header);
+                self.label(&header);
+                let condition = self.expression(condition)?;
+                self.conditional(&condition, &body_label, &exit);
+                self.label(&body_label);
+                self.loops
+                    .push((header.clone(), exit.clone(), self.cell_scopes.len()));
+                self.block(body);
+                self.loops.pop();
+                if !self.terminated {
+                    self.branch(&header);
+                }
+                self.label(&exit);
+            }
+            Statement::Loop { body, breaks, .. } => {
+                let header = self.fresh_label();
+                let exit = self.fresh_label();
+                self.branch(&header);
+                self.label(&header);
+                self.loops
+                    .push((header.clone(), exit.clone(), self.cell_scopes.len()));
+                self.block(body);
+                self.loops.pop();
+                if !self.terminated {
+                    self.branch(&header);
+                }
+                if *breaks {
+                    self.label(&exit);
+                }
+            }
+            Statement::Break => {
+                let (_, exit, depth) = self.loops.last().unwrap().clone();
+                self.release_loop_cells(depth);
+                self.branch(&exit);
+            }
+            Statement::Continue => {
+                let (next, _, depth) = self.loops.last().unwrap().clone();
+                self.release_loop_cells(depth);
+                self.branch(&next);
+            }
         }
+        Some(())
     }
 
     fn arithmetic(
@@ -1737,18 +2030,22 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         &mut self,
         arguments: &'a [Expression],
         args: &mut Vec<String>,
-    ) -> Vec<(String, &'a Type)> {
+    ) -> Option<Vec<(String, &'a Type)>> {
         let mut leases = Vec::new();
         for argument in arguments {
-            let value = self.expression(argument);
+            let value = self.expression(argument)?;
             if is_owned_cell(&argument.ty) {
                 let pointer = self.cell_pointer(&value);
+                self.track_reference(&pointer, &argument.ty);
                 self.line(format!("call void @__vita_cell_retain(ptr {pointer})"));
+                self.track_reference(&pointer, &argument.ty);
                 leases.push((pointer, &argument.ty));
+            } else {
+                self.track_value(&value, &argument.ty);
             }
             args.push(format!("{} {value}", ty(&argument.ty)));
         }
-        leases
+        Some(leases)
     }
 
     fn release_leases(&mut self, leases: Vec<(String, &Type)>) {
@@ -1757,19 +2054,107 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         }
     }
 
-    fn block_value(&mut self, block: &Block, value: &Expression) -> String {
+    fn block_value(&mut self, block: &Block, value: &Expression) -> Option<String> {
         self.push_cell_scope(block);
         self.block_statements(block);
-        assert!(!self.terminated, "checked value block completes");
-        let result = self.expression(value);
+        let result = if self.terminated {
+            None
+        } else {
+            self.expression(value)
+        };
         self.pop_cell_scope();
         result
     }
 
-    fn expression(&mut self, expression: &Expression) -> String {
-        match &expression.kind {
+    fn c_buffer(
+        &mut self,
+        symbol: &str,
+        pointer: &str,
+        grant: &str,
+        element: Scalar,
+        writable: bool,
+    ) -> String {
+        assert!(
+            !self.globals.freestanding,
+            "checked C buffers require a hosted target"
+        );
+        self.globals.cell_arrays = true;
+        if !self
+            .globals
+            .buffer_symbols
+            .iter()
+            .any(|seen| seen == symbol)
+        {
+            self.globals.buffer_symbols.push(symbol.into());
+        }
+        let bits = element.bits();
+        let layout = (bits, writable);
+        if !self.globals.buffer_layouts.contains(&layout) {
+            self.globals.buffer_layouts.push(layout);
+        }
+        let mode = if writable { "write" } else { "read" };
+        self.value(format!(
+            "call ptr @__vita_buffer_{mode}_{bits}(ptr @{symbol}, ptr {pointer}, i1 {grant})"
+        ))
+    }
+
+    fn c_text(&mut self, symbol: &str, input: &str, span: Span) -> String {
+        assert!(
+            !self.globals.freestanding,
+            "checked C text requires a hosted target"
+        );
+        if !self
+            .globals
+            .c_text_symbols
+            .iter()
+            .any(|seen| seen == symbol)
+        {
+            self.globals.c_text_symbols.push(symbol.into());
+        }
+        let (address, length) = self.split_primitive(input);
+        let data = self.value(format!("inttoptr i64 {address} to ptr"));
+        let length = self.value(format!("and i64 {length}, {}", i64::MAX));
+        let slot = self.primitive_slot("i64".into());
+        self.line(format!("store i64 -1, ptr {slot}"));
+        let output = self.value(format!(
+            "call ptr @{symbol}(ptr {data}, i64 {length}, ptr {slot})"
+        ));
+        let size = self.value(format!("load i64, ptr {slot}"));
+        let nonnull = self.value(format!("icmp ne ptr {output}, null"));
+        let fits = self.value(format!("icmp ule i64 {size}, {}", i64::MAX - 8));
+        let valid = self.value(format!("and i1 {nonnull}, {fits}"));
+        self.guard(&valid, FailureKind::InvalidCText, span);
+        let utf8 = self.value(format!(
+            "call i1 @__vita_valid_utf8(ptr {output}, i64 {size})"
+        ));
+        self.guard(&utf8, FailureKind::InvalidCText, span);
+        let copied = self.value(format!(
+            "call i128 @__vita_text_copy(ptr {output}, i64 {size})"
+        ));
+        if host::provides(symbol) {
+            self.line("call void @__vita_host_release()");
+        }
+        self.release_text(input);
+        copied
+    }
+
+    // A missing result means the emitted path already ended in a terminator.
+    fn expression(&mut self, expression: &Expression) -> Option<String> {
+        let depth = self.temporaries.len();
+        let result = self.expression_inner(expression);
+        self.temporaries.truncate(depth);
+        result
+    }
+
+    fn expression_inner(&mut self, expression: &Expression) -> Option<String> {
+        let result = match &expression.kind {
+            ExpressionKind::Primitive { op, args } => self.primitive(*op, args, expression)?,
             ExpressionKind::Integer(value) => value.to_string(),
             ExpressionKind::Text(value) => self.text_literal(value),
+            ExpressionKind::CTextCall { symbol, value } => {
+                let input = self.expression(value)?;
+                self.c_text(symbol, &input, expression.span)
+            }
             ExpressionKind::ReadInput { line } => {
                 self.globals.read_input = true;
                 self.globals.cell_arrays = true;
@@ -1796,13 +2181,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 }
             }
             ExpressionKind::ReleaseCells { value, locals } => {
-                let result = self.expression(value);
+                let result = self.expression(value)?;
                 self.release_cells(locals);
                 result
             }
             ExpressionKind::CellNew(payload) => {
                 self.globals.cells = true;
-                let value = self.expression(payload);
+                let value = self.expression(payload)?;
                 let data = self.widen_cell_data(value, payload.ty.scalar().unwrap().bits());
                 let text = payload.ty == Type::Scalar(Scalar::Str);
                 let cell = self.value(format!("call ptr @__vita_cell_new(i128 {data}, i1 {text})"));
@@ -1812,11 +2197,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             }
             ExpressionKind::CellRead(cell) => {
                 if expression.ty == Type::Scalar(PACKED_I32)
-                    && let Some(value) = self.read_array_i32(cell)
+                    && let Some(value) = self.read_array_i32(cell)?
                 {
-                    return value;
+                    return Some(value);
                 }
-                let reference = self.expression(cell);
+                let reference = self.expression(cell)?;
                 let pointer = self.cell_pointer(&reference);
                 let result = self.read_cell_data(&pointer, expression.ty.scalar().unwrap().bits());
                 if expression.ty == Type::Scalar(Scalar::Str) {
@@ -1830,7 +2215,28 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 if matches!(expression.kind, ExpressionKind::CellArrayNew(_))
                     && let Some(array) = self.packed_i32_array(elements)
                 {
-                    return array;
+                    return Some(array);
+                }
+                let depth = match &expression.ty {
+                    Type::CellArray(element, _) => element.dynamic_shape_depth(),
+                    _ => 0,
+                };
+                let mut first: Option<String> = None;
+                // Own each field individually until every field has been
+                // evaluated. A return can then release the initialized subset.
+                let mut fields = Vec::with_capacity(elements.len());
+                for element in elements {
+                    let result = self.expression(element)?;
+                    let pointer = self.cell_pointer(&result);
+                    self.track_reference(&pointer, &element.ty);
+                    if depth != 0 {
+                        if let Some(first) = &first {
+                            self.check_array_shape(first, &pointer, depth, element.span);
+                        } else {
+                            first = Some(pointer.clone());
+                        }
+                    }
+                    fields.push((pointer, is_cell_map(&element.ty)));
                 }
                 let array = if elements.is_empty()
                     && let Type::CellArray(element, _) = &expression.ty
@@ -1852,25 +2258,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                         elements.len()
                     ))
                 };
-                let depth = match &expression.ty {
-                    Type::CellArray(element, _) => element.dynamic_shape_depth(),
-                    _ => 0,
-                };
-                let mut first: Option<String> = None;
-                for (index, element) in elements.iter().enumerate() {
-                    let result = self.expression(element);
-                    let pointer = self.cell_pointer(&result);
-                    if depth != 0 {
-                        if let Some(first) = &first {
-                            self.check_array_shape(first, &pointer, depth, element.span);
-                        } else {
-                            first = Some(pointer.clone());
-                        }
-                    }
+                for (index, (pointer, tag)) in fields.into_iter().enumerate() {
                     let slot = self.value(format!(
                         "call ptr @__vita_array_at(ptr {array}, i64 {index})"
                     ));
-                    let tag = is_cell_map(&element.ty);
                     let tagged = self.wrap_cell(&pointer);
                     let entry =
                         self.value(format!("insertvalue {{ ptr, i1 }} {tagged}, i1 {tag}, 1"));
@@ -1879,7 +2270,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.wrap_cell(&array)
             }
             ExpressionKind::CellRecordField { receiver, field } => {
-                let value = self.expression(receiver);
+                let value = self.expression(receiver)?;
                 let pointer = self.cell_pointer(&value);
                 let slot = self.value(format!(
                     "call ptr @__vita_array_at(ptr {pointer}, i64 {field})"
@@ -1894,7 +2285,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 axis,
                 length,
             } => {
-                let value = self.expression(array);
+                let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
                 let valid = self.value(format!(
                     "call i1 @__vita_array_axis_length(ptr {pointer}, i64 {axis}, i64 {length})"
@@ -1903,16 +2294,17 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 value
             }
             ExpressionKind::CellArrayLength(array) => {
-                let value = self.expression(array);
+                let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
                 let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
                 self.release_reference(&pointer, &array.ty);
                 length
             }
             ExpressionKind::CellArrayIndex { array, index } => {
-                let value = self.expression(array);
+                let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
-                let index_value = self.expression(index);
+                self.track_reference(&pointer, &array.ty);
+                let index_value = self.expression(index)?;
                 let slot = self.checked_array_at(&pointer, &index_value, index.span);
                 let result = self.value(format!("load ptr, ptr {slot}"));
                 self.line(format!("call void @__vita_cell_retain(ptr {result})"));
@@ -1920,10 +2312,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.wrap_cell(&result)
             }
             ExpressionKind::CellArraySlice { array, start, end } => {
-                let value = self.expression(array);
+                let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
-                let start = self.expression(start);
-                let end = self.expression(end);
+                self.track_reference(&pointer, &array.ty);
+                let start = self.expression(start)?;
+                let end = self.expression(end)?;
                 let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
                 let valid_start = self.value(format!("icmp ule i64 {start}, {end}"));
                 let valid_end = self.value(format!("icmp ule i64 {end}, {length}"));
@@ -1937,10 +2330,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.wrap_cell(&result)
             }
             ExpressionKind::CellAccess { cell, shared } => {
-                let cell = self.expression(cell);
+                let cell = self.expression(cell)?;
                 self.value(format!("insertvalue {{ ptr, i1 }} {cell}, i1 {shared}, 1"))
             }
-            ExpressionKind::BlockValue { block, value } => self.block_value(block, value),
+            ExpressionKind::BlockValue { block, value } => self.block_value(block, value)?,
             ExpressionKind::IfValue {
                 condition,
                 then_block,
@@ -1948,7 +2341,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 else_block,
                 else_value,
             } => {
-                let condition = self.expression(condition);
+                let condition = self.expression(condition)?;
                 let then_label = self.fresh_label();
                 let else_label = self.fresh_label();
                 let merge = self.fresh_label();
@@ -1960,9 +2353,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     (&else_label, else_block, else_value),
                 ] {
                     self.label(label);
-                    let result = self.block_value(block, value);
-                    arms.push(format!("[ {result}, %{} ]", self.current_label));
-                    self.branch(&merge);
+                    if let Some(result) = self.block_value(block, value) {
+                        arms.push(format!("[ {result}, %{} ]", self.current_label));
+                        self.branch(&merge);
+                    }
+                }
+                if arms.is_empty() {
+                    return None;
                 }
                 self.label(&merge);
                 if expression.ty == Type::Unit {
@@ -1982,7 +2379,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             ExpressionKind::Array(elements) | ExpressionKind::Construct(elements) => {
                 let mut aggregate = "zeroinitializer".to_string();
                 for (index, element) in elements.iter().enumerate() {
-                    let value = self.expression(element);
+                    let value = self.expression(element)?;
                     aggregate = self.value(format!(
                         "insertvalue {} {aggregate}, {} {value}, {index}",
                         ty(&expression.ty),
@@ -1992,7 +2389,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 aggregate
             }
             ExpressionKind::Field { base, field } => {
-                let aggregate = self.expression(base);
+                let aggregate = self.expression(base)?;
                 self.value(format!(
                     "extractvalue {} {aggregate}, {field}",
                     ty(&base.ty)
@@ -2005,7 +2402,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     "insertvalue {layout} zeroinitializer, i32 {variant}, 0"
                 ));
                 for (position, value) in values.iter().enumerate() {
-                    let result = self.expression(value);
+                    let result = self.expression(value)?;
                     let slot = offsets[*variant] + position;
                     aggregate = self.value(format!(
                         "insertvalue {layout} {aggregate}, i{} {result}, {}",
@@ -2016,7 +2413,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 aggregate
             }
             ExpressionKind::Try(value, cleanups) => {
-                let aggregate = self.expression(value);
+                let aggregate = self.expression(value)?;
                 let layout = ty(&value.ty);
                 let tag = self.value(format!("extractvalue {layout} {aggregate}, 0"));
                 let is_ok = self.value(format!("icmp eq i32 {tag}, 0"));
@@ -2069,12 +2466,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 ))
             }
             ExpressionKind::Length(slice) => {
-                let slice = self.expression(slice);
+                let slice = self.expression(slice)?;
                 self.value(format!("extractvalue {{ ptr, i64 }} {slice}, 1"))
             }
             ExpressionKind::IndexChecked { slice, index } => {
-                let slice = self.expression(slice);
-                let index = self.expression(index);
+                let slice = self.expression(slice)?;
+                let index = self.expression(index)?;
                 let length = self.value(format!("extractvalue {{ ptr, i64 }} {slice}, 1"));
                 let valid = self.value(format!("icmp ult i64 {index}, {length}"));
                 self.guard(&valid, FailureKind::Bounds, expression.span);
@@ -2086,8 +2483,8 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.value(format!("load {}, ptr {address}", ty(&expression.ty)))
             }
             ExpressionKind::IndexProven { slice, index } => {
-                let slice = self.expression(slice);
-                let index = self.expression(index);
+                let slice = self.expression(slice)?;
+                let index = self.expression(index)?;
                 let pointer = self.value(format!("extractvalue {{ ptr, i64 }} {slice}, 0"));
                 let address = self.value(format!(
                     "getelementptr inbounds {}, ptr {pointer}, i64 {index}",
@@ -2096,12 +2493,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.value(format!("load {}, ptr {address}", ty(&expression.ty)))
             }
             ExpressionKind::CheckedNegate(value) => {
-                let value = self.expression(value);
+                let value = self.expression(value)?;
                 let scalar = expression.ty.scalar().unwrap();
                 if scalar.floating() {
                     let bits = scalar.bits();
                     let sign = 1u128 << (bits - 1);
-                    return self.value(format!("xor i{bits} {value}, {sign}"));
+                    return Some(self.value(format!("xor i{bits} {value}, {sign}")));
                 }
                 self.arithmetic(
                     Binary::Subtract,
@@ -2112,7 +2509,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 )
             }
             ExpressionKind::Not(value) => {
-                let value = self.expression(value);
+                let value = self.expression(value)?;
                 self.value(format!("xor i1 {value}, true"))
             }
             ExpressionKind::CheckedBinary {
@@ -2120,8 +2517,8 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 left,
                 right,
             } => {
-                let left = self.expression(left);
-                let right = self.expression(right);
+                let left = self.expression(left)?;
+                let right = self.expression(right)?;
                 self.arithmetic(
                     *operation,
                     &left,
@@ -2135,8 +2532,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 left,
                 right,
             } => {
-                let left_value = self.expression(left);
-                let right_value = self.expression(right);
+                let left_value = self.expression(left)?;
+                self.track_value(&left_value, &left.ty);
+                let right_value = self.expression(right)?;
                 let scalar = left.ty.scalar().unwrap();
                 if scalar == Scalar::Str {
                     self.globals.text_scalar = true;
@@ -2145,11 +2543,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     ));
                     self.release_text(&left_value);
                     self.release_text(&right_value);
-                    return if *operation == Binary::NotEqual {
+                    return Some(if *operation == Binary::NotEqual {
                         self.value(format!("xor i1 {equals}, true"))
                     } else {
                         equals
-                    };
+                    });
                 }
                 if scalar.floating() {
                     let bits = scalar.bits();
@@ -2165,7 +2563,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                         Binary::GreaterEqual => "oge",
                         _ => unreachable!("checked floating-point comparison"),
                     };
-                    return self.value(format!("fcmp {predicate} {float} {left}, {right}"));
+                    return Some(self.value(format!("fcmp {predicate} {float} {left}, {right}")));
                 }
                 let signed = scalar.signed();
                 let predicate = match (operation, signed) {
@@ -2191,7 +2589,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 left,
                 right,
             } => {
-                let left = self.expression(left);
+                let left = self.expression(left)?;
                 let predecessor = self.current_label.clone();
                 let right_label = self.fresh_label();
                 let merge_label = self.fresh_label();
@@ -2203,22 +2601,24 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     "true"
                 };
                 self.label(&right_label);
-                let right = self.expression(right);
-                let right_predecessor = self.current_label.clone();
-                self.branch(&merge_label);
-                self.label(&merge_label);
-                self.value(format!(
-                    "phi i1 [ {shortcut}, %{predecessor} ], [ {right}, %{right_predecessor} ]"
-                ))
+                if let Some(right) = self.expression(right) {
+                    let right_predecessor = self.current_label.clone();
+                    self.branch(&merge_label);
+                    self.label(&merge_label);
+                    self.value(format!(
+                        "phi i1 [ {shortcut}, %{predecessor} ], [ {right}, %{right_predecessor} ]"
+                    ))
+                } else {
+                    self.label(&merge_label);
+                    shortcut.to_owned()
+                }
             }
             ExpressionKind::CellMethodCall {
-                function,
+                callee,
                 receiver,
                 arguments,
                 shared,
             } => {
-                let method = &self.program.functions[*function];
-                let receiver_type = &method.locals[method.parameters[0]].ty;
                 let (original, grant, target) = match receiver {
                     CellReceiver::Place { local, path } => {
                         let root = self.load_owned_cell(*local);
@@ -2226,38 +2626,54 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                         if path.is_empty() {
                             (root.0.clone(), root.1.clone(), Some((*local, root.0, None)))
                         } else {
+                            self.track_map(&root.0);
                             let (selected, projected) =
-                                self.project_path(&root.0, path.iter().map(path_projection));
+                                self.project_path(&root.0, path.iter().map(path_projection))?;
                             (selected, root.1, Some((*local, root.0, Some(projected))))
                         }
                     }
                     CellReceiver::Value(value) => {
-                        let value = self.expression(value);
+                        let value = self.expression(value)?;
                         let (pointer, grant) = self.cell_pointer_and_grant(&value);
                         (pointer, grant, None)
                     }
                 };
+                self.track_map(&original);
                 self.line(format!("call void @__vita_cell_retain(ptr {original})"));
+                self.track_map(&original);
                 let permission = if *shared { "true" } else { &grant };
-                let argument = self.wrap_cell(&original);
-                let argument = self.value(format!(
-                    "insertvalue {{ ptr, i1 }} {argument}, i1 {permission}, 1"
-                ));
-                let mut args = vec![format!("{{ ptr, i1 }} {argument}")];
-                let leases = self.call_arguments(arguments, &mut args);
-                let layout = abi_result(method);
-                let pair = self.value(format!(
-                    "call {layout} @__vita_function_{function}({})",
-                    args.join(", ")
-                ));
-                let (result, returned) = if expression.ty == Type::Unit {
-                    (String::new(), pair)
-                } else {
-                    let result = self.value(format!("extractvalue {layout} {pair}, 0"));
-                    let returned = self.value(format!("extractvalue {layout} {pair}, 1"));
-                    (result, returned)
+                let (result, changed, leases) = match callee {
+                    ReceiverCallee::Function(function) => {
+                        let method = &self.program.functions[*function];
+                        let argument = self.wrap_cell(&original);
+                        let argument = self.value(format!(
+                            "insertvalue {{ ptr, i1 }} {argument}, i1 {permission}, 1"
+                        ));
+                        let mut args = vec![format!("{{ ptr, i1 }} {argument}")];
+                        let leases = self.call_arguments(arguments, &mut args)?;
+                        let layout = abi_result(method);
+                        let symbol = self.function_reference(*function);
+                        let pair =
+                            self.value(format!("call {layout} {symbol}({})", args.join(", ")));
+                        let (result, returned) = if expression.ty == Type::Unit {
+                            (String::new(), pair)
+                        } else {
+                            let result = self.value(format!("extractvalue {layout} {pair}, 0"));
+                            let returned = self.value(format!("extractvalue {layout} {pair}, 1"));
+                            (result, returned)
+                        };
+                        (result, self.cell_pointer(&returned), leases)
+                    }
+                    ReceiverCallee::CBuffer {
+                        symbol,
+                        element,
+                        writable,
+                    } => {
+                        let changed =
+                            self.c_buffer(symbol, &original, permission, *element, *writable);
+                        (String::new(), changed, Vec::new())
+                    }
                 };
-                let changed = self.cell_pointer(&returned);
                 if let Some((local, root, projected)) = target {
                     let root_type = &self.function.locals[local].ty;
                     let different = self.value(format!("icmp ne ptr {original}, {changed}"));
@@ -2270,7 +2686,8 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     if let Some(projected) = &projected {
                         let updated =
                             self.detach_projected_path(&root, projected, &mut |emitter, child| {
-                                emitter.release_reference(child, receiver_type);
+                                emitter
+                                    .line(format!("call void @__vita_array_release(ptr {child})"));
                                 changed.clone()
                             });
                         self.store_cell_with_grant(local, &updated, &grant);
@@ -2279,7 +2696,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     }
                     self.branch(&done);
                     self.label(&forget);
-                    self.release_reference(&changed, receiver_type);
+                    self.line(format!("call void @__vita_array_release(ptr {changed})"));
                     if let Some(projected) = &projected {
                         self.release_path_snapshots(projected);
                         self.release_reference(&root, root_type);
@@ -2287,10 +2704,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     self.branch(&done);
                     self.label(&done);
                 } else {
-                    self.release_reference(&changed, receiver_type);
+                    self.line(format!("call void @__vita_array_release(ptr {changed})"));
                 }
                 self.release_leases(leases);
-                self.release_reference(&original, receiver_type);
+                self.line(format!("call void @__vita_array_release(ptr {original})"));
                 result
             }
             ExpressionKind::Call {
@@ -2298,12 +2715,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 arguments,
             } => {
                 let mut args = Vec::new();
-                let leases = self.call_arguments(arguments, &mut args);
+                let leases = self.call_arguments(arguments, &mut args)?;
                 let layout = ty(&self.program.functions[*function].result);
-                let call = format!(
-                    "call {layout} @__vita_function_{function}({})",
-                    args.join(", ")
-                );
+                let symbol = self.function_reference(*function);
+                let call = format!("call {layout} {symbol}({})", args.join(", "));
                 let result = if layout == "void" {
                     self.line(call);
                     String::new()
@@ -2313,51 +2728,50 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.release_leases(leases);
                 result
             }
-        }
+        };
+        Some(result)
     }
 }
 
-fn entry(program: &Program, globals: &mut Globals) -> String {
+fn entry(program: &Program, globals: &mut Globals, symbol: &str, split: bool) -> String {
     let result = &program.functions[program.entry].result;
     if globals.freestanding {
         let ty = ty(result);
         let mut output = format!("define {ty} @vita_main() {{\nentry:\n");
         if *result == Type::Unit {
-            writeln!(
-                output,
-                "  call void @__vita_function_{}()\n  ret void",
-                program.entry
-            )
-            .unwrap();
+            writeln!(output, "  call void {symbol}()\n  ret void").unwrap();
         } else {
             writeln!(
                 output,
-                "  %result = call {ty} @__vita_function_{}()\n  ret {ty} %result",
-                program.entry
+                "  %result = call {ty} {symbol}()\n  ret {ty} %result"
             )
             .unwrap();
         }
         output.push_str("}\n");
         return output;
     }
-    let mut output = "define i32 @main() {\nentry:\n".to_string();
+    let mut output = if split || host::uses_arguments(&globals.c_text_symbols) {
+        concat!(
+            "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n",
+            "  store i32 %argc, ptr @__vita_host_argc\n",
+            "  store ptr %argv, ptr @__vita_host_argv\n"
+        )
+    } else {
+        "define i32 @main() {\nentry:\n"
+    }
+    .to_string();
     match result {
         Type::Unit => {
-            writeln!(output, "  call void @__vita_function_{}()", program.entry).unwrap();
+            writeln!(output, "  call void {symbol}()").unwrap();
         }
         Type::Scalar(Scalar::Bool) => {
             let true_text = globals.text("true");
             let false_text = globals.text("false");
-            writeln!(output, "  %result = call i1 @__vita_function_{}()\n  %text = select i1 %result, ptr {true_text}, ptr {false_text}\n  %printed = call i32 @puts(ptr %text)", program.entry).unwrap();
+            writeln!(output, "  %result = call i1 {symbol}()\n  %text = select i1 %result, ptr {true_text}, ptr {false_text}\n  %printed = call i32 @puts(ptr %text)").unwrap();
         }
         Type::Scalar(scalar) => {
             let bits = scalar.bits();
-            writeln!(
-                output,
-                "  %result = call i{bits} @__vita_function_{}()",
-                program.entry
-            )
-            .unwrap();
+            writeln!(output, "  %result = call i{bits} {symbol}()").unwrap();
             if let Some(printer) = globals.scalar_printer(*scalar) {
                 writeln!(
                     output,

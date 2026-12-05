@@ -59,31 +59,80 @@ impl Compiler<'_> {
         for (param, ty) in function.params.iter().zip(parameters) {
             checker.probe_bind(&param.name, ty.clone());
         }
-        let result = checker.probe_block(&function.body, true);
+        let result = checker.probe_block(&function.body, ProbeGoal::Function);
         self.return_probe.as_mut()?.path.pop();
         result
     }
 }
 
-pub(super) fn has_value_return(block: &ast::Block) -> bool {
-    block.statements.iter().any(|stmt| match stmt {
-        Stmt::Return(Some(_)) => true,
-        Stmt::If { branches, fallback } => {
-            branches.iter().any(|(_, b)| has_value_return(b))
-                || fallback.as_ref().is_some_and(has_value_return)
-        }
-        Stmt::Loop { body, .. } => has_value_return(body),
-        Stmt::Expr(value) => effect_returns_value(value),
-        _ => false,
-    })
+#[derive(Clone, Copy, PartialEq)]
+enum ProbeGoal {
+    Function,
+    ExplicitReturn,
+    Yield,
 }
 
-fn effect_returns_value(value: &Expr) -> bool {
+// Immediate expression operands. Blocks and match arms have lexical bindings
+// and are visited separately. A closure's returns belong to its own function.
+fn find_operand<T>(value: &Expr, mut visit: impl FnMut(&Expr) -> Option<T>) -> Option<T> {
     match &value.kind {
-        ExprKind::Block(block) => has_value_return(block),
-        ExprKind::Match { cases, .. } => cases.iter().any(|case| effect_returns_value(&case.body)),
-        _ => false,
+        ExprKind::Array(values) => values.iter().find_map(visit),
+        ExprKind::Record { fields } => fields.iter().find_map(|(_, value)| visit(value)),
+        ExprKind::Call { callee, args } => visit(callee).or_else(|| args.iter().find_map(visit)),
+        ExprKind::Binary { left, right, .. } => visit(left).or_else(|| visit(right)),
+        ExprKind::Index { base, index } => visit(base).or_else(|| visit(index)),
+        ExprKind::Slice { base, start, end } => {
+            visit(base).or_else(|| visit(start)).or_else(|| visit(end))
+        }
+        ExprKind::Field { receiver, .. } => receiver.as_deref().and_then(visit),
+        ExprKind::Share(value)
+        | ExprKind::Unary { value, .. }
+        | ExprKind::If {
+            condition: value, ..
+        }
+        | ExprKind::Match { value, .. } => visit(value),
+        ExprKind::Lambda { .. } | ExprKind::Block(_) | ExprKind::Literal(_) | ExprKind::Name(_) => {
+            None
+        }
     }
+}
+
+fn loop_input(header: &LoopHeader) -> Option<&Expr> {
+    match header {
+        LoopHeader::While(value)
+        | LoopHeader::Each {
+            iterable: value, ..
+        } => Some(value),
+        LoopHeader::Always => None,
+    }
+}
+
+pub(super) fn has_explicit_return(block: &ast::Block) -> bool {
+    block.statements.iter().any(|stmt| match stmt {
+        Stmt::Return(_) => true,
+        Stmt::If { branches, fallback } => {
+            branches
+                .iter()
+                .any(|(c, b)| contains_return(c) || has_explicit_return(b))
+                || fallback.as_ref().is_some_and(has_explicit_return)
+        }
+        Stmt::Loop { header, body } => {
+            loop_input(header).is_some_and(contains_return) || has_explicit_return(body)
+        }
+        Stmt::Expr(value) | Stmt::Bind { value, .. } => contains_return(value),
+        Stmt::Assign { target, value, .. } => contains_return(target) || contains_return(value),
+        _ => false,
+    }) || block.tail.as_deref().is_some_and(contains_return)
+}
+
+fn contains_return(value: &Expr) -> bool {
+    find_operand(value, |e| contains_return(e).then_some(())).is_some()
+        || match &value.kind {
+            ExprKind::Block(block) => has_explicit_return(block),
+            ExprKind::If { yes, no, .. } => has_explicit_return(yes) || has_explicit_return(no),
+            ExprKind::Match { cases, .. } => cases.iter().any(|case| contains_return(&case.body)),
+            _ => false,
+        }
 }
 
 impl Checker<'_, '_> {
@@ -101,64 +150,97 @@ impl Checker<'_, '_> {
         checker.expr(value, None).ok().map(|e| source_type(&e.ty))
     }
 
-    fn probe_block(&mut self, block: &ast::Block, use_tail: bool) -> Option<Type> {
+    fn probe_block(&mut self, block: &ast::Block, goal: ProbeGoal) -> Option<Type> {
         self.scopes.push(HashMap::new());
         let mut result = None;
         for stmt in &block.statements {
-            result = match stmt {
-                Stmt::Return(Some(value)) => self.probe_value(value),
-                Stmt::Return(None) => Some(Type::Unit),
-                Stmt::Bind {
-                    name, ty, value, ..
-                } => {
-                    let ty = ty
-                        .as_ref()
-                        .and_then(|ty| self.compiler.annotation(ty, &self.generics, origin()).ok())
-                        .or_else(|| self.probe_value(value));
-                    if let Some(ty) = ty {
-                        self.probe_bind(name, ty);
-                    }
-                    None
+            if goal != ProbeGoal::Yield {
+                result = self.probe_statement_return(stmt);
+                if result.is_some() {
+                    break;
                 }
-                Stmt::If { branches, fallback } => branches
-                    .iter()
-                    .find_map(|(_, b)| self.probe_block(b, false))
-                    .or_else(|| fallback.as_ref().and_then(|b| self.probe_block(b, false))),
-                Stmt::Loop { header, body } => {
-                    self.scopes.push(HashMap::new());
-                    if let LoopHeader::Each { name, iterable, .. } = header
-                        && let Some(Type::CellArray(element, _)) = self.probe_leaf(iterable)
-                    {
-                        self.probe_bind(name, source_type(&element));
-                    }
-                    let ty = self.probe_block(body, false);
-                    self.scopes.pop();
-                    ty
+            }
+            if let Stmt::Bind {
+                name, ty, value, ..
+            } = stmt
+            {
+                let ty = ty
+                    .as_ref()
+                    .and_then(|ty| self.compiler.annotation(ty, &self.generics, origin()).ok())
+                    .or_else(|| self.probe_value(value));
+                if let Some(ty) = ty {
+                    self.probe_bind(name, ty);
                 }
-                Stmt::Expr(value) => self.probe_effect(value),
-                _ => None,
-            };
-            if result.is_some() {
-                break;
             }
         }
-        if result.is_none() && use_tail {
-            result = match &block.tail {
-                Some(value) => self.probe_value(value),
-                None if !has_value_return(block) => Some(Type::Unit),
-                None => None,
-            };
+        if result.is_none() {
+            if let Some(tail) = &block.tail {
+                if goal != ProbeGoal::Yield {
+                    result = self.probe_effect(tail);
+                }
+                if goal != ProbeGoal::ExplicitReturn && result.is_none() {
+                    result = self.probe_value(tail);
+                }
+            } else if goal != ProbeGoal::ExplicitReturn && !has_explicit_return(block) {
+                result = Some(Type::Unit);
+            }
         }
         self.scopes.pop();
         result
     }
 
-    fn probe_effect(&mut self, value: &Expr) -> Option<Type> {
-        match &value.kind {
-            ExprKind::Block(block) => self.probe_block(block, false),
-            ExprKind::Match { value, cases } => self.probe_cases(value, cases, false),
-            _ => None,
+    fn probe_statement_return(&mut self, stmt: &Stmt) -> Option<Type> {
+        match stmt {
+            Stmt::Return(Some(value)) => {
+                self.probe_effect(value).or_else(|| self.probe_value(value))
+            }
+            Stmt::Return(None) => Some(Type::Unit),
+            Stmt::Bind { value, .. } | Stmt::Expr(value) => self.probe_effect(value),
+            Stmt::Assign { target, value, .. } => self
+                .probe_effect(target)
+                .or_else(|| self.probe_effect(value)),
+            Stmt::If { branches, fallback } => branches
+                .iter()
+                .find_map(|(c, b)| {
+                    self.probe_effect(c)
+                        .or_else(|| self.probe_block(b, ProbeGoal::ExplicitReturn))
+                })
+                .or_else(|| {
+                    fallback
+                        .as_ref()
+                        .and_then(|b| self.probe_block(b, ProbeGoal::ExplicitReturn))
+                }),
+            Stmt::Loop { header, body } => {
+                if let Some(ty) = loop_input(header).and_then(|e| self.probe_effect(e)) {
+                    return Some(ty);
+                }
+                self.scopes.push(HashMap::new());
+                if let LoopHeader::Each { name, iterable, .. } = header
+                    && let Some(Type::CellArray(element, _)) = self.probe_leaf(iterable)
+                {
+                    self.probe_bind(name, source_type(&element));
+                }
+                let ty = self.probe_block(body, ProbeGoal::ExplicitReturn);
+                self.scopes.pop();
+                ty
+            }
+            Stmt::Break | Stmt::Continue => None,
         }
+    }
+
+    fn probe_effect(&mut self, value: &Expr) -> Option<Type> {
+        find_operand(value, |e| self.probe_effect(e)).or_else(|| match &value.kind {
+            ExprKind::Block(block) => self.probe_block(block, ProbeGoal::ExplicitReturn),
+            ExprKind::If { yes, no, .. } => self
+                .probe_block(yes, ProbeGoal::ExplicitReturn)
+                .or_else(|| self.probe_block(no, ProbeGoal::ExplicitReturn)),
+            ExprKind::Match { value, cases }
+                if cases.iter().any(|case| contains_return(&case.body)) =>
+            {
+                self.probe_cases(value, cases, false)
+            }
+            _ => None,
+        })
     }
 
     fn probe_cases(
@@ -189,9 +271,9 @@ impl Checker<'_, '_> {
         }
         match &value.kind {
             ExprKind::If { yes, no, .. } => self
-                .probe_block(yes, true)
-                .or_else(|| self.probe_block(no, true)),
-            ExprKind::Block(block) => self.probe_block(block, true),
+                .probe_block(yes, ProbeGoal::Yield)
+                .or_else(|| self.probe_block(no, ProbeGoal::Yield)),
+            ExprKind::Block(block) => self.probe_block(block, ProbeGoal::Yield),
             ExprKind::Match { value, cases } => self.probe_cases(value, cases, true),
             ExprKind::Binary { op, left, right } if binary_op(*op).arithmetic() => {
                 self.probe_value(left).or_else(|| self.probe_value(right))

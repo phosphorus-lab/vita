@@ -576,7 +576,9 @@ impl Checker<'_> {
             | ExpressionKind::Unit
             | ExpressionKind::IncrementProven(_)
             | ExpressionKind::Move(_) => {}
-            ExpressionKind::ReleaseCells { .. }
+            ExpressionKind::Primitive { .. }
+            | ExpressionKind::CTextCall { .. }
+            | ExpressionKind::ReleaseCells { .. }
             | ExpressionKind::CellRecordNew(_)
             | ExpressionKind::CellRecordField { .. }
             | ExpressionKind::CellMethodCall { .. }

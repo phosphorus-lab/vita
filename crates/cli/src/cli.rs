@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::process::ExitCode;
-use vita::driver::{self, Frontend};
+use vita::driver;
 
 const HELP: &str = "Usage: vitac [options] <file.vita>
 
@@ -9,18 +9,23 @@ Compile a Vita program for x86-64 GNU/Linux.
 Options:
   -o <file>       Write output to <file>.
   -c              Emit an object file (.o).
+  -c --lib        Emit a library planet object without main.
   -S              Emit an assembly file (.s).
   -O0, -O1, -O2, -O3, -Os
                   Set the native optimization level (default: -O2).
+  --incremental <dir>  Cache and link one object per planet in the build directory.
+  --native-source <file>  Include a C companion in an incremental build.
   --no-proofs     Disable verified Vita optimizations.
+  --c-lib <path>  Link a trusted C buffer shared library into an executable.
   -h, --help      Display this help.
   --version       Display the compiler version.
 
 The default output is an executable named after the source in the current directory.
 
 Additional commands:
-  vitac run <file> [--fuel <steps>]  Interpret a program.
-  vitac check <file>                 Type-check a program.
+  vitac run <file> [--fuel <steps>] [--c-lib <path>] [-- <args>...]
+                                     Interpret a program, optionally loading a trusted C library.
+  vitac check <file> [--lib]         Type-check a program or library.
   vitac lex '<source>'               Print tokens.
   vitac ir <file>                    Print Checked IR.
   vitac emit-llvm <file> [-o <file>] Emit LLVM IR.
@@ -89,7 +94,7 @@ fn tokens(source: &str) -> ExitCode {
 }
 
 fn execute(args: &[String]) -> ExitCode {
-    match driver::execute(args, Frontend::Redesign) {
+    match driver::execute_hosted_cli(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, message)) => {
             eprintln!("{message}");
@@ -108,9 +113,18 @@ fn build_args(args: &[String]) -> Result<Vec<String>, String> {
     while let Some(arg) = args.next() {
         if !positional && arg == "--" {
             positional = true;
-        } else if !positional && arg == "-o" {
+        } else if !positional
+            && matches!(
+                arg.as_str(),
+                "-o" | "--c-lib" | "--incremental" | "--native-source"
+            )
+        {
             flags.push(arg.clone());
-            flags.push(args.next().ok_or("missing output path after -o")?.clone());
+            flags.push(
+                args.next()
+                    .ok_or_else(|| format!("missing path after {arg}"))?
+                    .clone(),
+            );
         } else if !positional && arg.starts_with('-') {
             flags.push(arg.clone());
         } else if source.replace(arg.clone()).is_some() {

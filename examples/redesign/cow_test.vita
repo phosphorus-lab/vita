@@ -1,6 +1,6 @@
 #stdlib::io;
 
-fn modify($i32[] values) -> i32[] {
+fn modify(values: i32[]) -> i32[] {
     values[0] += 100;
     values
 }

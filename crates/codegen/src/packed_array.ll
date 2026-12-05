@@ -246,16 +246,3 @@ advance:
 done:
   ret ptr %copy
 }
-
-
-define internal ptr @__vita_cell_update_i32_path(ptr %cell, i128 %value) {
-entry:
-  %missing = icmp eq ptr %cell, null
-  br i1 %missing, label %create, label %update
-create:
-  %new = call ptr @__vita_cell_new(i128 %value, i1 false)
-  ret ptr %new
-update:
-  %updated = call ptr @__vita_cell_update(ptr %cell, i1 false, i128 %value)
-  ret ptr %updated
-}
