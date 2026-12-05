@@ -96,11 +96,13 @@ The example prints `20`, `25` and `65` on separate lines. It passes an array to 
 | Modules | Single and grouped imports, module-local functions and exported `@fn` functions/methods. `#a::b;` resolves `a/b.vita` relative to the importing file. `#stdlib::io;` exposes `io::write`, `io::writeln`, `io::read` and `io::readln`. Duplicate bindings, private access and import cycles receive diagnostics. |
 | Storage | Last-use analysis releases owning locals on control-flow paths. Closures and returned values extend the lifetime of captured storage. Native text literals use frame storage when proven local and managed storage when they may escape. Eligible scalar-only entry functions can eliminate cell allocation under the independently checked `scalar-locals/v1` rule. Use `--no-proofs` to emit or build the baseline. |
 
-The hosted redesign target is x86-64 GNU/Linux. Building the compiler uses a C compiler and archiver for the interpreter’s binary128 operations and host stack query. Native builds use Clang, and native tests also use LLVM `opt`. Building is offline and requires no third-party Rust crates.
+The hosted redesign target is x86-64 GNU/Linux. Cargo uses Clang and an archiver to compile the interpreter’s hosted runtime objects. Native builds use Clang, and native tests also use LLVM `opt`. Building is offline and requires no third-party Rust crates.
 
 Floating-point remainder and user-defined resource cleanup are outside this implementation. A generic enum constructor needs enough context to determine every type parameter. Compiler nesting and specialization limits produce diagnostics. Logical indexing and slicing work on noncontiguous storage. Source syntax for a general logical pointer remains open in the language draft. The [implementation plan](docs/redesign-implementation.md) tracks the design milestones.
 
 ### Hosted standard library
+
+The [runtime](runtime/) ships with the compiler. Three private library planets implement its managed services. [core](runtime/core/) handles bytes and strings, [host](runtime/host/) handles the environment, networking, random bytes and clocks, and [concurrency](runtime/concurrency/) handles threads and synchronization. Each has a `venus.toml` and a `src/lib.vita`. From the workspace root, `venus build runtime_host` builds the host library. Running `venus check` or `venus build` inside its directory uses the same workspace and target directory. The [bootstrap functions](runtime/bootstrap/) use a scalar, by-value subset of Vita so that allocating and releasing cells and text can run before managed storage exists. Cargo compiles these functions while building the compiler, including on a fresh checkout. Their typed, allowlisted ABI operations lower to LLVM instructions or calls to the x86-64 GNU/Linux libraries. Both the interpreter and native backend use the Vita implementation for gathering a contiguous FFI buffer and writing changed elements back. Application programs cannot import the private runtime or access its address operations.
 
 The [standard library](planets/) is a collection of Venus library planets. Each standard planet declares `namespace = "stdlib"` under `[project]` in its own `venus.toml` and has a `src/lib.vita` entry. For example, `#stdlib::math;` loads [the math planet](planets/math/src/lib.vita), and `math::gcd(48, 18)` returns 6. Standard planets declare dependencies such as `string = { workspace = true }` under `[dependencies]`. Venus gets their paths from the root `[workspace.members]`, including when invoked inside a member. Run `venus build` inside a planet to compile its object. To add a standard module, create a library planet at `planets/<name>/` using this layout and list it in the root `venus.toml`.
 
@@ -121,7 +123,7 @@ fn main() {
 | --- | --- |
 | `bytes` | Construct binary buffers from UTF-8, hex, byte values or a zero-filled length. Slice and concatenate buffers. Read and replace unsigned 8-, 16-, 32- and 64-bit words with checked offsets and explicit endianness for multi-byte values. Writes return a new buffer. |
 | `collections` | Construct persistent lists with `list`, `list_prepend`, `list_first`, `list_rest`, `list_reverse` and `list_len`. Stack and queue operations include push, pop, peek and length. Hash maps and sets support lookup, insertion, removal and length. |
-| `encoding` | Encode and decode UTF-8, hex and Base64. Decoders return a `Result` for invalid input. |
+| `encoding` | Encode and decode UTF-8, hex and Base64. The Base64 codec uses the standard alphabet and checks padding and unused bits. Decoders return a `Result` for invalid input. |
 | `env` | Read with `get`, test with `has`, or modify the process environment with `set` and `unset`. `get` distinguishes a missing variable from an empty value. |
 | `ffi` | Call C adapters through `text`, `read_buffer` and `write_buffer`. Check a callback identifier with `valid_symbol(name)`. The `c` module names remain available. |
 | `file` | Read UTF-8 files with `read`, create a new file with `create`, or atomically create or replace contents with `write`. Inspect paths with `exists`, `is_file`, `is_dir`, `cwd`, and `absolute`. Create, rename, publish, lock and remove paths using the [file module](planets/file/src/lib.vita). |
@@ -135,7 +137,7 @@ fn main() {
 | `string` | Split around the first delimiter with `before` and `after`, test or remove prefixes and suffixes, replace literal matches, and scan or slice using UTF-8 byte offsets. |
 | `sync` | Create `i64` atomics, mutex-protected integers and bounded FIFO channels. Use `close(handle)` to invalidate the handle. |
 | `thread` | Query the online processor count with `available()`. Use `parallel(worker, first, second)` to run the same worker on two integers and receive the two results. |
-| `time` | Read wall-clock or monotonic time in nanoseconds, convert integer durations with `seconds` and `milliseconds`, sleep with `sleep_ns`, and format Unix seconds in UTC with `utc`. |
+| `time` | Read an `i64` nanosecond count with `now_ns()` (Unix epoch) or `monotonic_ns()` (elapsed-time measurements), convert integer durations with `seconds` and `milliseconds`, sleep with `sleep_ns`, and format Unix seconds in UTC with `utc`. |
 
 Hash maps and sets use 16 buckets with collision chains and accept a caller-supplied hash from the key type to `usize`. Keys must support equality, and equal keys must hash consistently. Stored keys are copied. `hash_map(key_type, value_type, hash)` creates an empty map using the two arrays to infer key and value types. `set(items, hash)` inserts the supplied items. Stack, queue, map and set updates are visible through aliases. Empty stack or queue reads and missing map keys return an error. Lists keep their structure when prepended to, and can still share element cells under Vita's shared-binding rules.
 
@@ -151,13 +153,13 @@ The synchronization constructors `atomic(initial)`, `mutex(initial)` and `channe
 
 ### Shipping prebuilt standard library objects
 
-From the Vita root, run `venus build` then `cargo build --offline`. The root [Venus manifest](venus.toml) selects the library planets and sets `[build] target_dir = "target/venus"`. Venus writes each native object and its compilation receipt under `target/venus/debug/` and publishes the list of completed libraries in `build/.venus/objects-debug`. Use `venus build --release` for optimized library objects. On a fresh checkout, first build a bootstrap `vitac` with `cargo build --offline -p vita-cli`. If Venus is in a sibling checkout, use `../venus/venus` for the Venus command.
+From the Vita root, run `venus build` then `cargo build --offline`. The root [Venus manifest](venus.toml) selects the library planets and sets `[build] target_dir = "target/venus"`. Venus writes each native object and its compilation receipt under `target/venus/debug/` and publishes the list of completed libraries in `target/venus/debug/objects.list`. Use `venus build --release` for optimized library objects. On a fresh checkout, first build a bootstrap `vitac` with `cargo build --offline -p vita-cli`. If Venus is in a sibling checkout, use `../venus/venus` for the Venus command.
 
 Cargo bundles the listed x86-64 GNU/Linux objects as data in `vitac`. When building a Vita executable, the compiler checks the program and compares each standard planet's generated LLVM IR with its receipt. A matching object goes directly to the native linker. A changed module or generic specialization gets compiled normally. If both library profiles were packaged, the compiler prefers the requested optimization level. Otherwise the precompiled library retains its own build profile. The compiler can also bootstrap and compile from source when no objects have been published.
 
 ### Venus projects
 
-Venus manages Vita project targets and local library dependencies. `venus add ../geometry` makes an exported function from the library available through `#geometry;`. Run `venus check` after checking out a project or editing its dependencies. A workspace stores each listed planet's direct imports under `build/.venus/members/<member-path>/imports` at the root. Both `vitac` and `vita-lsp` look up the importing file's project there. Standalone projects use `build/.venus/imports`, which also serves as a fallback for older member builds. A local module with the same name as a dependency produces a diagnostic. Existing `.venus/imports` files remain readable when the build map is absent. Library-only source files can be checked with `vitac check lib.vita --lib` and compiled to a relocatable object with `vitac -c --lib lib.vita -o library.o`.
+Venus manages Vita project targets and local library dependencies. `venus add ../geometry` makes an exported function from the library available through `#geometry;`. Run `venus check` after checking out a project or editing its dependencies. A workspace stores each listed planet's direct imports under `<target_dir>/members/<member-path>/imports.map` using the workspace root’s target directory. Both `vitac` and `vita-lsp` look up the importing file's project there. Standalone projects use `<target_dir>/imports.map`. The default target directory is `build`. Maps under earlier `.venus/` layouts remain readable until Venus publishes a current map. A local module with the same name as a dependency produces a diagnostic. Library-only source files can be checked with `vitac check lib.vita --lib` and compiled to a relocatable object with `vitac -c --lib lib.vita -o library.o`.
 
 Venus invokes `vitac build <entry> --incremental <cache-dir> -o <target>`. This mode generates one native object per planet with instantiated functions and links those objects. Venus keeps the cache under `build/incremental/<profile>/`. After a source change the compiler rechecks the program and reuses objects whose generated LLVM IR and native toolchain inputs still match. Unchanged builds resolve the source imports, skip lowering and code generation, and reuse the linked output. A library object contains concrete functions emitted for that build. Consumers still need the Vita sources for type checking and generic specialization.
 
@@ -171,8 +173,8 @@ Primitive functions are available without an import. Use a type name to construc
 | `u32`, `u64`, `usize` | `T::parse(text)`, `n.min(other)`, `n.max(other)` |
 | `f32`, `f64`, `f128` | `T::parse(text)`, `x.abs()`, `x.sqrt()`, `x.is_nan()`, `x.is_finite()` |
 | `bool` | `bool::parse(text)` accepts `"true"` and `"false"` |
-| `char` | `c.is_whitespace()` tests Unicode whitespace. `c.is_ascii_digit()` tests `'0'` through `'9'`. |
-| `str` | `str::format(literal)`, `s.trim()`, `s.contains(text)`, `s.byte_len()`, `s.char_count()` |
+| `char` | `c.is_whitespace()` tests Unicode whitespace. `c.is_ascii_digit()` tests `'0'` through `'9'`. `char::from_ascii(value: usize)` accepts 0 through 127 and fails outside that range. `char::from_scalar(value: usize)` constructs a character from a Unicode scalar value and fails on surrogate code points or values above U+10FFFF. |
+| `str` | `str::format(literal)`, `s.trim()`, `s.contains(text)`, `s.byte_len()`, `s.char_count()`. `s.byte_at(index: usize)` returns one UTF-8 byte as a `usize` from 0 through 255 and fails if the index is out of bounds. `str::slice(text, from, to)` copies a checked half-open byte range with UTF-8 boundaries. `s.check_offset(offset: usize)` returns the original offset if it is at most the byte length and fails otherwise. |
 
 `T::parse` returns `Result<T, str>`. Numeric parsing consumes the entire decimal string. Floats accept a decimal point and a signed exponent. An invalid spelling or overflow yields `Err("invalid input")`. Use `trim()` to remove surrounding Unicode whitespace before parsing input. Integer `abs()` on the minimum signed value raises the usual overflow error.
 
@@ -423,8 +425,8 @@ These tests do not prove LLVM, the interpreter, or the compiler correct. Backend
 
 ## Code map and next milestone
 
-- `src/syntax.rs`: tokenization, syntax limits, and source AST.
-- `src/check.rs`: signatures, contextual types, scopes, restricted borrows, recursion rejection, and Checked IR construction.
+- `crates/foundation/src/syntax.rs`: tokenization, syntax limits, and source AST.
+- `crates/foundation/src/check.rs`: signatures, contextual types, scopes, restricted borrows, recursion rejection, and Checked IR construction.
 - `crates/vita/src/ir.rs` contains target-aware types and semantic operations shared by both frontends.
 - `src/interpreter.rs`: reference execution and explicit checked failures.
 - `crates/codegen/src/lib.rs` lowers Checked IR to LLVM, including failure branches and the hosted entry wrapper.
