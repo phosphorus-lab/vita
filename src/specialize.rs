@@ -398,7 +398,9 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
             map_block(else_block, visit);
             map_expression(else_value, visit);
         }
-        ExpressionKind::Primitive { args: values, .. }
+        ExpressionKind::Parallel { args: values, .. }
+        | ExpressionKind::Primitive { args: values, .. }
+        | ExpressionKind::Storage { args: values, .. }
         | ExpressionKind::CellRecordNew(values)
         | ExpressionKind::CellArrayNew(values)
         | ExpressionKind::Array(values)

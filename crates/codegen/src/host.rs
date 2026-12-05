@@ -61,17 +61,29 @@ pub(super) fn uses_arguments(symbols: &[String]) -> bool {
 }
 
 // Host callbacks may run in separate planet objects while operating on one process.
-const SHARED_GLOBALS: [(&str, &str, &str); 4] = [
+const SHARED_GLOBALS: [(&str, &str, &str); 6] = [
+    ("__vita_sync_registry", "ptr", "null"),
+    ("__vita_net_sockets", "ptr", "null"),
     ("__vita_host_argc", "i32", "0"),
     ("__vita_host_argv", "ptr", "null"),
     ("__vita_host_retained", "ptr", "null"),
     ("__vita_std_lock_directory.locked", "i1", "false"),
 ];
 
-pub(super) fn emit(output: &mut String, callbacks: &[String], split_entry: Option<bool>) {
+pub(super) fn emit(
+    output: &mut String,
+    callbacks: &[String],
+    threads: bool,
+    split_entry: Option<bool>,
+) {
     if split_entry == Some(true) {
         for (symbol, ty, initial) in SHARED_GLOBALS {
-            output.push_str(&format!("@{symbol} = hidden global {ty} {initial}\n"));
+            let tls = if matches!(symbol, "__vita_host_retained" | "__vita_sync_registry") {
+                "thread_local "
+            } else {
+                ""
+            };
+            output.push_str(&format!("@{symbol} = hidden {tls}global {ty} {initial}\n"));
         }
     }
     let mut needed: Vec<&str> = callbacks
@@ -79,6 +91,9 @@ pub(super) fn emit(output: &mut String, callbacks: &[String], split_entry: Optio
         .map(String::as_str)
         .filter(|symbol| provides(symbol))
         .collect();
+    if threads {
+        needed.push("__vita_parallel_pair");
+    }
     if needed.is_empty() {
         return;
     }
@@ -121,8 +136,16 @@ pub(super) fn emit(output: &mut String, callbacks: &[String], split_entry: Optio
                     .find(|(name, _, _)| *name == entry.symbol)
             {
                 if !has_entry {
+                    let tls = if matches!(
+                        entry.symbol,
+                        "__vita_host_retained" | "__vita_sync_registry"
+                    ) {
+                        "thread_local "
+                    } else {
+                        ""
+                    };
                     output.push_str(&format!(
-                        "@{} = external hidden global {ty}\n",
+                        "@{} = external hidden {tls}global {ty}\n",
                         entry.symbol
                     ));
                 }

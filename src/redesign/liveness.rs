@@ -388,7 +388,9 @@ impl Pass<'_> {
             }
             ExpressionKind::CellArrayNew(elements)
             | ExpressionKind::CellRecordNew(elements)
+            | ExpressionKind::Parallel { args: elements, .. }
             | ExpressionKind::Primitive { args: elements, .. }
+            | ExpressionKind::Storage { args: elements, .. }
             | ExpressionKind::Variant {
                 values: elements, ..
             }

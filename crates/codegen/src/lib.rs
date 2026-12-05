@@ -10,7 +10,7 @@ use std::fmt::Write;
 use vita_core::diagnostic::{FailureKind, Span};
 use vita_core::ir::{
     Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Program,
-    ReceiverCallee, Scalar, Statement, Type,
+    ReceiverCallee, Scalar, Statement, StorageOp, Type,
 };
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -375,6 +375,12 @@ fn emit_module(
         }
     }
     buffer::emit_runtime(&mut output, &globals.buffer_layouts);
+    if globals.storage {
+        output.push_str(include_str!("storage.ll"));
+    }
+    if globals.threads {
+        output.push_str(include_str!("thread.ll"));
+    }
     if globals.map_cycle_check {
         output.push_str(include_str!("row_cycle.ll"));
     }
@@ -416,6 +422,7 @@ fn emit_module(
     host::emit(
         &mut output,
         &globals.c_text_symbols,
+        globals.threads,
         unit.map(|_| has_entry),
     );
     if let Some((owner, owners)) = unit {
@@ -492,7 +499,9 @@ fn may_replace_map(expression: &Expression) -> bool {
         | CellRecordNew(values)
         | Array(values)
         | Construct(values)
+        | Parallel { args: values, .. }
         | Primitive { args: values, .. }
+        | Storage { args: values, .. }
         | Variant { values, .. } => values.iter().any(may_replace_map),
         CellArrayIndex {
             array: left,
@@ -586,6 +595,7 @@ fn ty(ty: &Type) -> String {
 
 #[derive(Default)]
 struct Globals {
+    threads: bool,
     read_input: bool,
     primitive_runtime: bool,
     primitive_parse: bool,
@@ -605,6 +615,7 @@ struct Globals {
     cells: bool,
     cell_arrays: bool,
     map_cycle_check: bool,
+    storage: bool,
     function_references: BTreeSet<usize>,
 }
 
@@ -2048,6 +2059,38 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         Some(leases)
     }
 
+    fn storage(&mut self, op: StorageOp, args: &[Expression]) -> Option<String> {
+        let depth = self.temporaries.len();
+        let mut operands = Vec::with_capacity(args.len());
+        for argument in args {
+            let value = self.expression(argument)?;
+            let pointer = self.cell_pointer(&value);
+            self.track_reference(&pointer, &argument.ty);
+            operands.push(pointer);
+        }
+        let first = &operands[0];
+        let value = match op {
+            StorageOp::Same => self.value(format!("icmp eq ptr {first}, {}", operands[1])),
+            StorageOp::Copy | StorageOp::Clone => {
+                self.globals.storage = true;
+                self.globals.cell_arrays = true;
+                let operation = if !is_cell_map(&args[0].ty) {
+                    "copy_cell"
+                } else if op == StorageOp::Clone {
+                    "clone_map"
+                } else {
+                    "copy_map"
+                };
+                let pointer =
+                    self.value(format!("call ptr @__vita_storage_{operation}(ptr {first})"));
+                self.wrap_cell(&pointer)
+            }
+        };
+        self.release_temporaries(depth);
+        self.temporaries.truncate(depth);
+        Some(value)
+    }
+
     fn release_leases(&mut self, leases: Vec<(String, &Type)>) {
         for (pointer, layout) in leases.into_iter().rev() {
             self.release_reference(&pointer, layout);
@@ -2140,6 +2183,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     // A missing result means the emitted path already ended in a terminator.
     fn expression(&mut self, expression: &Expression) -> Option<String> {
+        // A different planet can return a temporary cell to a caller with no cell locals.
+        self.globals.cells |= matches!(expression.ty, Type::Cell(_));
+        self.globals.cell_arrays |= is_cell_map(&expression.ty);
         let depth = self.temporaries.len();
         let result = self.expression_inner(expression);
         self.temporaries.truncate(depth);
@@ -2148,6 +2194,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     fn expression_inner(&mut self, expression: &Expression) -> Option<String> {
         let result = match &expression.kind {
+            ExpressionKind::Storage { op, args } => self.storage(*op, args)?,
             ExpressionKind::Primitive { op, args } => self.primitive(*op, args, expression)?,
             ExpressionKind::Integer(value) => value.to_string(),
             ExpressionKind::Text(value) => self.text_literal(value),
@@ -2709,6 +2756,17 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.release_leases(leases);
                 self.line(format!("call void @__vita_array_release(ptr {original})"));
                 result
+            }
+            ExpressionKind::Parallel { function, args } => {
+                self.globals.threads = true;
+                self.globals.cell_arrays = true;
+                let worker = self.function_reference(*function);
+                let first = self.expression(&args[0])?;
+                let second = self.expression(&args[1])?;
+                let result = self.value(format!(
+                    "call ptr @__vita_thread_pair(ptr {worker}, i64 {first}, i64 {second})"
+                ));
+                self.wrap_cell(&result)
             }
             ExpressionKind::Call {
                 function,

@@ -137,7 +137,9 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
             remap_block(else_block, remap);
             remap_expression(else_value, remap);
         }
-        ExpressionKind::Primitive { args: values, .. }
+        ExpressionKind::Parallel { args: values, .. }
+        | ExpressionKind::Primitive { args: values, .. }
+        | ExpressionKind::Storage { args: values, .. }
         | ExpressionKind::CellRecordNew(values)
         | ExpressionKind::CellArrayNew(values)
         | ExpressionKind::Array(values)

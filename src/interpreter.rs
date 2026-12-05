@@ -13,6 +13,8 @@ mod c_buffer;
 mod host_cli;
 mod host_text;
 mod primitives;
+mod storage;
+mod threads;
 pub use c_buffer::CBufferLibrary;
 pub(crate) use host_cli::Host as CliHost;
 
@@ -264,6 +266,7 @@ pub(crate) fn execute_with_callbacks(
     let mut interpreter = Interpreter {
         program,
         fuel,
+        worker_fuel: None,
         input,
         output,
         observations: None,
@@ -310,6 +313,7 @@ pub fn observe(program: &Program, fuel: u64) -> (Result<Value, RuntimeError>, St
     let mut interpreter = Interpreter {
         program,
         fuel,
+        worker_fuel: None,
         input: &mut input,
         output: &mut print,
         observations: Some(Trace::default()),
@@ -343,6 +347,7 @@ impl From<RuntimeError> for EvalExit {
 }
 
 struct Interpreter<'program, 'io> {
+    worker_fuel: Option<&'io std::sync::atomic::AtomicU64>,
     program: &'program Program,
     fuel: u64,
     input: &'io mut dyn BufRead,
@@ -396,10 +401,16 @@ impl Interpreter<'_, '_> {
     fn tick(&mut self, span: Span) -> Result<(), RuntimeError> {
         self.last_span = span;
         self.stack.check(span)?;
-        self.fuel = self
-            .fuel
-            .checked_sub(1)
-            .ok_or(RuntimeError::FuelExhausted(span))?;
+        if let Some(fuel) = self.worker_fuel {
+            use std::sync::atomic::Ordering::Relaxed;
+            fuel.try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .map_err(|_| RuntimeError::FuelExhausted(span))?;
+        } else {
+            self.fuel = self
+                .fuel
+                .checked_sub(1)
+                .ok_or(RuntimeError::FuelExhausted(span))?;
+        }
         Ok(())
     }
 
@@ -921,6 +932,13 @@ impl Interpreter<'_, '_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 primitives::evaluate(*op, args, &values, span)?
             }
+            ExpressionKind::Storage { op, args } => {
+                let operands = args
+                    .iter()
+                    .map(|argument| self.expression(argument, locals))
+                    .collect::<Result<Vec<_>, _>>()?;
+                storage::evaluate(*op, &operands)
+            }
             ExpressionKind::Boolean(value) => Value::Boolean(*value),
             ExpressionKind::Unit => Value::Unit,
             ExpressionKind::Local(local) => locals[*local]
@@ -1251,6 +1269,11 @@ impl Interpreter<'_, '_> {
                     }
                 }
                 result
+            }
+            ExpressionKind::Parallel { function, args } => {
+                let first = self.expression(&args[0], locals)?.integer();
+                let second = self.expression(&args[1], locals)?.integer();
+                self.parallel(*function, first, second, span)?
             }
             ExpressionKind::Call {
                 function,

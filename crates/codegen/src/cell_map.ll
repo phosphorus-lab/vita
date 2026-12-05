@@ -1,6 +1,6 @@
 ; A map owns a persistent tree of slot chunks. Branches reuse unchanged subtrees.
 %vita.map = type { i64, i64, ptr }
-%vita.empty.map = type { %vita.map, [0 x i64] }
+%vita.empty.map = type { %vita.map, i64, [0 x i64] }
 %vita.node = type { i64, i64, ptr, ptr, [0 x { ptr, i1 }] }
 
 define internal ptr @__vita_map_alloc(i64 %bytes) {
@@ -65,13 +65,13 @@ entry:
 define internal ptr @__vita_array_new(i64 %length) {
 entry:
   %empty = icmp eq i64 %length, 0
-  br i1 %empty, label %wrap, label %create
+  br i1 %empty, label %make.empty, label %create
+make.empty:
+  %empty.map = call ptr @__vita_empty_array_new(i64 0)
+  ret ptr %empty.map
 create:
   %root = call ptr @__vita_node_new(i64 %length)
-  br label %wrap
-wrap:
-  %node = phi ptr [ null, %entry ], [ %root, %create ]
-  %map = call ptr @__vita_map_wrap(i64 %length, ptr %node)
+  %map = call ptr @__vita_map_wrap(i64 %length, ptr %root)
   ret ptr %map
 }
 
@@ -79,18 +79,20 @@ wrap:
 define internal ptr @__vita_empty_array_new(i64 %trailing.rank) {
 entry:
   %extra = mul i64 %trailing.rank, 8
-  %size = add i64 %extra, 24
+  %size = add i64 %extra, 32
   %map = call ptr @__vita_map_alloc(i64 %size)
   %size.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 1
   %root.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
   store i64 0, ptr %size.slot
   store ptr null, ptr %root.slot
+  %rank = getelementptr inbounds %vita.empty.map, ptr %map, i32 0, i32 1
+  store i64 %trailing.rank, ptr %rank
   ret ptr %map
 }
 
 define internal ptr @__vita_empty_extent_at(ptr %map, i64 %index) {
 entry:
-  %slot = getelementptr inbounds %vita.empty.map, ptr %map, i32 0, i32 1, i64 %index
+  %slot = getelementptr inbounds %vita.empty.map, ptr %map, i32 0, i32 2, i64 %index
   ret ptr %slot
 }
 

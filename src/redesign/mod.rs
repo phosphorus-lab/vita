@@ -8,6 +8,8 @@ mod primitives;
 mod records;
 mod returns;
 mod scalars;
+mod storage;
+mod threads;
 
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{self, Binary, Expression, ExpressionKind as IrExpr, Scalar, Statement, Type};
@@ -128,6 +130,7 @@ fn lower_inner(
         instances: Vec::new(),
         active_calls: Vec::new(),
         return_probe: None,
+        workers: Vec::new(),
         lowering_depth: 0,
         entry,
         locations: SourceLocations::from(source),
@@ -158,6 +161,7 @@ fn lower_inner(
         compiler.ensure(index, parameters, HashMap::new(), None, origin())?;
     }
     compiler.check_recursive_signatures()?;
+    compiler.check_workers()?;
     if let Some(keys) = keys {
         keys.extend(compiler.instances.iter().map(|instance| {
             let declaration = &functions[instance.declaration].name;
@@ -185,6 +189,7 @@ const MAX_CALL_DEPTH: usize = 20;
 const MAX_LOWERING_DEPTH: usize = 32;
 
 struct Instance {
+    worker_effect: Option<String>,
     call_depth: usize,
     callees: Vec<(usize, Span)>,
     declaration: usize,
@@ -203,6 +208,7 @@ struct Compiler<'a> {
     instances: Vec<Instance>,
     active_calls: Vec<usize>,
     return_probe: Option<returns::Probe>,
+    workers: Vec<(usize, Span)>,
     lowering_depth: usize,
     entry: usize,
     locations: SourceLocations,
@@ -298,6 +304,7 @@ impl Compiler<'_> {
         }
         let index = self.instances.len();
         self.instances.push(Instance {
+            worker_effect: None,
             call_depth: 1,
             callees: Vec::new(),
             call_context: expected.cloned(),
@@ -716,10 +723,17 @@ impl<'a, 'b> Checker<'a, 'b> {
                 ));
             }
         };
+        self.worker_effect("console output");
         Ok(Some(Statement::Print { value, newline }))
     }
 
-    fn read_input(&self, args: &[Expr], line: bool, span: Span) -> Result<Expression, Diagnostic> {
+    fn read_input(
+        &mut self,
+        args: &[Expr],
+        line: bool,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        self.worker_effect("console input");
         let function = if line { "readln" } else { "read" };
         if !args.is_empty() {
             return Err(Diagnostic::new(
@@ -1542,6 +1556,12 @@ impl<'a, 'b> Checker<'a, 'b> {
                 self.method(resolved, name, arguments, expected, span)
             }
             ExprKind::Name(path) => {
+                if let Some(value) = self.storage_call(path, arguments, span)? {
+                    return Ok(value);
+                }
+                if path == &["stdlib::thread::parallel"] {
+                    return self.parallel(arguments, span);
+                }
                 if let Some(value) = self.primitive_call(path, arguments, span)? {
                     return Ok(value);
                 }
@@ -2149,7 +2169,9 @@ fn expression_terminates(value: &Expression) -> bool {
         | IrExpr::Not(value) => expression_terminates(value),
         IrExpr::CellArrayNew(values)
         | IrExpr::CellRecordNew(values)
+        | IrExpr::Parallel { args: values, .. }
         | IrExpr::Primitive { args: values, .. }
+        | IrExpr::Storage { args: values, .. }
         | IrExpr::Call {
             arguments: values, ..
         } => values.iter().any(expression_terminates),

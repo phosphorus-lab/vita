@@ -474,8 +474,24 @@ pub enum PrimitiveOp {
     Format,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageOp {
+    Copy,
+    Clone,
+    Same,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExpressionKind {
+    /// Run the named worker on two independent scalar inputs and join both.
+    Parallel {
+        function: usize,
+        args: Vec<Expression>,
+    },
+    Storage {
+        op: StorageOp,
+        args: Vec<Expression>,
+    },
     Primitive {
         op: PrimitiveOp,
         args: Vec<Expression>,

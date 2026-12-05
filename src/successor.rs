@@ -127,7 +127,9 @@ fn children(expression: &Expression) -> Vec<&Expression> {
             children
         }
 
-        ExpressionKind::Primitive { args: values, .. }
+        ExpressionKind::Parallel { args: values, .. }
+        | ExpressionKind::Primitive { args: values, .. }
+        | ExpressionKind::Storage { args: values, .. }
         | ExpressionKind::CellRecordNew(values)
         | ExpressionKind::CellArrayNew(values)
         | ExpressionKind::Array(values)
@@ -383,7 +385,9 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
             rewrite_block(else_block, certificates, site);
             rewrite_expression(else_value, certificates, site);
         }
-        ExpressionKind::Primitive { args: values, .. }
+        ExpressionKind::Parallel { args: values, .. }
+        | ExpressionKind::Primitive { args: values, .. }
+        | ExpressionKind::Storage { args: values, .. }
         | ExpressionKind::CellRecordNew(values)
         | ExpressionKind::CellArrayNew(values)
         | ExpressionKind::Array(values)

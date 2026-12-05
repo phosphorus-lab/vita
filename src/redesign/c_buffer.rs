@@ -14,6 +14,22 @@ impl Checker<'_, '_> {
             ));
         };
         let name = c_symbol_name(name, "text", span)?;
+        if !hosted
+            || !matches!(
+                name,
+                "sync"
+                    | "before"
+                    | "after"
+                    | "starts"
+                    | "ends"
+                    | "slice"
+                    | "find_ascii"
+                    | "find_ascii_control"
+                    | "ascii_byte"
+            )
+        {
+            self.worker_effect(name);
+        }
         let value = self.scalar(argument, Some(Scalar::Str))?;
         Ok(expression(
             Type::Scalar(Scalar::Str),
@@ -41,6 +57,7 @@ impl Checker<'_, '_> {
                 "a C buffer call takes a symbol name and an array",
             ));
         };
+        self.worker_effect("C buffer callback");
         let name = c_symbol_name(name, "buffer", span)?;
         let (argument, shared) = unshare(argument);
         let (receiver, ty) = if writable && is_receiver_place(argument) {
