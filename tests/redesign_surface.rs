@@ -149,10 +149,7 @@ fn imported_instances_enforce_method_visibility() {
 
 #[test]
 fn readings_example_conforms_on_both_backends() {
-    assert_output(
-        include_str!("../examples/redesign/readings.vita"),
-        "20\n25\n65\n",
-    );
+    assert_output(include_str!("../examples/readings.vita"), "20\n25\n65\n");
 }
 
 #[test]

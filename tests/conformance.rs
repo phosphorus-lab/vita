@@ -12,8 +12,11 @@ fn result(source: &str) -> String {
 
 #[test]
 fn functions_arrays_slices_and_loops() {
-    assert_eq!(result(include_str!("../examples/sum.vita")), "100");
-    assert_eq!(result(include_str!("../examples/branches.vita")), "42");
+    assert_eq!(result(include_str!("fixtures/foundation/sum.vita")), "100");
+    assert_eq!(
+        result(include_str!("fixtures/foundation/branches.vita")),
+        "42"
+    );
 }
 
 #[test]
@@ -440,7 +443,7 @@ fn loops_and_compound_assignment() {
 
 #[test]
 fn mutable_arrays_and_exclusive_slices() {
-    assert_eq!(result(include_str!("../examples/sort.vita")), "15");
+    assert_eq!(result(include_str!("fixtures/foundation/sort.vita")), "15");
     assert_eq!(
         result(
             "fn main() -> i32 { let mut data: [i32; 3] = [1, 2, 3]; data[1] = 7; data[2] += data[1]; data[0] + data[2] }"
@@ -481,7 +484,7 @@ fn fuel_exhaustion_is_separate_from_program_failure() {
 
 #[test]
 fn checked_ir_retains_operations_and_llvm_is_deterministic() {
-    let program = vita::compile(include_str!("../examples/sum.vita")).unwrap();
+    let program = vita::compile(include_str!("fixtures/foundation/sum.vita")).unwrap();
     let checked = format!("{program:#?}");
     assert!(checked.contains("CheckedBinary"));
     assert!(checked.contains("IndexChecked"));
@@ -550,15 +553,15 @@ impl Drop for Scratch {
 ))]
 fn native_o0_and_o2_match_reference_execution() {
     let cases = [
-        include_str!("../examples/sum.vita"),
-        include_str!("../examples/branches.vita"),
-        include_str!("../examples/overflow.vita"),
+        include_str!("fixtures/foundation/sum.vita"),
+        include_str!("fixtures/foundation/branches.vita"),
+        include_str!("fixtures/foundation/overflow.vita"),
         "fn main() -> u64 { return 18446744073709551615; }",
         "fn main() -> i32 { return -7 % 3; }",
         "fn main() -> bool { return (true || (1i32 / 0 == 2)) && !(false && (1i32 / 0 == 2)); }",
         "fn main() -> bool { let data: [bool; 2] = [true, false]; return data[0] && !data[1]; }",
         "fn main() { return; }",
-        include_str!("../examples/sort.vita"),
+        include_str!("fixtures/foundation/sort.vita"),
         "fn total(data: &[i8]) -> i8 { let mut sum: i8 = 0; for index in 0..data.len() { sum += data[index]; } sum } fn main() -> i8 { let data: [i8; 3] = [100, 20, 10]; total(&data) }",
         "fn total(data: &[i32]) -> i32 { let mut sum: i32 = 0; for index in 0..data.len() { sum += data[index]; } sum } fn main() -> i32 { let data: [i32; 0] = []; total(&data) }",
         "fn total(data: &[i32]) -> i32 { let mut sum: i32 = 0; for index in 0..data.len() + 1 { sum += data[index]; } sum } fn main() -> i32 { let data: [i32; 2] = [1, 2]; total(&data) }",
@@ -572,7 +575,7 @@ fn native_o0_and_o2_match_reference_execution() {
         "fn divide(a: i32, b: i32) -> Result<i32, u8> { if b == 0 { return Err(7); } Ok(a / b) } fn compute(a: i32, b: i32) -> Result<i32, u8> { let q = divide(a, b)?; print(q); Ok(q + 1) } fn main() -> i32 { match compute(10, 2) { Ok(v) => print(v), Err(e) => print(e), } match compute(1, 0) { Ok(v) => v, Err(e) => 100, } }",
         "fn check(v: u8) -> Result<(), bool> { if v > 3 { return Err(true); } Ok(()) } fn run() -> Result<u8, bool> { check(1)?; check(9)?; Ok(1) } fn main() -> bool { match run() { Ok(_) => false, Err(flag) => flag, } }",
         "enum Op { Add(u8), Halt } fn main() -> u8 { let op = Op::Add(255); match op { Op::Add(v) => v + 1, _ => 0, } }",
-        include_str!("../examples/generic.vita"),
+        include_str!("fixtures/foundation/generic.vita"),
         "fn choose<T>(flag: bool, value: T) -> T { if flag { return value; } value } fn wrap<T>(v: T) -> T { choose(true, v) } fn main() -> u8 { wrap(250u8) + wrap(10u8) }",
         "#[derive(Clone, Copy)] struct Pair { a: i32, b: i32 } fn main() -> i32 { let p = Pair { a: 1 / 0, b: 2 }; p.b }",
         "fn main() { let small: i8 = -5; let big: u64 = 18446744073709551615; print(small); print(big); print(true); print(1i32 < 0); }",
@@ -592,7 +595,7 @@ fn native_o0_and_o2_match_reference_execution() {
         "fn read(data: &[i32], index: usize) -> i32 { return data[index]; } fn main() -> i32 { let data: [i32; 1] = [3]; return read(&data, 1); }",
         "fn main() -> i32 { let data: [i32; 0] = []; return data[0]; }",
         "fn main() -> u8 { return 0 - 1; }",
-        include_str!("../examples/resource.vita"),
+        include_str!("fixtures/foundation/resource.vita"),
         "struct R { v: u8 } impl Drop for R { fn drop(self) { print(self.v); } } fn main() -> u8 { let a = R { v: 1 }; let b = R { v: 2 }; if a.v == 1 { let c = R { v: 3 }; return c.v + b.v; } 0 }",
         "struct R { v: i32 } impl Drop for R { fn drop(self) { print(self.v); } } fn take(r: R) -> i32 { r.v } fn main() -> i32 { let a = R { v: 1 }; let b = R { v: 2 }; let mut total: i32 = 0; if total == 0 { total = take(a); } total + b.v }",
         "struct R { v: i32 } impl Drop for R { fn drop(self) { print(self.v); } } fn main() -> i32 { let mut x = R { v: 1 }; for i in 0..3 { let t = R { v: 10 }; if i == 0 { continue; } x = R { v: 20 }; } x.v }",
@@ -695,7 +698,7 @@ fn loop_bounds_proofs_are_replayed_and_narrow() {
         let (optimized, certificates) = vita::prove::optimize(&program);
         (program, optimized, certificates)
     };
-    let (program, optimized, certificates) = proven(include_str!("../examples/sum.vita"));
+    let (program, optimized, certificates) = proven(include_str!("fixtures/foundation/sum.vita"));
     assert_eq!(certificates.len(), 1);
     let llvm = vita::llvm::emit(&optimized);
     assert!(llvm.contains("getelementptr inbounds"));

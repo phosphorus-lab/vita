@@ -43,14 +43,14 @@ fn profiled(source: &str) -> (vita::Program, Profile) {
     (program, profile)
 }
 
-const SCALE: &str = include_str!("../examples/specialize.vita");
+const SCALE: &str = include_str!("fixtures/foundation/specialize.vita");
 
 #[test]
 fn analysis_runtime_does_not_change_behavior() {
     for source in [
         SCALE,
-        include_str!("../examples/sum.vita"),
-        include_str!("../examples/generic.vita"),
+        include_str!("fixtures/foundation/sum.vita"),
+        include_str!("fixtures/foundation/generic.vita"),
         "fn main() -> i32 { let data: [i32; 1] = [1]; for index in 0..2 { print(data[index]); } 0 }",
     ] {
         let program = vita::compile(source).unwrap();
