@@ -1,0 +1,184 @@
+#[path = "../../../tests/redesign_support/mod.rs"]
+mod redesign_support;
+
+use redesign_support::assert_output;
+
+#[test]
+fn lists_are_persistent_and_stacks_and_queues_share_updates() {
+    assert_output(
+        r#"
+        #stdlib::collections;
+        $list = collections::list(["b", "c"]);
+        $extended = collections::list_prepend(list, "a");
+        print(collections::list_len(list));
+        print(collections::list_len(extended));
+        collections::list_first(extended) => {
+            Result::Ok(item) => print(item), Result::Err(error) => print(error)
+        };
+        $reversed = collections::list_reverse(collections::list_rest(extended));
+        collections::list_first(reversed) => {
+            Result::Ok(item) => print(item), Result::Err(error) => print(error)
+        };
+
+        $stack = collections::stack([1, 2]);
+        $same_stack = stack;
+        collections::stack_push(same_stack, 3);
+        print(collections::stack_len(stack));
+        collections::stack_peek(stack) => {
+            Result::Ok(item) => print(item), Result::Err(error) => print(error)
+        };
+        * $step:[0, 0, 0, 0] {
+            collections::stack_pop(stack) => {
+                Result::Ok(item) => print(item), Result::Err(error) => print(error)
+            };
+        }
+
+        $queue = collections::queue([1, 2]);
+        $same_queue = queue;
+        collections::queue_push(same_queue, 3);
+        collections::queue_push(queue, 4);
+        print(collections::queue_len(queue));
+        * $step:[0, 0] {
+            collections::queue_pop(same_queue) => {
+                Result::Ok(item) => print(item), Result::Err(error) => print(error)
+            };
+        }
+        collections::queue_peek(queue) => {
+            Result::Ok(item) => print(item), Result::Err(error) => print(error)
+        };
+        collections::queue_push(queue, 5);
+        * $step:[0, 0, 0, 0] {
+            collections::queue_pop(queue) => {
+                Result::Ok(item) => print(item), Result::Err(error) => print(error)
+            };
+        }
+        "#,
+        "2
+3
+a
+c
+3
+3
+3
+2
+1
+empty list
+4
+1
+2
+3
+3
+4
+5
+empty list
+",
+    );
+}
+
+#[test]
+fn hash_map_and_set_handle_collisions_replacement_and_removal() {
+    assert_output(
+        r#"
+        #stdlib::collections;
+        $keys: usize[] = [];
+        $values: str[] = [];
+        $hash = |key: usize| key;
+        $map = collections::hash_map(keys, values, hash);
+        $alias = map;
+        $key: usize = 1;
+        print(collections::hash_map_put(map, key, "one"));
+        print(collections::hash_map_put(alias, 17, "seventeen"));
+        print(collections::hash_map_put(map, 2, "two"));
+        &key = 5;
+        map_get(map, 1);
+        map_get(map, 5);
+        print(collections::hash_map_put(map, 1, "first"));
+        print(collections::hash_map_len(alias));
+        map_get(alias, 1);
+        map_get(alias, 17);
+        print(collections::hash_map_remove(alias, 17));
+        print(collections::hash_map_remove(alias, 17));
+        print(collections::hash_map_len(map));
+        map_get(map, 17);
+        map_get(map, 1);
+        map_get(map, 2);
+
+        $hash_calls: usize = 0;
+        $collision = |item: str| { &hash_calls += 1; 0usize };
+        $set = collections::set(["a", "b", "a"], collision);
+        print(collections::set_len(set));
+        print(collections::set_contains(set, "b"));
+        print(collections::set_insert(set, "b"));
+        print(collections::set_insert(set, "c"));
+        print(collections::set_remove(set, "a"));
+        print(collections::set_contains(set, "a"));
+        print(collections::set_contains(set, "b"));
+        print(collections::set_len(set));
+        print(hash_calls);
+
+        fn map_get(map, key: usize) {
+            collections::hash_map_get(map, key) => {
+                Result::Ok(value) => print(value), Result::Err(error) => print(error)
+            };
+        }
+        "#,
+        concat!(
+            "true
+true
+true
+one
+missing key
+false
+3
+first
+seventeen
+",
+            "true
+false
+2
+missing key
+first
+two
+2
+true
+false
+true
+",
+            "true
+false
+true
+2
+9
+",
+        ),
+    );
+}
+
+#[test]
+fn iterator_operations_preserve_order_and_skip_empty_inputs() {
+    assert_output(
+        r#"
+        #stdlib::{collections, iter};
+        $calls = 0;
+        $double = |item: i32| { &calls += 1; item * 2 };
+        $mapped = iter::map([2, 3, 4], double);
+        print(iter::map_len(mapped));
+        print(calls);
+        print(iter::map_at(mapped, 2));
+        print(calls);
+        $empty: i32[] = [];
+        $collected = iter::map_collect([2, 3, 4], double, empty);
+        print(iter::fold_list(collected, 0, |acc: i32, item: i32| acc * 10 + item));
+        $filtered = iter::filter_list(collected, |item: i32| item % 4 == 0);
+        print(iter::fold_list(filtered, 0, |acc: i32, item: i32| acc * 10 + item));
+        $odd = iter::filter([1, 2, 3], |item: i32| item % 2 == 1);
+        print(iter::fold_list(odd, 0, |acc: i32, item: i32| acc * 10 + item));
+        print(iter::fold([2, 3, 4], 0, |acc: i32, item: i32| acc * 10 + item));
+        print(iter::fold_map(mapped, 0, |acc: i32, item: i32| acc * 10 + item));
+        print(collections::list_len(iter::map_collect(empty, double, empty)));
+        print(iter::fold(empty, 10, |acc: i32, item: i32| acc + item));
+        print(calls);
+        "#,
+        "3\n0\n8\n1\n468\n48\n13\n234\n468\n0\n10\n7\n",
+    );
+}

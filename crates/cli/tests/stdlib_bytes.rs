@@ -1,0 +1,176 @@
+use std::process::{Command, Output};
+
+#[path = "../../../tests/redesign_support/mod.rs"]
+mod redesign_support;
+use redesign_support::Scratch;
+
+fn output(result: Output) -> Vec<u8> {
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    result.stdout
+}
+
+fn assert_modes(source: &str, expected: &str) {
+    let scratch = Scratch::new();
+    std::fs::write(scratch.0.join("test.vita"), source).unwrap();
+    let vitac = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .args(args)
+            .current_dir(&scratch.0)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(output(vitac(&["run", "test.vita"])), expected.as_bytes());
+    output(vitac(&["emit-llvm", "test.vita", "-o", "test.ll"]));
+    output(
+        Command::new("opt")
+            .args(["-passes=verify", "-disable-output", "test.ll"])
+            .current_dir(&scratch.0)
+            .output()
+            .unwrap(),
+    );
+    for mode in ["-O0", "-O2"] {
+        output(vitac(&[mode, "test.vita", "-o", "test-program"]));
+        assert_eq!(
+            output(
+                Command::new(scratch.0.join("test-program"))
+                    .output()
+                    .unwrap()
+            ),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn byte_buffers_check_ranges_and_round_trip_endian_values() {
+    assert_modes(
+        r#"
+        #stdlib::bytes;
+        $zero = bytes::new(12);
+        print(bytes::len(zero));
+        print(bytes::to_hex(zero));
+        $buffer = bytes::write_u64_le(zero, 1, 18364758544493064720) => {
+            Result::Ok(value) => value,
+            Result::Err(_) => zero,
+        };
+        buffer = bytes::write_u16_be(buffer, 9, 43981) => {
+            Result::Ok(value) => value,
+            Result::Err(_) => zero,
+        };
+        print(bytes::to_hex(buffer));
+        print(bytes::to_hex(zero));
+        bytes::read_u64_le(buffer, 1) => {
+            Result::Ok(value) => print(value),
+            Result::Err(_) => print("error"),
+        };
+        bytes::read_u64_be(buffer, 1) => {
+            Result::Ok(value) => print(value),
+            Result::Err(_) => print("error"),
+        };
+        bytes::read_u32_le(buffer, 1) => {
+            Result::Ok(value) => print(value),
+            Result::Err(_) => print("error"),
+        };
+        bytes::read_u8(buffer, 9) => {
+            Result::Ok(value) => print(value),
+            Result::Err(_) => print("error"),
+        };
+        bytes::slice(buffer, 9, 11) => {
+            Result::Ok(value) => print(bytes::to_hex(value)),
+            Result::Err(_) => print("error"),
+        };
+        bytes::read_u16_be(buffer, 18446744073709551615) => {
+            Result::Ok(_) => print("error"),
+            Result::Err(reason) => print(reason),
+        };
+        bytes::write_u8(buffer, 0, 256) => {
+            Result::Ok(_) => print("error"),
+            Result::Err(reason) => print(reason),
+        };
+        bytes::write_u32_be(buffer, 10, 10) => {
+            Result::Ok(_) => print("error"),
+            Result::Err(reason) => print(reason),
+        };
+        print(bytes::to_hex(bytes::concat(bytes::empty(), buffer)));
+        $hex = bytes::to_hex(buffer);
+        &hex = "not hex";
+        print(bytes::to_hex(buffer));
+        print(bytes::len(bytes::new(0)));
+        bytes::from_byte(255) => {
+            Result::Ok(value) => print(bytes::to_hex(value)),
+            Result::Err(_) => print("error"),
+        };
+        bytes::write_u64_be(buffer, 4, 18446744073709551615) => {
+            Result::Ok(value) => {
+                bytes::read_u64_be(value, 4) => {
+                    Result::Ok(number) => print(number),
+                    Result::Err(_) => print("error"),
+                };
+            },
+            Result::Err(_) => print("error"),
+        };
+        "#,
+        "12\n000000000000000000000000\n001032547698badcfeabcd00\n000000000000000000000000\n18364758544493064720\n1167088121787636990\n1985229328\n171\nabcd\nbyte range out of bounds\nvalue does not fit in byte width\nbyte range out of bounds\n001032547698badcfeabcd00\n001032547698badcfeabcd00\n0\nff\n18446744073709551615\n",
+    );
+}
+
+#[test]
+fn codecs_enforce_utf8_hex_and_base64_grammar() {
+    assert_modes(
+        r#"
+        #stdlib::{bytes, encoding};
+        $encoded = encoding::utf8_encode("é\0世🦀");
+        print(encoding::hex_encode(encoded));
+        encoding::utf8_decode(encoded) => {
+            Result::Ok(text) => print(text == "é\0世🦀"),
+            Result::Err(_) => print(false),
+        };
+        $binary = encoding::hex_decode("00fF804142") => {
+            Result::Ok(value) => value,
+            Result::Err(_) => bytes::empty(),
+        };
+        print(encoding::hex_encode(binary));
+        print(encoding::base64_encode(binary));
+        print(encoding::base64_encode(bytes::empty()) == "");
+        * $input: ["", "Zg==", "Zm8=", "Zm9v", "AP+AQUI="] {
+            encoding::base64_decode(input) => {
+                Result::Ok(value) => print(bytes::to_hex(value)),
+                Result::Err(_) => print("error"),
+            };
+        }
+        * $input: ["Zg", "Zh==", "Zm9=", "=m9v", "Zg==AAAA", "Zg=\n", "AA-_", "Zgé="] {
+            encoding::base64_decode(input) => {
+                Result::Ok(_) => print("error"),
+                Result::Err(reason) => print(reason),
+            };
+        }
+        * $input: ["f", "0g", "é", "  "] {
+            encoding::hex_decode(input) => {
+                Result::Ok(_) => print("error"),
+                Result::Err(reason) => print(reason),
+            };
+        }
+        * $input: ["80", "c080", "eda080", "f4908080", "f09f", "ff"] {
+            $raw = encoding::hex_decode(input) => {
+                Result::Ok(value) => value,
+                Result::Err(_) => bytes::empty(),
+            };
+            encoding::utf8_decode(raw) => {
+                Result::Ok(_) => print("error"),
+                Result::Err(reason) => print(reason),
+            };
+        }
+        "#,
+        concat!(
+            "c3a900e4b896f09fa680\ntrue\n00ff804142\nAP+AQUI=\ntrue\n\n66\n666f\n666f6f\n00ff804142\n",
+            "invalid base64\ninvalid base64\ninvalid base64\ninvalid base64\n",
+            "invalid base64\ninvalid base64\ninvalid base64\ninvalid base64\n",
+            "invalid hex\ninvalid hex\ninvalid hex\ninvalid hex\n",
+            "invalid UTF-8\ninvalid UTF-8\ninvalid UTF-8\ninvalid UTF-8\ninvalid UTF-8\ninvalid UTF-8\n",
+        ),
+    );
+}
