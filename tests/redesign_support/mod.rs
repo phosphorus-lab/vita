@@ -77,3 +77,38 @@ pub fn assert_error(source: &str) {
         "unexpected success: {source}"
     );
 }
+
+/// Compare the native failure (including its span and earlier output) with Checked IR.
+pub fn assert_native_failure(program: &vita::Program, expected: vita::diagnostic::FailureKind) {
+    let (result, stdout) = interpreter::execute(program, 10000);
+    let Err(interpreter::RuntimeError::Failure { kind, span }) = result else {
+        panic!("expected {expected:?}, got {result:?}");
+    };
+    assert_eq!(kind, expected);
+    let scratch = Scratch::new();
+    let ll = scratch.0.join("failure.ll");
+    let exe = scratch.0.join("program");
+    std::fs::write(&ll, vita::llvm::emit(program)).unwrap();
+    for level in ["-O0", "-O2"] {
+        let build = Command::new("clang")
+            .arg(level)
+            .arg(&ll)
+            .arg("-lm")
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(run.status.code(), Some(70));
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), stdout);
+        assert_eq!(
+            String::from_utf8(run.stderr).unwrap(),
+            kind.diagnostic(span)
+        );
+    }
+}

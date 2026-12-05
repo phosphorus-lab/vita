@@ -1,5 +1,6 @@
 //! Guarded reduction for side-effect-free counting over a dense array.
 
+use super::dense_array::word_local;
 use super::{Binary, Block, Emitter, Expression, ExpressionKind, Scalar, Statement, Type};
 
 struct Count {
@@ -20,16 +21,6 @@ enum Bound {
 }
 
 const USIZE: Type = Type::Scalar(Scalar::Usize);
-
-fn word_local(expression: &Expression) -> Option<usize> {
-    if let ExpressionKind::Local(local) = expression.kind
-        && expression.ty == USIZE
-    {
-        Some(local)
-    } else {
-        None
-    }
-}
 
 fn increment(statement: &Statement) -> Option<usize> {
     if let Statement::Assign { local, value } = statement

@@ -36,6 +36,8 @@ For local literal arrays of `i32` and `usize`, native codegen audits index opera
 
 A count of elements equal or unequal to a literal can use a vectorizable loop when the end is in bounds and the counter has enough room for every possible match. The checked loop handles any other range and preserves which source operation fails first.
 
+For a strided fill of a private dense array, the compiler can load an invariant stride once and group four stores per iteration. The guard requires the end to be within the allocation and the positive stride to fit its length. The original loop handles other values and preserves the location of any bounds or overflow failure.
+
 ### Native packed array sharing
 
 Build the compiler and run the benchmark from the repository root. The harness uses Python 3, Clang and a GNU-compatible linker on x86-64 Linux.

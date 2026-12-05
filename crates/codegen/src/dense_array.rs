@@ -110,6 +110,13 @@ pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usiz
     arrays
 }
 
+pub(super) fn word_local(expression: &Expression) -> Option<usize> {
+    match expression.kind {
+        ExpressionKind::Local(local) if expression.ty == Type::Scalar(Scalar::Usize) => Some(local),
+        _ => None,
+    }
+}
+
 pub(super) fn fresh_element(expression: &Expression) -> Option<&Expression> {
     if let Type::Cell(scalar @ (PACKED_I32 | Scalar::Usize)) = expression.ty
         && let ExpressionKind::CellNew(value) = &expression.kind

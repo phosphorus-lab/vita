@@ -4,8 +4,8 @@ use redesign_support::{assert_output, assert_program};
 use vita::{llvm, redesign};
 
 #[test]
-fn literal_i32_arrays_lower_to_packed_storage_and_direct_reads() {
-    let program = redesign::check("$a = [10, 20, 30]; a[1]").unwrap();
+fn aliased_literal_i32_arrays_lower_to_packed_storage_and_direct_reads() {
+    let program = redesign::check("$a = [10, 20, 30]; $b = a; b[1]").unwrap();
     let llvm = llvm::emit(&program);
     let body = llvm
         .split("define internal i32 @__vita_function_0")

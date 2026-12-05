@@ -1,9 +1,7 @@
 mod redesign_support;
 
-use redesign_support::{Scratch, assert_program};
-use std::{fs, process::Command};
+use redesign_support::{assert_native_failure, assert_program};
 use vita::diagnostic::FailureKind;
-use vita::interpreter::{self, RuntimeError};
 use vita::{llvm, redesign, scalar_locals};
 
 fn program(data: &str, start: &str, end: &str, initial: &str) -> vita::Program {
@@ -52,34 +50,7 @@ fn dense_count_falls_back_and_preserves_ordered_failures() {
         let (promoted, _) = scalar_locals::optimize(&original);
         let ir = llvm::emit(&promoted);
         assert!(ir.contains("dense.count.sum"), "{ir}");
-        let (error, stdout) = interpreter::execute(&original, 1000);
-        let Err(RuntimeError::Failure { kind, span }) = error else {
-            panic!("expected a checked failure, got {error:?}");
-        };
-        assert_eq!(kind, expected_kind);
-        assert!(stdout.is_empty());
-
-        let scratch = Scratch::new();
-        let input = scratch.0.join("count.ll");
-        let executable = scratch.0.join("count");
-        fs::write(&input, ir).unwrap();
-        for level in ["-O0", "-O2"] {
-            let build = Command::new("clang")
-                .arg(level)
-                .arg(&input)
-                .arg("-o")
-                .arg(&executable)
-                .output()
-                .unwrap();
-            assert!(build.status.success(), "{build:?}");
-            let run = Command::new(&executable).output().unwrap();
-            assert_eq!(run.status.code(), Some(70));
-            assert!(run.stdout.is_empty());
-            assert_eq!(
-                String::from_utf8(run.stderr).unwrap(),
-                kind.diagnostic(span)
-            );
-        }
+        assert_native_failure(&promoted, expected_kind);
     }
 }
 

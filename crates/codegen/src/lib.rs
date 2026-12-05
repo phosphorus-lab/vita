@@ -4,6 +4,7 @@ pub use bootstrap_sync::interpreter_ir as sync_interpreter_ir;
 mod buffer;
 mod dense_array;
 mod dense_count;
+mod dense_stride;
 pub mod process;
 pub use buffer::ffi_object_ir;
 mod host;
@@ -2032,7 +2033,8 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             Statement::While {
                 condition, body, ..
             } => {
-                let dense_exit = dense_count::emit(self, condition, body);
+                let dense_exit = dense_count::emit(self, condition, body)
+                    .or_else(|| dense_stride::emit(self, condition, body));
                 let header = self.fresh_label();
                 let body_label = self.fresh_label();
                 let exit = self.fresh_label();
