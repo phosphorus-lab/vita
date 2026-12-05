@@ -95,3 +95,100 @@ fn set_preserves_collisions_and_reshuffles_without_calling_the_hash_again() {
         "true\n",
     );
 }
+
+#[test]
+fn mixed_hashes_split_when_new_hash_matches_the_leaf_head() {
+    // Load the planet into the same module so the test can inspect its private layout.
+    assert_output(
+        &format!(
+            r#"
+            {}
+            fn exercise_mixed_leaf() -> bool {{
+                $table = hash_map([0usize], [0usize], |key: usize| {{
+                    ? key == 4 {{ return 15usize; }}
+                    ? key == 9 {{ return 8usize; }}
+                    1usize
+                }});
+                $key = 0usize;
+                * key < 9 {{
+                    hash_map_put(table, key, key + 100);
+                    key += 1;
+                }}
+                $split = table.root => {{
+                    Bucket::Leaf(_) => false,
+                    Bucket::Branch(directory) => directory.bitmap == 32770 && directory.children.len() == 2,
+                }};
+                ? !split || !hash_map_put(table, 9usize, 109usize) {{ return false; }}
+                table.root => {{
+                    Bucket::Leaf(_) => false,
+                    Bucket::Branch(directory) => {{
+                        ? directory.bitmap != 33026 || directory.children.len() != 3 {{ return false; }}
+                        $middle = bucket_entries(directory.children[1]);
+                        list_first(middle) => {{
+                            Result::Ok(entry) => entry.key == 9 && entry.value == 109,
+                            Result::Err(_) => false,
+                        }}
+                    }},
+                }}
+            }}
+            exercise_mixed_leaf()
+            "#,
+            include_str!("../planets/collections/src/lib.vita")
+        ),
+        "true\n",
+    );
+}
+
+#[test]
+fn removing_the_last_child_prunes_a_sparse_hash_path() {
+    assert_output(
+        &format!(
+            r#"
+            {}
+            fn exercise_pruning() -> bool {{
+                $table = hash_map([0usize], [0usize], |key: usize| {{
+                    ? key == 4 {{ return 17293822569102704640usize; }}
+                    1152921504606846976usize
+                }});
+                $alias = table;
+                $key = 0usize;
+                * key < 9 {{
+                    hash_map_put(table, key, key + 100);
+                    key += 1;
+                }}
+                $root = table.root => {{
+                    Bucket::Leaf(_) => {{ return false; }},
+                    Bucket::Branch(directory) => directory,
+                }};
+                ? root.bitmap != 1 || root.children.len() != 1 {{ return false; }}
+                $depth = hash_bucket(table.root, 17293822569102704640usize, false) => {{
+                    Result::Ok(position) => position.depth,
+                    Result::Err(_) => 0usize,
+                }};
+                ? depth != 16 {{ return false; }}
+                ? !hash_map_remove(alias, 4usize) || hash_map_remove(table, 4usize) {{ return false; }}
+                ? hash_map_len(table) != 8 {{ return false; }}
+                key = 0usize;
+                * key < 9 {{
+                    ? key != 4 {{
+                        $found = hash_map_get(alias, key) => {{
+                            Result::Ok(value) => value == key + 100,
+                            Result::Err(_) => false,
+                        }};
+                        ? !found || !hash_map_remove(table, key) {{ return false; }}
+                    }}
+                    key += 1;
+                }}
+                $empty = table.root => {{
+                    Bucket::Leaf(entries) => list_len(entries) == 0,
+                    Bucket::Branch(_) => false,
+                }};
+                empty && hash_map_len(alias) == 0 && hash_map_put(alias, 4usize, 42usize)
+            }}
+            exercise_pruning()
+            "#,
+            include_str!("../planets/collections/src/lib.vita")
+        ),
+        "true\n",
+    );
+}
