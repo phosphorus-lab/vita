@@ -163,7 +163,7 @@ fn lower_inner(
             || !compiler
                 .classes
                 .implementation_methods
-                .contains(&function.name)
+                .contains_key(&function.name)
                 && function.name.starts_with("#")
                 && function
                     .params
@@ -466,7 +466,9 @@ impl<'a, 'b> Checker<'a, 'b> {
     ) -> Self {
         Self {
             lowering_depth: 0,
-            module: crate::redesign_prepare::module_of(&compiler.functions[declaration].name),
+            module: compiler
+                .classes
+                .body_module(&compiler.functions[declaration].name),
             compiler,
             declaration,
             locals: Vec::new(),
@@ -1657,6 +1659,16 @@ impl<'a, 'b> Checker<'a, 'b> {
                     );
                 }
                 let mut name = name.clone();
+                if receiver.is_none()
+                    && let Some(class) = self
+                        .compiler
+                        .classes
+                        .implementation_methods
+                        .get(&self.compiler.functions[self.declaration].name)
+                    && self.compiler.classes.has_method(class, &name)
+                {
+                    name = format!("{class}::{name}");
+                }
                 // A bound identifies its class even if the concrete argument
                 // implements another class with a method of the same name.
                 if let ir::CellReceiver::Place { local, path } = &resolved.access
@@ -1851,10 +1863,9 @@ impl<'a, 'b> Checker<'a, 'b> {
         let inherent = records::method_key(record, name);
         let candidates = self.compiler.classes.candidates(record, name);
         let method = match candidates {
+            _ if self.compiler.names.contains_key(&inherent) => inherent,
             [] => inherent,
-            [class] if !self.compiler.names.contains_key(&inherent) => {
-                records::method_key(record, &format!("{class}::{name}"))
-            }
+            [class] => records::method_key(record, &format!("{class}::{name}")),
             _ => {
                 return Err(Diagnostic::new(
                     span,
@@ -1889,6 +1900,10 @@ impl<'a, 'b> Checker<'a, 'b> {
             && !name.starts_with("#method:#closure")
             && !template.public
             && self.module != crate::redesign_prepare::module_of(name)
+            && !self
+                .compiler
+                .classes
+                .default_can_call(&self.compiler.functions[self.declaration].name, name)
         {
             return Err(Diagnostic::new(
                 span,

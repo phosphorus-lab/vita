@@ -14,7 +14,8 @@ pub(super) struct Classes {
     signatures: BTreeMap<String, BTreeMap<String, Function>>,
     memberships: BTreeSet<(String, String)>,
     methods: BTreeMap<(String, String), Vec<String>>,
-    pub implementation_methods: BTreeSet<String>,
+    pub implementation_methods: BTreeMap<String, String>,
+    default_modules: BTreeMap<String, Option<usize>>,
 }
 
 impl Classes {
@@ -123,7 +124,7 @@ impl Classes {
         &mut self,
         record: &str,
         class: &ClassRef,
-        methods: &mut [Function],
+        methods: &mut Vec<Function>,
         locations: &SourceLocations,
     ) -> Result<(), Diagnostic> {
         let site = locations.span(class.span.start);
@@ -139,7 +140,7 @@ impl Classes {
             ));
         }
         let mut provided = BTreeSet::new();
-        for method in methods {
+        for method in methods.iter_mut() {
             let name = &method.name;
             let method_site = method.source.map_or(site, |s| locations.span(s.name.start));
             let error = |msg: String| Diagnostic::new(method_site, msg);
@@ -165,18 +166,27 @@ impl Classes {
                 return Err(error(format!("return type mismatch for `{class}::{name}`")));
             }
             method.return_type = Some(result.clone());
+        }
+        for (name, signature) in required {
+            let key = method_key(record, &format!("{class}::{name}"));
+            if !provided.contains(name) {
+                if !signature.source.is_some_and(|s| s.has_body) {
+                    return Err(Diagnostic::new(
+                        site,
+                        format!("impl `{record}: {class}` is missing method `{name}`"),
+                    ));
+                }
+                let mut default = signature.clone();
+                default.return_type.get_or_insert(ast::Type::Unit);
+                methods.push(default);
+                self.default_modules
+                    .insert(key.clone(), crate::redesign_prepare::module_of(&class));
+            }
             self.methods
                 .entry((record.into(), name.clone()))
                 .or_default()
                 .push(class.clone());
-            self.implementation_methods
-                .insert(method_key(record, &format!("{class}::{name}")));
-        }
-        if let Some(missing) = required.keys().find(|m| !provided.contains(*m)) {
-            return Err(Diagnostic::new(
-                site,
-                format!("impl `{record}: {class}` is missing method `{missing}`"),
-            ));
+            self.implementation_methods.insert(key, class.clone());
         }
         Ok(())
     }
@@ -203,6 +213,21 @@ impl Classes {
             }
         }
         Ok(())
+    }
+
+    // A default can call the implementing record's overrides through its own contract.
+    pub fn default_can_call(&self, caller: &str, callee: &str) -> bool {
+        self.default_modules.contains_key(caller)
+            && self.implementation_methods.contains_key(callee)
+            && caller.rsplit_once("::").map(|(owner, _)| owner)
+                == callee.rsplit_once("::").map(|(owner, _)| owner)
+    }
+
+    pub fn body_module(&self, method: &str) -> Option<usize> {
+        self.default_modules
+            .get(method)
+            .copied()
+            .unwrap_or_else(|| crate::redesign_prepare::module_of(method))
     }
 
     pub fn has_method(&self, class: &str, method: &str) -> bool {

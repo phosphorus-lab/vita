@@ -53,6 +53,7 @@ pub struct Function {
 pub struct FunctionSource {
     pub name: Span,
     pub header: Span,
+    pub has_body: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassRef {

@@ -40,6 +40,30 @@ fn one_method_resolves_without_a_qualifier_and_generic_impls_are_nominal() {
 }
 
 #[test]
+fn inherent_methods_win_and_class_defaults_can_be_overridden() {
+    assert_output(
+        r#"
+        class Animal {
+            fn speak() { print(1); }
+            fn twice() { .speak(); .speak(); }
+            fn quiet() {}
+        }
+        class Living { fn speak() { print(2); } }
+        struct Dog { age:i32 }
+        impl Dog { fn speak() { print(3); } }
+        impl Dog: Animal { fn speak() { print(4); } }
+        impl Dog: Living {}
+        fn animal<T: Animal>(x:T) { x.speak(); }
+        $dog = Dog { age=3 };
+        dog.speak(); Dog::speak();
+        Animal::dog.speak(); Living::dog.speak();
+        dog.twice(); dog.quiet(); animal(dog);
+    "#,
+        "3\n3\n4\n2\n4\n4\n4\n",
+    );
+}
+
+#[test]
 fn reject_ambiguous_calls_incomplete_impls_and_unsatisfied_bounds() {
     let base = "class A { fn run(); } struct S { n:i32 }";
     for (extra, message) in [
@@ -79,7 +103,7 @@ fn exported_classes_keep_their_identity_across_modules() {
     let dir = Scratch::new();
     std::fs::write(
         dir.0.join("contracts.vita"),
-        "@class Tick { fn tick(n:i32); }",
+        "@class Tick { fn tick(n:i32); fn repeat(n:i32) { .tick(n); .tick(n); } }",
     )
     .unwrap();
     let source = r#"
@@ -87,7 +111,8 @@ fn exported_classes_keep_their_identity_across_modules() {
         struct Counter { value: i32 }
         impl Counter: contracts::Tick { fn tick(by) { .value += by; } }
         $c: Counter = .{value=5};
-        contracts::Tick::c.tick(7);
+        contracts::Tick::c.repeat(3);
+        contracts::Tick::c.tick(1);
         print(c.value);
     "#;
     let file = dir.0.join("main.vita");

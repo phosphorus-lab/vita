@@ -119,7 +119,7 @@ impl<'a> Index<'a> {
         for item in &program.items {
             match item {
                 Item::Function(f) => self.function_decl(f, true),
-                Item::Impl { methods, .. } => {
+                Item::Impl { methods, .. } | Item::Class { methods, .. } => {
                     for f in methods {
                         self.function_decl(f, false);
                     }
@@ -131,7 +131,7 @@ impl<'a> Index<'a> {
             for item in &mut program.items {
                 match item {
                     Item::Function(f) => this.function(f)?,
-                    Item::Impl { methods, .. } => {
+                    Item::Impl { methods, .. } | Item::Class { methods, .. } => {
                         for f in methods {
                             this.function(f)?;
                         }

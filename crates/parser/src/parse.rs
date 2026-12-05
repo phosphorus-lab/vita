@@ -189,7 +189,7 @@ impl Parser<'_> {
         Ok(Item::Function(self.function(false, false)?))
     }
 
-    fn function(&mut self, public: bool, signature: bool) -> Parsed<Function> {
+    fn function(&mut self, public: bool, allow_signature: bool) -> Parsed<Function> {
         let start = if public {
             self.tokens[self.cursor - 1].1.start
         } else {
@@ -221,20 +221,21 @@ impl Parser<'_> {
             start,
             end: self.previous_end(),
         };
-        let body = if signature {
-            self.expect(";")?;
+        let has_body = !(allow_signature && self.eat(";"));
+        let body = if has_body {
+            self.block()?
+        } else {
             Block {
                 statements: vec![],
                 tail: None,
             }
-        } else {
-            self.block()?
         };
         Ok(Function {
             bounds,
             source: Some(FunctionSource {
                 name: name_span,
                 header,
+                has_body,
             }),
             public,
             name,

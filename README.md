@@ -187,7 +187,7 @@ $c: Counter = Counter { value = 10 };
 
 Explicit type annotations must agree with the literal's named type. Generic records can spell their arguments, as in `Pair<i32> { first = 3, second = 4 }`. In an `if` or loop condition, parentheses separate a named literal from the following block, as in `? (Counter { value = 10 }).value > 0 { ... }`.
 
-A class declares instance method signatures. Each `impl Record: Class` supplies that class's methods. An omitted return type in a class signature means unit. An implementation can inherit parameter and return annotations from the signature.
+A class declares instance methods. A signature ending in `;` requires an implementation. A method with a body supplies a default that `impl Record: Class` can inherit or override. An omitted return type in a class signature means unit. An implementation can inherit parameter and return annotations from the signature.
 
 ```vita
 class Reset { fn run(); }
@@ -203,7 +203,7 @@ Restore::counter.run();
 clear(&counter);
 ```
 
-A unique method can be called as `counter.run()`. When several classes supply that name, qualify the instance with the intended class. A generic parameter bound to a class can call its methods directly. Membership is explicit and checked at compile time. Export a class with `@class` to use its name from another module.
+An unqualified call such as `counter.run()` first selects the method declared in `impl Counter`, even when its body never accesses the receiver. Otherwise a unique class method is selected. When several classes supply that name, qualify the instance with the intended class. A generic parameter bound to a class can call its methods directly. Membership is explicit and checked at compile time. Export a class with `@class` to use its name from another module.
 
 ### Generic structs
 

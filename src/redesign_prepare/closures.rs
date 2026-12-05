@@ -224,6 +224,13 @@ pub(super) fn lower(p: &mut Program) -> Result<(), Diagnostic> {
                 lift.module = super::module_of(&f.name);
                 lift.function(f)?;
             }
+            Item::Class { name, methods, .. } => {
+                lift.in_impl = true;
+                lift.module = super::module_of(name);
+                for f in methods {
+                    lift.function(f)?;
+                }
+            }
             Item::Impl {
                 target: Type::Named { path, .. },
                 methods,

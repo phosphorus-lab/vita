@@ -142,7 +142,13 @@ impl Records {
                             .push(method.clone());
                     }
                 }
-                method.name = if instance {
+                // Receiver-independent bodies also keep their Type::method entry point.
+                if !instance {
+                    let mut associated = method.clone();
+                    associated.name = static_key(&name, &method.name);
+                    output.push(Item::Function(associated));
+                }
+                method.name = {
                     let receiver_type = (!name.starts_with("#closure")).then(|| target.clone());
                     method.params.insert(
                         0,
@@ -157,8 +163,6 @@ impl Records {
                         None => method.name.clone(),
                     };
                     method_key(&name, &name_in_impl)
-                } else {
-                    static_key(&name, &method.name)
                 };
                 output.push(Item::Function(method));
             }
