@@ -1,0 +1,10 @@
+#stdlib::storage;
+
+// Copy the outer cell while sharing the immediate fields or elements.
+@fn copy(value) { storage::copy(value) }
+
+// Give every reachable cell its own copy, retaining sharing within the result.
+@fn clone(value) { storage::clone(value) }
+
+// Test whether two values refer to the same cell.
+@fn same(left, right) -> bool { storage::same(left, right) }

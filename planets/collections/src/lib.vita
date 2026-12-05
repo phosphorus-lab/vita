@@ -1,0 +1,216 @@
+#stdlib::mem;
+
+enum List<T> { Empty, Link(Node<T>) }
+struct Node<T> { item: T, tail: List<T>, len: usize }
+
+@fn list<T>(items: T[]) -> List<T> {
+    $result: List<T> = List::Empty;
+    $index = items.len();
+    * index > 0 {
+        index -= 1;
+        result = list_prepend(result, items[index]);
+    }
+    result
+}
+
+@fn list_empty_like<T>(items: List<T>) -> List<T> { List::Empty }
+
+@fn list_prepend<T>(items: List<T>, item: T) -> List<T> {
+    $node: Node<T> = .{ item = item, tail = items, len = list_len(items) + 1 };
+    List::Link(node)
+}
+
+@fn list_len<T>(items: List<T>) -> usize {
+    items => { List::Empty => 0, List::Link(node) => node.len + 0 }
+}
+
+@fn list_first<T>(items: List<T>) -> Result<T, str> {
+    items => { List::Empty => Result::Err("empty list"), List::Link(node) => Result::Ok(node.item) }
+}
+
+@fn list_rest<T>(items: List<T>) -> List<T> {
+    items => { List::Empty => items, List::Link(node) => node.tail }
+}
+
+@fn list_reverse<T>(items: List<T>) -> List<T> {
+    $result: List<T> = List::Empty;
+    * list_len(items) > 0 {
+        items => {
+            List::Empty => {},
+            List::Link(node) => {
+                result = list_prepend(result, node.item);
+                items = node.tail;
+            },
+        };
+    }
+    result
+}
+
+struct Stack<T> { items: List<T> }
+
+@fn stack<T>(items: T[]) -> Stack<T> {
+    .{ items = list_reverse(list(items)) }
+}
+
+@fn stack_len<T>(stack: Stack<T>) -> usize { list_len(stack.items) }
+
+@fn stack_push<T>(stack: Stack<T>, item: T) {
+    &stack = .{ items = list_prepend(stack.items, item) };
+}
+
+@fn stack_peek<T>(stack: Stack<T>) -> Result<T, str> { list_first(stack.items) }
+
+@fn stack_pop<T>(stack: Stack<T>) -> Result<T, str> {
+    $item = list_first(stack.items);
+    &stack = .{ items = list_rest(stack.items) };
+    item
+}
+
+struct Queue<T> { front: List<T>, back: List<T> }
+
+@fn queue<T>(items: T[]) -> Queue<T> {
+    .{ front = list(items), back = List::Empty }
+}
+
+@fn queue_len<T>(queue: Queue<T>) -> usize { list_len(queue.front) + list_len(queue.back) }
+
+@fn queue_push<T>(queue: Queue<T>, item: T) {
+    &queue = .{ front = queue.front, back = list_prepend(queue.back, item) };
+}
+
+fn queue_refill<T>(queue: Queue<T>) {
+    ? list_len(queue.front) == 0 && list_len(queue.back) > 0 {
+        &queue = .{ front = list_reverse(queue.back), back = List::Empty };
+    }
+}
+
+@fn queue_peek<T>(queue: Queue<T>) -> Result<T, str> {
+    queue_refill(queue);
+    list_first(queue.front)
+}
+
+@fn queue_pop<T>(queue: Queue<T>) -> Result<T, str> {
+    queue_refill(queue);
+    $item = list_first(queue.front);
+    &queue = .{ front = list_rest(queue.front), back = queue.back };
+    item
+}
+
+struct Entry<K, V> { key: K, value: V }
+struct Bucket<K, V> { entries: List<Entry<K, V>> }
+struct HashMap<K, V, H> { buckets: Bucket<K, V>[16], hash: H, len: usize }
+
+fn empty_bucket<K, V>(entries: List<Entry<K, V>>) -> Bucket<K, V> {
+    .{ entries = entries }
+}
+
+fn empty_map<K, V, H>(entries: List<Entry<K, V>>, hash: H) -> HashMap<K, V, H> {
+    .{
+        buckets = [
+            empty_bucket(entries), empty_bucket(entries), empty_bucket(entries), empty_bucket(entries),
+            empty_bucket(entries), empty_bucket(entries), empty_bucket(entries), empty_bucket(entries),
+            empty_bucket(entries), empty_bucket(entries), empty_bucket(entries), empty_bucket(entries),
+            empty_bucket(entries), empty_bucket(entries), empty_bucket(entries), empty_bucket(entries),
+        ],
+        hash = hash,
+        len = 0,
+    }
+}
+
+// The arrays supply the key and value types. The map starts empty.
+// Equal keys must always produce the same hash.
+@fn hash_map<K, V, H>(key_type: K[], value_type: V[], hash: H) -> HashMap<K, V, H> {
+    $entries: List<Entry<K, V>> = List::Empty;
+    empty_map(entries, hash)
+}
+
+fn hash_bucket<K, V, H>(table: HashMap<K, V, H>, key: K) -> Bucket<K, V> {
+    $hash: usize = table.hash(key);
+    table.buckets[hash % table.buckets.len()]
+}
+
+fn entry_matches<K, V>(entry: Entry<K, V>, key: K) -> bool { entry.key == key }
+
+@fn hash_map_len<K, V, H>(table: HashMap<K, V, H>) -> usize { table.len + 0 }
+
+@fn hash_map_get<K, V, H>(table: HashMap<K, V, H>, key: K) -> Result<V, str> {
+    $bucket = hash_bucket(table, key);
+    $entries = bucket.entries;
+    * list_len(entries) > 0 {
+        entries => {
+            List::Empty => {},
+            List::Link(node) => {
+                ? entry_matches(node.item, key) { return Result::Ok(node.item.value); }
+                entries = node.tail;
+            },
+        };
+    }
+    Result::Err("missing key")
+}
+
+fn remove_entry<K, V>(bucket: Bucket<K, V>, key: K) -> bool {
+    $entries = bucket.entries;
+    $prefix: List<Entry<K, V>> = List::Empty;
+    * list_len(entries) > 0 {
+        entries => {
+            List::Empty => {},
+            List::Link(node) => {
+                ? entry_matches(node.item, key) {
+                    $tail = node.tail;
+                    * list_len(prefix) > 0 {
+                        prefix => {
+                            List::Empty => {},
+                            List::Link(previous) => {
+                                tail = list_prepend(tail, previous.item);
+                                prefix = previous.tail;
+                            },
+                        };
+                    }
+                    &bucket = .{ entries = tail };
+                    return true;
+                }
+                prefix = list_prepend(prefix, node.item);
+                entries = node.tail;
+            },
+        };
+    }
+    false
+}
+
+// Returns true when the key was absent and false when its value was replaced.
+@fn hash_map_put<K, V, H>(table: HashMap<K, V, H>, key: K, value: V) -> bool {
+    $bucket = hash_bucket(table, key);
+    $replaced = remove_entry(bucket, key);
+    $entry: Entry<K, V> = .{ key = mem::clone(key), value = value };
+    &bucket = .{ entries = list_prepend(bucket.entries, entry) };
+    ? !replaced { &table.len += 1; }
+    replaced == false
+}
+
+@fn hash_map_remove<K, V, H>(table: HashMap<K, V, H>, key: K) -> bool {
+    ? remove_entry(hash_bucket(table, key), key) {
+        &table.len -= 1;
+        return true;
+    }
+    false
+}
+
+struct Set<K, H> { table: HashMap<K, bool, H> }
+
+// Equal items must always produce the same hash.
+@fn set<K, H>(items: K[], hash: H) -> Set<K, H> {
+    $entries: List<Entry<K, bool>> = List::Empty;
+    $table = empty_map(entries, hash);
+    * $item:items { hash_map_put(table, item, true); }
+    .{ table = table }
+}
+
+@fn set_len<K, H>(set: Set<K, H>) -> usize { hash_map_len(set.table) }
+
+@fn set_contains<K, H>(set: Set<K, H>, item: K) -> bool {
+    hash_map_get(set.table, item) => { Result::Ok(found) => found, Result::Err(_) => false }
+}
+
+@fn set_insert<K, H>(set: Set<K, H>, item: K) -> bool { hash_map_put(set.table, item, true) }
+
+@fn set_remove<K, H>(set: Set<K, H>, item: K) -> bool { hash_map_remove(set.table, item) }

@@ -1,0 +1,10 @@
+[project]
+namespace = "stdlib"
+name = "iter"
+version = "0.0.1"
+
+[lib]
+source_dir = "src"
+
+[dependencies]
+collections = { workspace = true }

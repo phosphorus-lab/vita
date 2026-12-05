@@ -1,0 +1,10 @@
+[project]
+namespace = "stdlib"
+name = "collections"
+version = "0.0.1"
+
+[lib]
+source_dir = "src"
+
+[dependencies]
+mem = { workspace = true }
