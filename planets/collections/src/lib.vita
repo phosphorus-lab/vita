@@ -96,25 +96,14 @@ fn queue_refill<T>(queue: Queue<T>) {
     item
 }
 
-struct Entry<K, V> { key: K, value: V }
-struct Bucket<K, V> { entries: List<Entry<K, V>> }
-struct HashMap<K, V, H> { buckets: Bucket<K, V>[16], hash: H, len: usize }
-
-fn empty_bucket<K, V>(entries: List<Entry<K, V>>) -> Bucket<K, V> {
-    .{ entries = entries }
-}
+struct Entry<K, V> { key: K, value: V, hash: usize }
+enum Bucket<K, V> { Leaf(List<Entry<K, V>>), Branch(BucketDirectory<K, V>) }
+struct BucketDirectory<K, V> { children: Bucket<K, V>[16] }
+struct BucketPosition<K, V> { bucket: Bucket<K, V>, depth: usize }
+struct HashMap<K, V, H> { root: Bucket<K, V>, hash: H, len: usize }
 
 fn empty_map<K, V, H>(entries: List<Entry<K, V>>, hash: H) -> HashMap<K, V, H> {
-    .{
-        buckets = [
-            empty_bucket(entries), empty_bucket(entries), empty_bucket(entries), empty_bucket(entries),
-            empty_bucket(entries), empty_bucket(entries), empty_bucket(entries), empty_bucket(entries),
-            empty_bucket(entries), empty_bucket(entries), empty_bucket(entries), empty_bucket(entries),
-            empty_bucket(entries), empty_bucket(entries), empty_bucket(entries), empty_bucket(entries),
-        ],
-        hash = hash,
-        len = 0,
-    }
+    .{ root = Bucket::Leaf(entries), hash = hash, len = 0 }
 }
 
 // The arrays supply the key and value types. The map starts empty.
@@ -124,9 +113,49 @@ fn empty_map<K, V, H>(entries: List<Entry<K, V>>, hash: H) -> HashMap<K, V, H> {
     empty_map(entries, hash)
 }
 
-fn hash_bucket<K, V, H>(table: HashMap<K, V, H>, key: K) -> Bucket<K, V> {
-    $hash: usize = table.hash(key);
-    table.buckets[hash % table.buckets.len()]
+fn hash_bucket<K, V>(bucket: Bucket<K, V>, hash: usize) -> BucketPosition<K, V> {
+    $depth = 0usize;
+    * {
+        bucket => {
+            Bucket::Leaf(_) => { return .{ bucket = bucket, depth = depth }; },
+            Bucket::Branch(directory) => {
+                bucket = directory.children[hash % 16];
+                hash /= 16;
+                depth += 1;
+            },
+        };
+    }
+}
+
+fn bucket_entries<K, V>(bucket: Bucket<K, V>) -> List<Entry<K, V>> {
+    bucket => { Bucket::Leaf(entries) => entries, Bucket::Branch(_) => List::Empty }
+}
+
+fn empty_bucket<K, V>(entries: List<Entry<K, V>>) -> Bucket<K, V> {
+    Bucket::Leaf(entries)
+}
+
+fn split_bucket<K, V>(bucket: Bucket<K, V>, entries: List<Entry<K, V>>, depth: usize) {
+    $empty = list_empty_like(entries);
+    $directory: BucketDirectory<K, V> = .{ children = [
+        empty_bucket(empty), empty_bucket(empty), empty_bucket(empty), empty_bucket(empty),
+        empty_bucket(empty), empty_bucket(empty), empty_bucket(empty), empty_bucket(empty),
+        empty_bucket(empty), empty_bucket(empty), empty_bucket(empty), empty_bucket(empty),
+        empty_bucket(empty), empty_bucket(empty), empty_bucket(empty), empty_bucket(empty),
+    ] };
+    $divisor = 1usize;
+    * depth > 0 { divisor *= 16; depth -= 1; }
+    * list_len(entries) > 0 {
+        entries => {
+            List::Empty => {},
+            List::Link(node) => {
+                $child = directory.children[(node.item.hash / divisor) % 16];
+                &child = Bucket::Leaf(list_prepend(bucket_entries(child), node.item));
+                entries = node.tail;
+            },
+        };
+    }
+    &bucket = Bucket::Branch(directory);
 }
 
 fn entry_matches<K, V>(entry: Entry<K, V>, key: K) -> bool { entry.key == key }
@@ -134,8 +163,9 @@ fn entry_matches<K, V>(entry: Entry<K, V>, key: K) -> bool { entry.key == key }
 @fn hash_map_len<K, V, H>(table: HashMap<K, V, H>) -> usize { table.len + 0 }
 
 @fn hash_map_get<K, V, H>(table: HashMap<K, V, H>, key: K) -> Result<V, str> {
-    $bucket = hash_bucket(table, key);
-    $entries = bucket.entries;
+    $hash: usize = table.hash(key);
+    $position = hash_bucket(table.root, hash);
+    $entries = bucket_entries(position.bucket);
     * list_len(entries) > 0 {
         entries => {
             List::Empty => {},
@@ -149,7 +179,7 @@ fn entry_matches<K, V>(entry: Entry<K, V>, key: K) -> bool { entry.key == key }
 }
 
 fn remove_entry<K, V>(bucket: Bucket<K, V>, key: K) -> bool {
-    $entries = bucket.entries;
+    $entries = bucket_entries(bucket);
     $prefix: List<Entry<K, V>> = List::Empty;
     * list_len(entries) > 0 {
         entries => {
@@ -166,7 +196,7 @@ fn remove_entry<K, V>(bucket: Bucket<K, V>, key: K) -> bool {
                             },
                         };
                     }
-                    &bucket = .{ entries = tail };
+                    &bucket = Bucket::Leaf(tail);
                     return true;
                 }
                 prefix = list_prepend(prefix, node.item);
@@ -179,16 +209,31 @@ fn remove_entry<K, V>(bucket: Bucket<K, V>, key: K) -> bool {
 
 // Returns true when the key was absent and false when its value was replaced.
 @fn hash_map_put<K, V, H>(table: HashMap<K, V, H>, key: K, value: V) -> bool {
-    $bucket = hash_bucket(table, key);
+    $hash: usize = table.hash(key) + 0;
+    $position = hash_bucket(table.root, hash);
+    $bucket = position.bucket;
     $replaced = remove_entry(bucket, key);
-    $entry: Entry<K, V> = .{ key = mem::clone(key), value = value };
-    &bucket = .{ entries = list_prepend(bucket.entries, entry) };
+    $entry: Entry<K, V> = .{ key = mem::clone(key), value = value, hash = hash };
+    $previous = bucket_entries(bucket);
+    $entries = list_prepend(previous, entry);
+    $split = previous => {
+        List::Empty => false,
+        List::Link(node) => node.item.hash != hash && node.len >= 8,
+    };
+    // Split only when the new hash can eventually separate from the previous head.
+    ? !replaced && position.depth < 16 && split {
+        split_bucket(bucket, entries, position.depth);
+    } ! {
+        &bucket = Bucket::Leaf(entries);
+    }
     ? !replaced { &table.len += 1; }
     replaced == false
 }
 
 @fn hash_map_remove<K, V, H>(table: HashMap<K, V, H>, key: K) -> bool {
-    ? remove_entry(hash_bucket(table, key), key) {
+    $hash: usize = table.hash(key);
+    $position = hash_bucket(table.root, hash);
+    ? remove_entry(position.bucket, key) {
         &table.len -= 1;
         return true;
     }
