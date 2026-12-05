@@ -310,6 +310,44 @@ pub struct Function {
     pub body: Block,
 }
 
+impl Function {
+    /// These by-value helpers implement the private packed buffer. Their buffer argument
+    /// can be transferred: they only inspect it or forward it to the checked write kernel.
+    /// Keep ordinary call leases for user functions, methods and every other parameter.
+    pub fn consumes_octet_parameter(&self, ordinal: usize) -> bool {
+        if self.receiver || ordinal != 0 {
+            return false;
+        }
+        let Some(&local) = self.parameters.first() else {
+            return false;
+        };
+        let Type::CellEnum { name, variants } = &self.locals[local].ty else {
+            return false;
+        };
+        let Some(module) = name.strip_suffix(".Buffer") else {
+            return false;
+        };
+        let Some((owner, function)) = self.name.rsplit_once('.') else {
+            return false;
+        };
+        module == owner
+            && matches!(variants.as_slice(),
+                [(variant, Some(Type::Scalar(Scalar::Octets)))] if variant == "Data")
+            && matches!(
+                function,
+                "storage"
+                    | "write"
+                    | "write_u8"
+                    | "write_u16_le"
+                    | "write_u16_be"
+                    | "write_u32_le"
+                    | "write_u32_be"
+                    | "write_u64_le"
+                    | "write_u64_be"
+            )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Local {
     pub name: String,

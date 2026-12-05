@@ -8,14 +8,14 @@ use std::rc::Rc;
 pub(super) fn evaluate(
     op: PrimitiveOp,
     args: &[Expression],
-    values: &[Value],
+    values: &mut [Value],
     span: Span,
 ) -> Result<Value, RuntimeError> {
     use PrimitiveOp::*;
     if let Octets(op) = op {
         return super::octets::evaluate(op, values, span);
     }
-    Ok(match (op, values) {
+    Ok(match (op, &*values) {
         (Format, values) => {
             let mut text = String::new();
             for value in values {

@@ -25,7 +25,13 @@ pub(super) fn prune(function: &mut Function) {
             )
             .then_some(id)
         })
-        .filter(|id| !function.parameters.contains(id))
+        .filter(|id| {
+            function
+                .parameters
+                .iter()
+                .position(|parameter| parameter == id)
+                .is_none_or(|ordinal| function.consumes_octet_parameter(ordinal))
+        })
         .collect();
     let pass = Pass {
         tracked: &tracked,

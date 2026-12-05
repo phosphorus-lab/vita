@@ -252,3 +252,101 @@ fn hex_normalization_works_without_cli_host_services() {
         vita::interpreter::Value::Boolean(true)
     );
 }
+
+#[test]
+fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
+    let scratch = Scratch::new();
+    std::fs::write(
+        scratch.0.join("test.vita"),
+        r#"
+        #stdlib::bytes;
+        fn first(data) -> u64 {
+            bytes::read_u8(data, 0) => {
+                Result::Ok(number) => number,
+                Result::Err(_) => 999,
+            }
+        }
+        bytes::write_u8(bytes::new(100003), 0, 41) => {
+            Result::Ok(data) => print(first(data)),
+            Result::Err(_) => print(999),
+        };
+        $named = bytes::new(100019);
+        bytes::write_u8(named, 0, 42) => {
+            Result::Ok(data) => print(first(data)),
+            Result::Err(_) => print(999),
+        };
+        $shared = bytes::new(100043);
+        $alias = shared;
+        bytes::write_u8(shared, 0, 43) => {
+            Result::Ok(data) => print(first(data)),
+            Result::Err(_) => print(999),
+        };
+        print(first(alias));
+        "#,
+    )
+    .unwrap();
+    let vitac = |args: &[&str]| {
+        output(
+            Command::new(env!("CARGO_BIN_EXE_vitac"))
+                .args(args)
+                .current_dir(&scratch.0)
+                .output()
+                .unwrap(),
+        )
+    };
+    let expected = b"41\n42\n43\n0\n";
+    assert_eq!(vitac(&["run", "test.vita"]), expected);
+    vitac(&["emit-llvm", "test.vita", "-o", "test.ll"]);
+    let llvm = scratch.0.join("test.ll");
+    let ir = std::fs::read_to_string(&llvm).unwrap();
+    let copy = "define internal void @__vita_raw_copy_bytes(i64 %to, i64 %from, i64 %size) {\n";
+    assert!(ir.contains(copy));
+    std::fs::write(
+        &llvm,
+        ir.replace(
+            copy,
+            &format!("declare void @count_copy(i64)\n{copy}  call void @count_copy(i64 %size)\n"),
+        ),
+    )
+    .unwrap();
+    let counter = scratch.0.join("count.c");
+    std::fs::write(
+        &counter,
+        r#"
+        #include <assert.h>
+        #include <stddef.h>
+        static const size_t payloads[] = {100003, 100019, 100043};
+        static unsigned allocations[3], copies[3];
+        void *__real_malloc(size_t);
+        void *__wrap_malloc(size_t n) {
+            for (size_t i = 0; i < 3; ++i)
+                if (n == payloads[i] + 8) ++allocations[i];
+            return __real_malloc(n);
+        }
+        void count_copy(size_t n) {
+            for (size_t i = 0; i < 3; ++i)
+                if (n == payloads[i]) ++copies[i];
+        }
+        __attribute__((destructor)) static void verify(void) {
+            assert(allocations[0] == 1 && copies[0] == 0);
+            assert(allocations[1] == 1 && copies[1] == 0);
+            assert(allocations[2] == 2 && copies[2] == 1);
+        }
+        "#,
+    )
+    .unwrap();
+    for level in ["-O0", "-O2"] {
+        let binary = scratch.0.join("test-program");
+        output(
+            Command::new("clang")
+                .arg(level)
+                .arg(&llvm)
+                .arg(&counter)
+                .args(["-Wl,--wrap=malloc", "-o"])
+                .arg(&binary)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(output(Command::new(binary).output().unwrap()), expected);
+    }
+}

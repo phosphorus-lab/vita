@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::sync::OnceLock;
 
-use vita_core::ir::PrimitiveOp;
+use vita_core::ir::{OctetOp, PrimitiveOp};
 
 use super::{Emitter, Expression, FailureKind, Scalar, Span, scalars};
 
@@ -61,6 +61,11 @@ impl Emitter<'_, '_> {
             let value = self.expression(arg)?;
             self.track_value(&value, &arg.ty);
             values.push(value);
+        }
+        if op == PrimitiveOp::Octets(OctetOp::Write) {
+            // The first operand stays on the cleanup stack while evaluating
+            // the other arguments. The write runtime takes it at the call.
+            self.temporaries.remove(depth);
         }
         let result = match op {
             PrimitiveOp::Octets(op) => self.octet_operation(op, &values, expression.span),

@@ -90,6 +90,7 @@ pub(crate) static OCTETS: Module = Module {
         ("copy_bytes", &[WORD, WORD, WORD], Type::Unit),
         ("store_word", &[WORD, WORD], Type::Unit),
         ("make_text", &[WORD, WORD], Type::Scalar(WIDE)),
+        ("load_word", &[WORD], Type::Scalar(WORD)),
         ("octets_release", &[WIDE], Type::Unit),
     ],
 };

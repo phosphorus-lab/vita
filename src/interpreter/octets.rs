@@ -19,7 +19,11 @@ fn buffer(size: usize, span: Span) -> Result<Vec<u8>, RuntimeError> {
     Ok(output)
 }
 
-pub(super) fn evaluate(op: OctetOp, values: &[Value], span: Span) -> Result<Value, RuntimeError> {
+pub(super) fn evaluate(
+    op: OctetOp,
+    values: &mut [Value],
+    span: Span,
+) -> Result<Value, RuntimeError> {
     use Value::{Boolean, Integer, Octets, Text};
     // Public wrappers report range errors before calling these kernels. At the ABI,
     // an invalid range returns zero (read) or an empty buffer (write/slice).
@@ -104,19 +108,100 @@ pub(super) fn evaluate(op: OctetOp, values: &[Value], span: Span) -> Result<Valu
             let Some(range) = word_range(*at, *n, data.len()) else {
                 return Ok(Octets(Rc::from([])));
             };
-            let mut out = Rc::<[u8]>::clone(data);
-            let dest = &mut Rc::make_mut(&mut out)[range];
+            // Use the evaluated operand's reference so its last use can update in place.
+            let dest = &mut Rc::make_mut(data)[range];
             let word = *value as u64;
             if *little {
                 dest.copy_from_slice(&word.to_le_bytes()[..*n as usize]);
             } else {
                 dest.copy_from_slice(&word.to_be_bytes()[8 - *n as usize..]);
             }
-            Octets(out)
+            Octets(Rc::clone(data))
         }
         (OctetOp::ToText, [Octets(bytes)]) => {
             Text(Rc::from(std::str::from_utf8(bytes).unwrap_or("")))
         }
         _ => unreachable!("checked octets signature"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::{Interpreter, StackBudget};
+    use std::{cell::RefCell, io, path::Path};
+
+    fn payload(value: &Value) -> Value {
+        let Value::CellMap(map, _) = value else {
+            panic!("expected enum, got {value:?}");
+        };
+        map.borrow()[1].clone()
+    }
+
+    fn buffer_storage(value: &Value) -> Rc<[u8]> {
+        let Value::Cell(cell, _) = payload(value) else {
+            panic!("expected a buffer payload cell");
+        };
+        let Value::Octets(data) = cell.borrow().clone() else {
+            panic!("expected packed bytes");
+        };
+        data
+    }
+
+    #[test]
+    fn public_write_reuses_unique_storage_and_detaches_shared_storage() {
+        let program = crate::redesign_prepare::compile_path(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("main.vita"),
+            "#stdlib::bytes; bytes::write_u16_be(bytes::new(4), 1, 258);",
+            None,
+            false,
+        )
+        .unwrap();
+        let find = |name: &str| {
+            program
+                .functions
+                .iter()
+                .position(|function| function.name.ends_with(name))
+                .unwrap_or_else(|| panic!("checked function {name} missing"))
+        };
+        let mut interpreter = Interpreter {
+            program: &program,
+            fuel: 10_000,
+            worker_fuel: None,
+            input: &mut io::empty(),
+            output: &mut |_| {},
+            observations: None,
+            c_library: None,
+            cli_host: None,
+            current: program.entry,
+            stack: StackBudget::current(),
+            last_span: Span { line: 1, column: 1 },
+        };
+        let integer = |value| Value::Cell(Rc::new(RefCell::new(Value::Integer(value))), false);
+        let make = |interpreter: &mut Interpreter<'_, '_>| {
+            interpreter.call(find(".new"), vec![integer(4)]).unwrap()
+        };
+        let write = |interpreter: &mut Interpreter<'_, '_>, buffer| {
+            let result = interpreter
+                .call(
+                    find(".write_u16_be"),
+                    vec![buffer, integer(1), integer(258)],
+                )
+                .unwrap();
+            buffer_storage(&payload(&result))
+        };
+
+        let unique = make(&mut interpreter);
+        let original_ptr = buffer_storage(&unique).as_ptr();
+        let written = write(&mut interpreter, unique);
+        assert_eq!(written.as_ptr(), original_ptr);
+        assert_eq!(written.as_ref(), &[0, 1, 2, 0]);
+
+        let original = make(&mut interpreter);
+        let written = write(&mut interpreter, original.clone());
+        let original = buffer_storage(&original);
+        assert!(!Rc::ptr_eq(&written, &original));
+        assert_eq!(written.as_ref(), &[0, 1, 2, 0]);
+        assert_eq!(original.as_ref(), &[0, 0, 0, 0]);
+    }
 }

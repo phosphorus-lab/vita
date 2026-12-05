@@ -80,10 +80,19 @@ fn read(source: usize, length: usize, offset: usize, width: usize, little: bool)
     value
 }
 
-fn write(source: usize, length: usize, offset: usize, width: usize, value: usize, little: bool) -> i128 {
-    ? width == 0 || width > 8 || offset > length || width > length - offset { return 0; }
-    $output = buffer(length);
-    copy_bytes(output, source, length);
+// The caller transfers one reference to bytes. Only its unique owned backing
+// may be written in place. Shared and borrowed backings keep their old values.
+fn write(bytes: i128, source: usize, length: usize, offset: usize, width: usize, value: usize, little: bool) -> i128 {
+    ? width == 0 || width > 8 || offset > length || width > length - offset {
+        octets_release(bytes);
+        return 0;
+    }
+    $output = source;
+    ? bytes >= 0 || load_word(source - 8) != 1 {
+        output = buffer(length);
+        copy_bytes(output, source, length);
+        octets_release(bytes);
+    }
     $remaining = value;
     $index: usize = 0;
     * index < width {

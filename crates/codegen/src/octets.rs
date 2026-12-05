@@ -39,8 +39,8 @@ impl Emitter<'_, '_> {
                 values[1], values[2], values[3]
             ),
             OctetOp::Write => format!(
-                "i128 @__vita_rt_octets_write(i64 {address}, i64 {length}, i64 {}, i64 {}, i64 {}, i1 {})",
-                values[1], values[2], values[3], values[4]
+                "i128 @__vita_rt_octets_write(i128 {}, i64 {address}, i64 {length}, i64 {}, i64 {}, i64 {}, i1 {})",
+                values[0], values[1], values[2], values[3], values[4]
             ),
             OctetOp::Slice => format!(
                 "i128 @__vita_rt_octets_slice(i64 {address}, i64 {length}, i64 {}, i64 {})",

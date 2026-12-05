@@ -1999,16 +1999,19 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         &mut self,
         arguments: &'a [Expression],
         args: &mut Vec<String>,
+        consumes: impl Fn(usize) -> bool,
     ) -> Option<Vec<(String, &'a Type)>> {
         let mut leases = Vec::new();
-        for argument in arguments {
+        for (ordinal, argument) in arguments.iter().enumerate() {
             let value = self.expression(argument)?;
             if is_owned_cell(&argument.ty) {
                 let pointer = self.cell_pointer(&value);
                 self.track_reference(&pointer, &argument.ty);
-                self.line(format!("call void @__vita_cell_retain(ptr {pointer})"));
-                self.track_reference(&pointer, &argument.ty);
-                leases.push((pointer, &argument.ty));
+                if !consumes(ordinal) {
+                    self.line(format!("call void @__vita_cell_retain(ptr {pointer})"));
+                    self.track_reference(&pointer, &argument.ty);
+                    leases.push((pointer, &argument.ty));
+                }
             } else {
                 self.track_value(&value, &argument.ty);
             }
@@ -2666,7 +2669,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                             "insertvalue {{ ptr, i1 }} {argument}, i1 {permission}, 1"
                         ));
                         let mut args = vec![format!("{{ ptr, i1 }} {argument}")];
-                        let leases = self.call_arguments(arguments, &mut args)?;
+                        let leases = self.call_arguments(arguments, &mut args, |ordinal| {
+                            method.consumes_octet_parameter(ordinal + 1)
+                        })?;
                         let layout = abi_result(method);
                         let symbol = self.function_reference(*function);
                         let pair =
@@ -2742,8 +2747,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 arguments,
             } => {
                 let mut args = Vec::new();
-                let leases = self.call_arguments(arguments, &mut args)?;
-                let layout = ty(&self.program.functions[*function].result);
+                let callee = &self.program.functions[*function];
+                let leases = self.call_arguments(arguments, &mut args, |ordinal| {
+                    callee.consumes_octet_parameter(ordinal)
+                })?;
+                let layout = ty(&callee.result);
                 let symbol = self.function_reference(*function);
                 let call = format!("call {layout} {symbol}({})", args.join(", "));
                 let result = if layout == "void" {

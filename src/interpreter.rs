@@ -436,10 +436,16 @@ impl Interpreter<'_, '_> {
         }
         // A call owns the access established by its arguments through return, even
         // if the callee rebinds a parameter or the caller has no later local uses.
+        // Private Buffer routines can take ownership of their evaluated arguments.
+        let callee = &self.program.functions[function];
         let leases: Vec<_> = arguments
             .iter()
-            .filter(|value| matches!(value, Value::Cell(..) | Value::CellMap(..)))
-            .cloned()
+            .enumerate()
+            .filter(|&(ordinal, value)| {
+                matches!(value, Value::Cell(..) | Value::CellMap(..))
+                    && !callee.consumes_octet_parameter(ordinal)
+            })
+            .map(|(_, value)| value.clone())
             .collect();
         let caller = std::mem::replace(&mut self.current, function);
         let result = self.invoke(function, arguments);
@@ -929,11 +935,11 @@ impl Interpreter<'_, '_> {
                 result_value(result)
             }
             ExpressionKind::Primitive { op, args } => {
-                let values = args
+                let mut values = args
                     .iter()
                     .map(|argument| self.expression(argument, locals))
                     .collect::<Result<Vec<_>, _>>()?;
-                primitives::evaluate(*op, args, &values, span)?
+                primitives::evaluate(*op, args, &mut values, span)?
             }
             ExpressionKind::Storage { op, args } => {
                 let operands = args
