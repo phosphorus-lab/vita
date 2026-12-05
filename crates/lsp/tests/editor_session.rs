@@ -121,3 +121,33 @@ fn live_imports_diagnostics_and_utf16_hover() {
     );
     assert_eq!(diagnostics(3), &json!([]));
 }
+
+#[test]
+fn untitled_documents_keep_separate_semantic_results() {
+    let a = "untitled:Untitled-1";
+    let b = "untitled:Untitled-2";
+    let messages = session(vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        open(a, "$value: i32 = false;"),
+        open(b, "$value = true; print(value);"),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{
+            "textDocument":{"uri":b},"position":{"line":0,"character":22}}}),
+        change(a, "$value: i32 = 1;", 2),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}),
+        notification("exit", Value::Null),
+    ]);
+    assert!(messages.iter().any(|m| {
+        m["params"]["uri"] == a
+            && m["params"]["diagnostics"][0]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("expected i32"))
+    }));
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["id"] == 2 && m["result"]["contents"]["value"] == "bool")
+    );
+    assert!(messages.iter().any(|m| m["params"]["uri"] == a
+        && m["params"]["version"] == 2
+        && m["params"]["diagnostics"] == json!([])));
+}

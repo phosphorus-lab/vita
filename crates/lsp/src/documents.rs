@@ -8,6 +8,7 @@ use vita::redesign::HoverInfo;
 #[derive(Default)]
 pub(crate) struct Documents {
     open: BTreeMap<String, Document>,
+    next_scratch: u64,
     // Published params include the document version, so that clear notifications
     // and notifications for edits with identical errors carry the current version.
     published: BTreeMap<String, Value>,
@@ -32,8 +33,22 @@ impl Document {
 
 impl Documents {
     pub(crate) fn open(&mut self, uri: &str, text: &str, version: i64) -> Vec<Value> {
-        let Some(path) = Url::parse(uri).ok().and_then(|url| url.to_file_path().ok()) else {
+        let Ok(url) = Url::parse(uri) else {
             return vec![];
+        };
+        let path = match url.scheme() {
+            "file" => match url.to_file_path() {
+                Ok(path) => path,
+                Err(_) => return vec![],
+            },
+            "untitled" => {
+                // An analysis identity only. No temporary file is created or saved.
+                self.next_scratch += 1;
+                std::env::temp_dir()
+                    .join(format!("vita-lsp-{}", std::process::id()))
+                    .join(format!("untitled-{}.vita", self.next_scratch))
+            }
+            _ => return vec![],
         };
         self.open.insert(
             uri.to_owned(),

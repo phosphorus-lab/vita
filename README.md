@@ -29,7 +29,7 @@ cargo run --offline -- build tests/fixtures/foundation/sum.vita -o build/sum -O2
 
 ### Editor support with `vita-lsp`
 
-`vita-lsp` serves redesigned `.vita` files over stdio. It uses the compiler to show local variable types on hover and publish the first syntax or type error encountered in each check. It reads unsaved editor buffers, including open imports. A generic expression with conflicting types across checked specializations has no single hover type.
+`vita-lsp` serves redesigned `.vita` files over stdio. It uses the compiler to show local variable types on hover and publish the first syntax or type error encountered in each check. It reads unsaved edits to file-backed buffers, including open imports, and checks unnamed editor buffers in memory. Save an unnamed buffer to give its relative imports a project directory. A generic expression with conflicting types across checked specializations has no single hover type.
 
 Build the server and put its directory on the editor's `PATH`:
 
