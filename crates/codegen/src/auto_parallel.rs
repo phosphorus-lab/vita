@@ -1,6 +1,6 @@
 //! Experimental, proof-gated parallel reduction for hosted usize range counts.
-//! Workers can only see an index and copied words. The verifier accepts no
-//! addresses, calls, I/O, cleanup or stores apart from the two private reductions.
+//! Workers read copied words or a scoped read-only array map. Checked IR must
+//! account for every effect before codegen can publish either to workers.
 
 use super::dense_array::word_local;
 use super::dense_count::{Bound, CountLoop};
@@ -145,7 +145,7 @@ impl Guards<'_, '_, '_> {
     }
 }
 
-fn worker(name: &str, captures: usize, left: &Word, predicate: &str, right: &Word) -> String {
+fn worker(name: &str, captures: usize, comparison: &str) -> String {
     let mut code = format!("define internal i64 {name}(ptr %ctx, i64 %chunk) {{\nentry:\n");
     // Context layout: [up to nine chunk boundaries, read-only scalar captures...].
     code.push_str("  %lo.ptr = getelementptr i64, ptr %ctx, i64 %chunk\n  %hi.ptr = getelementptr i64, ptr %lo.ptr, i64 1\n  %lo = load i64, ptr %lo.ptr\n  %hi = load i64, ptr %hi.ptr\n");
@@ -153,12 +153,36 @@ fn worker(name: &str, captures: usize, left: &Word, predicate: &str, right: &Wor
         writeln!(code,"  %ptr.{i} = getelementptr i64, ptr %ctx, i64 {}\n  %capture.{i} = load i64, ptr %ptr.{i}",i+9).unwrap();
     }
     code.push_str("  br label %loop\nloop:\n  %i = phi i64 [ %lo, %entry ], [ %next, %loop ]\n  %count = phi i64 [ 0, %entry ], [ %sum, %loop ]\n");
-    let mut reg = 0;
-    let lhs = left.worker_value(&mut code, &mut reg);
-    let rhs = right.worker_value(&mut code, &mut reg);
-    writeln!(code, "  %matches = icmp {predicate} i64 {lhs}, {rhs}").unwrap();
+    code.push_str(comparison);
     code.push_str("  %bit = zext i1 %matches to i64\n  %sum = add nuw i64 %count, %bit\n  %next = add nuw i64 %i, 1\n  %more = icmp ult i64 %next, %hi\n  br i1 %more, label %loop, label %done\ndone:\n  ret i64 %sum\n}\n");
     code
+}
+
+/// A managed i32 map can be borrowed until the scoped join: CountLoop admits
+/// no calls or writes to the map or its aliases, and its raw value reader
+/// neither materializes element cells nor updates reference counts.
+fn array_source(
+    ir: &Emitter<'_, '_>,
+    spec: &CountLoop<'_>,
+    lhs: &Expression,
+    rhs: &Expression,
+) -> Option<(usize, i128)> {
+    let ExpressionKind::CellRead(cell) = &lhs.kind else {
+        return None;
+    };
+    let (slot, base, index) = super::dense_array::direct_read(cell)?;
+    let ExpressionKind::Integer(needle) = rhs.kind else {
+        return None;
+    };
+    if lhs.ty != Type::Scalar(super::PACKED_I32)
+        || rhs.ty != lhs.ty
+        || !matches!(base.kind, ExpressionKind::Local(_))
+        || word_local(index) != Some(spec.index)
+        || ir.dense_arrays.contains_key(&slot)
+    {
+        return None;
+    }
+    Some((slot, needle))
 }
 
 pub(super) fn emit(
@@ -188,11 +212,34 @@ pub(super) fn emit(
         _ => return None,
     };
     let mut captures = Vec::new();
-    let left = Word::verify(left, &spec, &mut captures)?;
-    let right = Word::verify(right, &spec, &mut captures)?;
-    if !left.varies() && !right.varies() {
-        return None;
-    }
+    let array = array_source(ir, &spec, left, right);
+    let mut comparison = String::new();
+    let mut arithmetic = None;
+    let (min_trip, rule, capture_count) = if let Some((_, needle)) = array {
+        // Unlike usize arithmetic, i32 array ordering is signed.
+        let predicate = match operation {
+            Binary::Less => "slt",
+            Binary::LessEqual => "sle",
+            Binary::Greater => "sgt",
+            Binary::GreaterEqual => "sge",
+            _ => predicate,
+        };
+        writeln!(comparison, "  %map = inttoptr i64 %capture.0 to ptr\n  %element = call i32 @__vita_array_read_i32(ptr %map, i64 %i)\n  %matches = icmp {predicate} i32 %element, {needle}").unwrap();
+        // A managed read traverses the logical index map on every iteration.
+        (65_536, "array-count/v1", 1)
+    } else {
+        let left = Word::verify(left, &spec, &mut captures)?;
+        let right = Word::verify(right, &spec, &mut captures)?;
+        if !left.varies() && !right.varies() {
+            return None;
+        }
+        let mut reg = 0;
+        let lhs = left.worker_value(&mut comparison, &mut reg);
+        let rhs = right.worker_value(&mut comparison, &mut reg);
+        writeln!(comparison, "  %matches = icmp {predicate} i64 {lhs}, {rhs}").unwrap();
+        arithmetic = Some((left, right));
+        (MIN_TRIP, "range-count/v1", captures.len())
+    };
 
     let name = format!(
         "@__vita_auto_range_count_{}",
@@ -200,13 +247,13 @@ pub(super) fn emit(
     );
     ir.globals
         .count_workers
-        .push(worker(&name, captures.len(), &left, predicate, &right));
+        .push(worker(&name, capture_count, &comparison));
     let serial = ir.fresh_label();
     let validate = ir.fresh_label();
     let commit = ir.fresh_label();
     let joined = ir.fresh_label();
     ir.line(format!(
-        "; auto-parallel range-count/v1 line {}",
+        "; auto-parallel {rule} line {}",
         condition.span.line
     ));
     let start = ir.value(format!("load i64, ptr %slot.{}", spec.index));
@@ -216,7 +263,7 @@ pub(super) fn emit(
     };
     let nonempty = ir.value(format!("icmp ult i64 {start}, {end}"));
     let trip = ir.value(format!("sub i64 {end}, {start}"));
-    let large = ir.value(format!("icmp uge i64 {trip}, {MIN_TRIP}"));
+    let large = ir.value(format!("icmp uge i64 {trip}, {min_trip}"));
     let candidate = ir.value(format!("and i1 {nonempty}, {large}"));
     ir.conditional(&candidate, &validate, &serial);
     ir.label(&validate);
@@ -236,10 +283,25 @@ pub(super) fn emit(
         fallback: &serial,
     };
     proof.require(&fits);
-    left.range(&mut proof);
-    right.range(&mut proof);
+    if let Some((left, right)) = arithmetic {
+        left.range(&mut proof);
+        right.range(&mut proof);
+    }
+    if let Some((slot, _)) = array {
+        let reference = proof
+            .ir
+            .value(format!("load {{ ptr, i1 }}, ptr %slot.{slot}"));
+        let map = proof.ir.cell_pointer(&reference);
+        let len = proof
+            .ir
+            .value(format!("call i64 @__vita_array_length(ptr {map})"));
+        let inside = proof.ir.value(format!("icmp ule i64 {end}, {len}"));
+        proof.require(&inside);
+        let address = proof.ir.value(format!("ptrtoint ptr {map} to i64"));
+        proof.values.push(address);
+    }
     let values = proof.values;
-    let capacity = ir.value(format!("udiv i64 {trip}, {}", MIN_TRIP / 2));
+    let capacity = ir.value(format!("udiv i64 {trip}, {}", min_trip / 2));
     let ctx = ir.primitive_slot(format!("[{} x i64]", 9 + values.len()));
     for (i, v) in values.into_iter().enumerate() {
         let i = 9 + i;

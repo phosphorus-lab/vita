@@ -23,6 +23,36 @@ fn main() {
 }
 "#;
 
+const THREAD_PROBE: &str = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
+int __wrap_sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set) {
+    CPU_ZERO(set);
+    CPU_SET(0, set);
+    int capacity = getenv("ONE_CPU") ? 1 : getenv("THREE_CPUS") ? 3 : 16;
+    for (int i = 1; i < capacity; ++i) CPU_SET(i, set);
+    return 0;
+}
+int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *x) {
+    fputs("dispatch\n", stderr);
+    static int attempts;
+    ++attempts;
+    if (getenv("DENY_SPAWN") || (getenv("DENY_FOURTH") && attempts == 4)) return EAGAIN;
+    return __real_pthread_create(t, a, f, x);
+}
+int __real_pthread_join(pthread_t, void **);
+int __wrap_pthread_join(pthread_t t, void **out) {
+    int result = __real_pthread_join(t, out);
+    if (!result) fputs("joined\n", stderr);
+    return result;
+}
+"#;
+
 fn success(output: Output) -> Vec<u8> {
     assert!(
         output.status.success(),
@@ -55,39 +85,7 @@ fn proof_dispatch_and_checked_fallback_match_the_serial_executable() {
     );
     // Override capacity so this also exercises dispatch on a one-CPU CI host.
     // The successful path still starts and joins a real POSIX thread.
-    fs::write(
-        dir.0.join("probe.c"),
-        r#"
-#define _GNU_SOURCE
-#include <pthread.h>
-#include <sched.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <errno.h>
-int __wrap_sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set) {
-    CPU_ZERO(set);
-    CPU_SET(0, set);
-    int capacity = getenv("ONE_CPU") ? 1 : getenv("THREE_CPUS") ? 3 : 16;
-    for (int i = 1; i < capacity; ++i) CPU_SET(i, set);
-    return 0;
-}
-int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
-int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *x) {
-    fputs("dispatch\n", stderr);
-    static int attempts;
-    ++attempts;
-    if (getenv("DENY_SPAWN") || (getenv("DENY_FOURTH") && attempts == 4)) return EAGAIN;
-    return __real_pthread_create(t, a, f, x);
-}
-int __real_pthread_join(pthread_t, void **);
-int __wrap_pthread_join(pthread_t t, void **out) {
-    int result = __real_pthread_join(t, out);
-    if (!result) fputs("joined\n", stderr);
-    return result;
-}
-"#,
-    )
-    .unwrap();
+    fs::write(dir.0.join("probe.c"), THREAD_PROBE).unwrap();
     for level in ["-O0", "-O2"] {
         success(vitac(&["count.vita", level, "-o", "serial"]));
         success(
@@ -211,5 +209,123 @@ fn incremental_build_distinguishes_parallel_and_serial_artifacts() {
             parallel
         );
         assert_eq!(success(Command::new(exe).output().unwrap()), b"149798\n");
+    }
+}
+
+#[test]
+fn array_workers_borrow_a_slice_and_observe_shared_and_detached_elements() {
+    let dir = Scratch::new();
+    let prefix = "#stdlib::process; fn main() {";
+    let body = r#"
+        $view = a[1..65540];
+        &a[32770] = -7;
+        view[3] = -2;
+        $i: usize = 1;
+        $end = usize::parse(process::arg(1)).unwrap();
+        $count = usize::parse(process::arg(2)).unwrap();
+        print(42);
+        * i < end { ? view[i] < 0 { count += 1; } i += 1; }
+        print(i); print(count); print(a[4]); print(view[3]);
+    }"#;
+    let source = format!("{prefix} $a = [{}1]; {body}", "1,".repeat(65540));
+    fs::write(dir.0.join("view.vita"), source).unwrap();
+    let vitac = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ir = success(vitac(&["emit-llvm", "view.vita", FLAG]));
+    assert!(String::from_utf8_lossy(&ir).contains("auto-parallel array-count/v1"));
+    fs::write(dir.0.join("view.ll"), ir).unwrap();
+    fs::write(dir.0.join("probe.c"), THREAD_PROBE).unwrap();
+    success(
+        Command::new("opt")
+            .current_dir(&dir.0)
+            .args(["-passes=verify", "-disable-output", "view.ll"])
+            .output()
+            .unwrap(),
+    );
+    for level in ["-O0", "-O2"] {
+        success(vitac(&[level, "view.vita", "-o", "serial"]));
+        success(
+            Command::new("clang")
+                .current_dir(&dir.0)
+                .args([
+                    level,
+                    "view.ll",
+                    "probe.c",
+                    "-Wl,--wrap=sched_getaffinity,--wrap=pthread_create,--wrap=pthread_join",
+                    "-pthread",
+                    "-lm",
+                    "-o",
+                    "auto",
+                ])
+                .output()
+                .unwrap(),
+        );
+        for (end, initial, spawned) in [
+            ("65538", "5", true),
+            ("18", "5", false),
+            ("65540", "5", false),
+            ("65538", "18446744073709551615", false),
+        ] {
+            let run = |name: &str| {
+                Command::new(dir.0.join(name))
+                    .args([end, initial])
+                    .env_remove("ONE_CPU")
+                    .env_remove("DENY_SPAWN")
+                    .env_remove("DENY_FOURTH")
+                    .output()
+                    .unwrap()
+            };
+            let serial = run("serial");
+            let parallel = run("auto");
+            assert_eq!(serial.status, parallel.status);
+            assert_eq!(serial.stdout, parallel.stdout);
+            let mut expected = Vec::new();
+            if spawned {
+                expected.extend_from_slice(b"dispatch\njoined\n");
+                assert_eq!(parallel.stdout, b"42\n65538\n7\n1\n-2\n");
+            }
+            expected.extend(serial.stderr);
+            assert_eq!(parallel.stderr, expected);
+        }
+    }
+}
+
+#[test]
+fn array_count_preserves_interpreter_results_and_rejects_effects() {
+    let dir = Scratch::new();
+    let body = "$a = [0, 3, 7, 0, 0]; $view = a[1..5]; $i: usize = 0; $n: usize = 0; * i < 4 { ? view[i] == 0 { n += 1; } i += 1; } print(n);";
+    for (step, eligible) in [
+        ("n += 1;", true),
+        ("n += 1; &a[2] = 0;", false),
+        ("print(i); n += 1;", false),
+    ] {
+        fs::write(dir.0.join("small.vita"), body.replace("n += 1;", step)).unwrap();
+        let vitac = |args: &[&str]| {
+            success(
+                Command::new(env!("CARGO_BIN_EXE_vitac"))
+                    .current_dir(&dir.0)
+                    .args(args)
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let ir = vitac(&["emit-llvm", "small.vita", FLAG]);
+        assert_eq!(
+            String::from_utf8_lossy(&ir).contains("auto-parallel array-count/v1"),
+            eligible
+        );
+        let expected = vitac(&["run", "small.vita"]);
+        for level in ["-O0", "-O2"] {
+            vitac(&[level, FLAG, "small.vita", "-o", "app"]);
+            assert_eq!(
+                success(Command::new(dir.0.join("app")).output().unwrap()),
+                expected
+            );
+        }
     }
 }
