@@ -1,12 +1,14 @@
 pub mod modules;
 // Runtime code is compiled once by the same by-value Checked IR emitter used
-// for foundation functions. It cannot allocate a Vita cell to implement one.
+// for application functions. It cannot allocate a Vita cell to implement one.
 use super::{Emitter, Globals, encode_text};
 use std::fmt::Write;
 use vita_core::ir::{Scalar, Type};
 
+mod check;
+
 pub fn lower(source: &str, module: &str, bindings: &[(&str, &[Scalar], Type)]) -> String {
-    let (program, strings) = vita_foundation::compile_bootstrap(source, bindings)
+    let (program, strings) = check::compile(source, bindings, &|_, _, _| {})
         .unwrap_or_else(|e| panic!("runtime/bootstrap/{module}.vita: {e}"));
     let mut globals = Globals::default();
     let internal = format!("@__vita_rt_{module}_");

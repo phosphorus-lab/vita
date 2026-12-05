@@ -205,6 +205,23 @@ fn bootstrap_sources_check_with_their_native_abi() {
 }
 
 #[test]
+fn bootstrap_rejects_calls_outside_its_scalar_runtime() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/bootstrap/memory.vita");
+    for (source, reason) in [
+        ("fn helper() { main(); }", "unknown function `main`"),
+        ("fn first() { next(); } fn next() { first(); }", "recursive"),
+        ("fn helper(n: usize) { n = 0; }", "immutable"),
+        ("fn cstr() {}", "reserved"),
+        ("fn helper() { let n: usize = 1; }", "expected"),
+    ] {
+        let error = analyze_redesign_buffer(&path, source, &HashMap::new())
+            .diagnostic
+            .expect(source);
+        assert!(error.message.contains(reason), "{source}: {error:?}");
+    }
+}
+
+#[test]
 fn method_definition_uses_the_receiver_type() {
     let path = PathBuf::from("/vita-editor-fixture/main.vita");
     let source = "

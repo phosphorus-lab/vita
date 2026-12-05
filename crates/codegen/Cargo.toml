@@ -6,4 +6,4 @@ publish = false
 
 [dependencies]
 vita-core = { path = "../vita" }
-vita-foundation = { path = "../foundation" }
+vita-parser = { path = "../parser" }

@@ -7,10 +7,9 @@ publish = false
 
 [workspace]
 default-members = [".", "crates/cli"]
-members = ["crates/foundation", "crates/cli", "crates/parser", "crates/vita", "crates/codegen"]
+members = ["crates/cli", "crates/parser", "crates/vita", "crates/codegen"]
 
 [dependencies]
-vita-foundation = { path = "crates/foundation" }
 vita-core = { path = "crates/vita" }
 vita-codegen = { path = "crates/codegen" }
 vita-parser = { path = "crates/parser" }

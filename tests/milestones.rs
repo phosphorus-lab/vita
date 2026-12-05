@@ -1,8 +1,16 @@
+#[path = "fixtures/checked_ir.rs"]
+mod checked_ir;
+
+use checked_ir::{
+    BoundsCase, I32, USIZE, binary, freestanding_scalars, integer, program_with_return,
+    scale_program, successor_program, sum_program, training_program,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vita::interpreter::{self, RuntimeError};
+use vita::ir::{Binary, Type};
 use vita::profile::Profile;
 use vita::specialize::{self, Certificate};
 
@@ -36,24 +44,19 @@ fn outcome(program: &vita::Program) -> String {
     }
 }
 
-fn profiled(source: &str) -> (vita::Program, Profile) {
-    let program = vita::compile(source).unwrap();
+fn profiled(program: vita::Program) -> (vita::Program, Profile) {
     let (_, _, trace) = interpreter::observe(&program, 1_000_000);
     let profile = Profile::from_trace(&program, &trace);
     (program, profile)
 }
 
-const SCALE: &str = include_str!("fixtures/foundation/specialize.vita");
-
 #[test]
 fn analysis_runtime_does_not_change_behavior() {
-    for source in [
-        SCALE,
-        include_str!("fixtures/foundation/sum.vita"),
-        include_str!("fixtures/foundation/generic.vita"),
-        "fn main() -> i32 { let data: [i32; 1] = [1]; for index in 0..2 { print(data[index]); } 0 }",
+    for program in [
+        training_program(),
+        sum_program(&[1, 2, 3], BoundsCase::Canonical),
+        sum_program(&[1], BoundsCase::ArbitraryEnd),
     ] {
-        let program = vita::compile(source).unwrap();
         let (observed, printed, _) = interpreter::observe(&program, 1_000_000);
         let (baseline, expected) = interpreter::execute(&program, 1_000_000);
         assert_eq!(printed, expected);
@@ -62,13 +65,51 @@ fn analysis_runtime_does_not_change_behavior() {
 }
 
 #[test]
+fn guarded_specialization_preserves_both_paths_and_failures() {
+    let (training, profile) = profiled(training_program());
+    let candidates = specialize::propose(&training, &profile);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].value, 1);
+    assert_eq!(candidates[0].observed_percent, 95);
+    let (specialized, accepted) = specialize::apply(&training, &candidates);
+    assert_eq!(accepted, candidates);
+    assert_eq!(specialized.functions.len(), training.functions.len() + 1);
+    assert_eq!(outcome(&specialized), outcome(&training));
+
+    // The learned constant is used only on the guarded path. Exercise success
+    // and overflow on both paths with inputs the profiler did not see.
+    let (training, profile) = profiled(scale_program(10, [2; 10]));
+    for (data, factor, expected) in [
+        (3, 2, "ok 6"),
+        (3, 3, "ok 9"),
+        (100, 2, "fail"),
+        (100, 3, "fail"),
+        (-128, -1, "fail"),
+    ] {
+        let baseline = scale_program(data, [factor]);
+        let fingerprinted = profile.render().replace(
+            &format!("{:016x}", vita::profile::fingerprint(&training)),
+            &format!("{:016x}", vita::profile::fingerprint(&baseline)),
+        );
+        let profile = Profile::parse(&fingerprinted, &baseline).unwrap();
+        let (specialized, accepted) =
+            specialize::apply(&baseline, &specialize::propose(&baseline, &profile));
+        assert_eq!(accepted.len(), 1, "data={data}, factor={factor}");
+        assert!(outcome(&baseline).starts_with(expected));
+        assert_native_matches(&baseline, &specialized);
+        let (proven, _) = vita::prove::optimize(&specialized);
+        assert_eq!(outcome(&proven), outcome(&baseline));
+    }
+}
+
+#[test]
 fn profiles_round_trip_and_bad_profiles_are_rejected() {
-    let (program, profile) = profiled(SCALE);
+    let (program, profile) = profiled(training_program());
     let text = profile.render();
     assert_eq!(Profile::parse(&text, &program).unwrap(), profile);
     assert!(text.contains("observed-value 0 1 1 19"));
 
-    let other = vita::compile(&SCALE.replace("round == 7", "round == 8")).unwrap();
+    let other = scale_program(11, [1; 20]);
     let stale = text.clone();
     let bad = [
         ("", "unsupported profile format"),
@@ -98,47 +139,8 @@ fn profiles_round_trip_and_bad_profiles_are_rejected() {
 }
 
 #[test]
-fn guarded_specialization_preserves_both_paths_and_failures() {
-    let (program, profile) = profiled(SCALE);
-    let candidates = specialize::propose(&program, &profile);
-    assert_eq!(candidates.len(), 1);
-    let (specialized, accepted) = specialize::apply(&program, &candidates);
-    assert_eq!(accepted, candidates);
-    assert_eq!(specialized.functions.len(), program.functions.len() + 1);
-    assert_eq!(outcome(&specialized), outcome(&program));
-
-    // Exercise fast path, fallback path and a failure inside each, with a profile
-    // learned from a different workload.
-    let template = "fn scale(data: &[i8], factor: i8) -> i8 { let mut total: i8 = 0; for index in 0..data.len() { total += data[index] * factor; } total } fn main() -> i8 { let data: [i8; 2] = [DATA]; let mut sum: i8 = 0; for round in 0..10 { sum = scale(&data, FACTOR); } sum }";
-    let learn = vita::compile(&template.replace("DATA", "1, 2").replace("FACTOR", "1")).unwrap();
-    let (_, _, trace) = interpreter::observe(&learn, 1_000_000);
-    let text = Profile::from_trace(&learn, &trace).render();
-    for (data, factor) in [
-        ("1, 2", "1"),
-        ("1, 2", "3"),
-        ("100, 100", "1"),
-        ("100, 100", "3"),
-        ("-128, 0", "-1"),
-    ] {
-        let source = template.replace("DATA", data).replace("FACTOR", factor);
-        let program = vita::compile(&source).unwrap();
-        let fingerprinted = text.replace(
-            &format!("{:016x}", vita::profile::fingerprint(&learn)),
-            &format!("{:016x}", vita::profile::fingerprint(&program)),
-        );
-        let profile = Profile::parse(&fingerprinted, &program).unwrap();
-        let (specialized, accepted) =
-            specialize::apply(&program, &specialize::propose(&program, &profile));
-        assert_eq!(accepted.len(), 1, "{source}");
-        assert_eq!(outcome(&specialized), outcome(&program), "{source}");
-        let (proven, _) = vita::prove::optimize(&specialized);
-        assert_eq!(outcome(&proven), outcome(&program), "{source}");
-    }
-}
-
-#[test]
 fn forged_specialization_certificates_are_rejected() {
-    let (program, profile) = profiled(SCALE);
+    let (program, profile) = profiled(training_program());
     let genuine = specialize::propose(&program, &profile).remove(0);
     let (specialized, _) = specialize::apply(&program, std::slice::from_ref(&genuine));
     let fast_index = program.functions.len();
@@ -188,21 +190,22 @@ fn forged_specialization_certificates_are_rejected() {
         original, original, fast, fast_index, &genuine
     ));
     // Out-of-range values and the entry function never apply.
-    let wide = vita::compile("fn f(v: u8) -> u8 { v } fn main() -> u8 { f(1) }").unwrap();
     let huge = Certificate {
         function: 0,
-        parameter: 0,
+        parameter: 1,
         value: 300,
         observed_percent: 100,
     };
-    assert!(specialize::apply(&wide, &[huge]).1.is_empty());
+    assert!(specialize::apply(&program, &[huge]).1.is_empty());
     let entry = Certificate {
-        function: 1,
-        parameter: 0,
-        value: 0,
+        function: 0,
+        parameter: 1,
+        value: 1,
         observed_percent: 100,
     };
-    assert!(specialize::apply(&wide, &[entry]).1.is_empty());
+    let mut scale_as_entry = program;
+    scale_as_entry.entry = 0;
+    assert!(specialize::apply(&scale_as_entry, &[entry]).1.is_empty());
 }
 
 #[test]
@@ -211,25 +214,38 @@ fn freestanding_objects_match_the_interpreter() {
     let host = directory.0.join("host.c");
     std::fs::write(
         &host,
-        "#include <unistd.h>\n#include <stdlib.h>\n#include <stdio.h>\nlong long vita_main(void);\nvoid vita_platform_write(const char *p, long n) { write(1, p, n); }\nvoid vita_platform_fail(const char *p, long n) { write(2, p, n); exit(70); }\nint main(void) { long long r = vita_main(); printf(\"%lld\\n\", r); return 0; }\n",
+        "#include <unistd.h>\n#include <stdlib.h>\n#include <stdio.h>\nVITA_RESULT vita_main(void);\nvoid vita_platform_write(const char *p, long n) { write(1, p, n); }\nvoid vita_platform_fail(const char *p, long n) { write(2, p, n); exit(70); }\nint main(void) { long long r = vita_main(); printf(\"%lld\\n\", r); return 0; }\n",
     )
     .unwrap();
     let cases = [
-        "fn main() -> i64 { print(-42i64); print(0u8); print(true); print(false); print(18446744073709551615u64); print(-9223372036854775808i64); 7 }",
-        "fn main() -> i64 { let data: [i64; 3] = [1, 2, 3]; let mut total: i64 = 0; for index in 0..data.len() { total += data[index]; } total }",
-        "fn main() -> i64 { let data: [i64; 1] = [1]; print(5i64); data[1] }",
-        "fn main() -> i64 { let x: i64 = 9223372036854775807; x + 1 }",
+        ("scalar formatting", freestanding_scalars()),
+        (
+            "loop and borrowed array",
+            sum_program(&[1, 2, 3], BoundsCase::Canonical),
+        ),
+        (
+            "bounds failure",
+            sum_program(&[1], BoundsCase::ArbitraryEnd),
+        ),
+        (
+            "overflow failure",
+            sum_program(&[i128::from(i32::MAX), 1], BoundsCase::Canonical),
+        ),
     ];
-    for source in cases {
-        let program = vita::compile(source).unwrap();
+    for (case, program) in cases {
+        let result_type = if program.functions[program.entry].result == Type::Scalar(I32) {
+            "-DVITA_RESULT=int"
+        } else {
+            "-DVITA_RESULT=long long"
+        };
         let llvm = vita::llvm::emit_for(&program, true);
         for forbidden in ["printf", "@puts", "@exit", "@write("] {
             assert!(!llvm.contains(forbidden), "{forbidden} in freestanding IR");
         }
         let (result, printed) = interpreter::execute(&program, 100_000);
-        let (status, stdout) = match result {
-            Ok(value) => (0, format!("{printed}{value}\n")),
-            Err(RuntimeError::Failure { .. }) => (70, printed),
+        let (status, stdout, stderr) = match result {
+            Ok(value) => (0, format!("{printed}{value}\n"), String::new()),
+            Err(error @ RuntimeError::Failure { .. }) => (70, printed, format!("{error}\n")),
             Err(error) => panic!("{error}"),
         };
         for optimization in ["-O0", "-O2"] {
@@ -263,6 +279,7 @@ fn freestanding_objects_match_the_interpreter() {
             let executable = directory.0.join("program");
             let linked = Command::new("clang")
                 .arg(&host)
+                .arg(result_type)
                 .arg(&object)
                 .arg("-o")
                 .arg(&executable)
@@ -270,15 +287,16 @@ fn freestanding_objects_match_the_interpreter() {
                 .unwrap();
             assert!(linked.success());
             let actual = Command::new(&executable).output().unwrap();
-            assert_eq!(
-                actual.status.code(),
-                Some(status),
-                "{optimization}: {source}"
-            );
+            assert_eq!(actual.status.code(), Some(status), "{optimization}: {case}");
             assert_eq!(
                 String::from_utf8_lossy(&actual.stdout),
                 stdout,
-                "{optimization}: {source}"
+                "{optimization}: {case}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&actual.stderr),
+                stderr,
+                "{optimization}: {case}"
             );
         }
     }
@@ -287,8 +305,7 @@ fn freestanding_objects_match_the_interpreter() {
 #[test]
 fn loop_successor_certificates_are_replayed_and_forgeries_rejected() {
     use vita::successor;
-    let source = "fn main() -> usize { let mut total: usize = 0; let mut k: usize = 0; for i in 0..4 { total += i + 1; total += i + 2; total += k + 1; total += i - 0; } total }";
-    let program = vita::compile(source).unwrap();
+    let program = successor_program();
     let function = program.functions.len() - 1;
     let proposed = successor::propose(function, &program.functions[function]);
     assert_eq!(proposed.len(), 1, "only `i + 1` qualifies");
@@ -316,8 +333,14 @@ fn loop_successor_certificates_are_replayed_and_forgeries_rejected() {
         }
     }
 
-    let outside =
-        vita::compile("fn main() -> usize { let i: usize = 18446744073709551615; i + 1 }").unwrap();
+    let outside = program_with_return(
+        binary(
+            Binary::Add,
+            integer(USIZE, i128::from(u64::MAX)),
+            integer(USIZE, 1),
+        ),
+        USIZE,
+    );
     assert!(successor::propose(0, &outside.functions[0]).is_empty());
     assert!(!successor::verify(
         &outside.functions[0],
@@ -330,4 +353,151 @@ fn loop_successor_certificates_are_replayed_and_forgeries_rejected() {
     let (kept, none) = successor::optimize(&outside);
     assert!(none.is_empty());
     assert!(outcome(&kept).starts_with("fail"));
+    assert_native_matches(&program, &optimized);
+    assert_native_matches(&outside, &kept);
+}
+#[test]
+fn loop_bounds_proofs_are_replayed_and_narrow() {
+    let program = sum_program(&[1, 2, 3], BoundsCase::Canonical);
+    let (optimized, certificates) = vita::prove::optimize(&program);
+    let baseline = vita::llvm::emit(&program);
+    assert_eq!(baseline, vita::llvm::emit(&program));
+    assert!(!baseline.contains("llvm.assume"));
+    assert_eq!(certificates.len(), 1);
+    let llvm = vita::llvm::emit(&optimized);
+    assert!(llvm.contains("getelementptr inbounds"));
+    assert!(
+        llvm.contains("llvm.sadd.with.overflow.i32"),
+        "overflow check must remain"
+    );
+    assert!(!vita::llvm::emit(&program).contains("inbounds"));
+
+    for case in [
+        BoundsCase::NonzeroStart,
+        BoundsCase::OtherRoot,
+        BoundsCase::OffsetIndex,
+        BoundsCase::ArbitraryEnd,
+        BoundsCase::While,
+    ] {
+        let rejected = sum_program(&[1, 2, 3], case);
+        assert!(vita::prove::optimize(&rejected).1.is_empty(), "{case:?}");
+    }
+
+    let function = &program.functions[0];
+    let genuine = certificates[0].clone();
+    assert!(vita::prove::verify(function, &genuine));
+    for forged in [
+        vita::prove::Certificate {
+            site: 7,
+            ..genuine.clone()
+        },
+        vita::prove::Certificate {
+            index: 1,
+            ..genuine.clone()
+        },
+        vita::prove::Certificate {
+            root: 1,
+            ..genuine.clone()
+        },
+        vita::prove::Certificate {
+            root: 99,
+            ..genuine.clone()
+        },
+    ] {
+        assert!(!vita::prove::verify(function, &forged), "forged {forged}");
+    }
+
+    for (data, case) in [
+        (&[1, 2, 3][..], BoundsCase::Canonical),
+        (&[][..], BoundsCase::Canonical),
+        (&[i128::from(i32::MAX), 1][..], BoundsCase::Canonical),
+        (&[1][..], BoundsCase::ArbitraryEnd),
+    ] {
+        let baseline = sum_program(data, case);
+        let (rewritten, _) = vita::prove::optimize(&baseline);
+        assert_native_matches(&baseline, &rewritten);
+    }
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+fn assert_native_matches(program: &vita::Program, proven: &vita::Program) {
+    let (result, printed) = interpreter::execute(program, 100_000);
+    let expected = match result {
+        Ok(interpreter::Value::Unit) => (0, printed, String::new()),
+        Ok(value) => (0, format!("{printed}{value}\n"), String::new()),
+        Err(error @ RuntimeError::Failure { .. }) => (70, printed, format!("{error}\n")),
+        Err(error) => panic!("unexpected interpreter limit: {error}"),
+    };
+    let directory = Scratch::new();
+    assert_eq!(outcome(proven), outcome(program));
+    for variant in [program, proven] {
+        let llvm = vita::llvm::emit(variant);
+        let ir_path = directory.0.join("program.ll");
+        std::fs::write(&ir_path, &llvm).unwrap();
+        let verification = Command::new("opt")
+            .args(["-passes=verify", "-disable-output"])
+            .arg(&ir_path)
+            .output()
+            .expect("native conformance tests require LLVM opt");
+        assert!(
+            verification.status.success(),
+            "{}\n{llvm}",
+            String::from_utf8_lossy(&verification.stderr)
+        );
+        for optimization in ["-O0", "-O2"] {
+            let executable = directory.0.join("program");
+            let mut compiler = Command::new("clang")
+                .args([
+                    "-target",
+                    vita::llvm::TARGET,
+                    "-x",
+                    "ir",
+                    "-",
+                    optimization,
+                    "-o",
+                ])
+                .arg(&executable)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("native conformance tests require clang");
+            compiler
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(llvm.as_bytes())
+                .unwrap();
+            let compiled = compiler.wait_with_output().unwrap();
+            assert!(
+                compiled.status.success(),
+                "{}\n{llvm}",
+                String::from_utf8_lossy(&compiled.stderr)
+            );
+            let actual = Command::new(&executable).output().unwrap();
+            assert_eq!(actual.status.code(), Some(expected.0), "{optimization}");
+            assert_eq!(
+                String::from_utf8_lossy(&actual.stdout),
+                expected.1,
+                "{optimization}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&actual.stderr),
+                expected.2,
+                "{optimization}"
+            );
+        }
+    }
+}
+
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    target_pointer_width = "64"
+)))]
+fn assert_native_matches(program: &vita::Program, proven: &vita::Program) {
+    assert_eq!(outcome(proven), outcome(program));
 }

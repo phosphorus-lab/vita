@@ -1,7 +1,0 @@
-fn increment(value: i8) -> i8 {
-    return value + 1;
-}
-
-fn main() -> i8 {
-    return increment(127);
-}

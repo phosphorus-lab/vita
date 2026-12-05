@@ -35,8 +35,7 @@ impl Module {
         source: &str,
         observe: &dyn Fn(&str, Span, &Type),
     ) -> Result<Program, Diagnostic> {
-        vita_foundation::compile_bootstrap_with_local_types(source, self.bindings, observe)
-            .map(|(program, _)| program)
+        super::check::compile(source, self.bindings, observe).map(|(program, _)| program)
     }
 }
 

@@ -55,8 +55,7 @@ fn grouped_file_imports_respect_visibility() {
     .unwrap();
     std::fs::write(net.join("https.vita"), "@fn port() { 443 }").unwrap();
     let entry = dir.0.join("main.vita");
-    let mode = vita::driver::Frontend::Redesign;
-    let check = || vita::driver::execute(&["check".into(), entry.display().to_string()], mode);
+    let check = || vita::driver::execute_hosted_cli(&["check".into(), entry.display().to_string()]);
     std::fs::write(
         &entry,
         "#network::{http, https}; http::port() + https::port()",

@@ -16,7 +16,6 @@ pub mod scalar_locals;
 pub mod specialize;
 mod stack_budget;
 pub mod successor;
-pub use vita_foundation::compile;
 
 pub use diagnostic::Diagnostic;
 pub use editor::{
