@@ -1,0 +1,64 @@
+{
+  "compiler_source": "69cc8401e4da2aa3abe2a47cf98bebe02dd1fcb5",
+  "benchmarks_source": "601444b",
+  "logical_cpu": 12,
+  "method": "One checksum-checked native invocation under GNU time per binary; diagnostic runs, not repeated estimates.",
+  "cases": {
+    "sieve": {
+      "size": 100000000,
+      "c": {
+        "checksum": "5761455",
+        "seconds": 0.37,
+        "peak_rss_kib": 2440
+      },
+      "rust": {
+        "checksum": "5761455",
+        "seconds": 0.62,
+        "peak_rss_kib": 2308
+      },
+      "vita": {
+        "checksum": "5761455",
+        "seconds": 41.84,
+        "peak_rss_kib": 3168
+      }
+    },
+    "matmul": {
+      "size": 1024,
+      "c": {
+        "checksum": "270581656701",
+        "seconds": 0.89,
+        "peak_rss_kib": 18748
+      },
+      "rust": {
+        "checksum": "270581656701",
+        "seconds": 1.1,
+        "peak_rss_kib": 18672
+      },
+      "vita": {
+        "checksum": "270581656701",
+        "seconds": 39.15,
+        "peak_rss_kib": 139412
+      }
+    },
+    "quicksort": {
+      "size": 10000000,
+      "benchmarks_source": "33a7c38",
+      "logical_cpu": 8,
+      "c": {
+        "checksum": "383609100",
+        "seconds": 1.36,
+        "peak_rss_kib": 80004
+      },
+      "rust": {
+        "checksum": "383609100",
+        "seconds": 1.33,
+        "peak_rss_kib": 80200
+      },
+      "vita": {
+        "checksum": "383609100",
+        "seconds": 36.36,
+        "peak_rss_kib": 657060
+      }
+    }
+  }
+}

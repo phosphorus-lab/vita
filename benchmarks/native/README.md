@@ -9,6 +9,8 @@ python3 benchmarks/native/run.py --case string --case alias --cpu 12 \
     --output benchmarks/results/my-toolchain/sharing
 ```
 
+See the [eight-workload baseline](../results/0.0.1-69cc840-20261205/README.md) and the [100-million prime-count comparison](../results/0.0.1-58e6490-20261205/README.md) for recorded runs.
+
 Choose a logical CPU available on your machine, or omit `--cpu`. Timing needs Python 3.10+, Hyperfine, Clang, rustc and GNU time on x86-64 Linux. Perf is optional. A restricted counter is recorded as unavailable. The default is five warmups and 30 measurements per executable, three separate peak RSS readings with GNU time, and ten perf repetitions. Set `--perf-runs 0` to skip counters. The runner creates a new output directory for each snapshot and stores individual wall times, mean hardware counts, checksums, compiler identities, build flags and machine information. Use `--case name=size` to change the common input for all three languages.
 
 | Workload | Input and work |
