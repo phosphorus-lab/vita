@@ -4,9 +4,14 @@ mod closures;
 mod modules;
 mod package_imports;
 mod spans;
+mod stdlib;
 pub(crate) use modules::{analyze, compile_inline, compile_path, prepare_path};
 pub(crate) const WRITE: &str = "stdlib::io::write";
 pub(crate) const WRITELN: &str = "stdlib::io::writeln";
+
+pub(crate) const STORAGE_COPY: &str = "stdlib::storage::copy";
+pub(crate) const STORAGE_CLONE: &str = "stdlib::storage::clone";
+pub(crate) const STORAGE_SAME: &str = "stdlib::storage::same";
 
 pub(crate) const READ: &str = "stdlib::io::read";
 pub(crate) const READLN: &str = "stdlib::io::readln";

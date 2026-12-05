@@ -7,12 +7,12 @@ use vita::analyze_redesign_buffer;
 #[test]
 fn bundled_modules_load_in_memory_and_ignore_filesystem_shadows() {
     let source =
-        "#stdlib::{file, path, process, text};\n$result = path::basename(\"/tmp/vita\"); result";
+        "#stdlib::{file, path, process, string};\n$result = path::basename(\"/tmp/vita\"); result";
     vita::redesign::check(source).unwrap();
 
     let scratch = redesign_support::Scratch::new();
     let root = scratch.0.join("main.vita");
-    let shadow = scratch.0.join("stdlib").join("text.vita");
+    let shadow = scratch.0.join("stdlib").join("string.vita");
     std::fs::create_dir(shadow.parent().unwrap()).unwrap();
     std::fs::write(&root, source).unwrap();
     std::fs::write(&shadow, "@fn invalid(").unwrap();

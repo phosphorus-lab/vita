@@ -21,12 +21,7 @@ impl PackageImports {
         };
         let imports = match self.by_root.entry(root.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                entry.insert(match read_map(&root.join("build/.venus/imports"))? {
-                    Some(imports) => imports,
-                    None => read_map(&root.join(".venus/imports"))?.unwrap_or_default(),
-                })
-            }
+            Entry::Vacant(entry) => entry.insert(project_imports(root)?),
         };
         Ok(imports.get(name).cloned())
     }
@@ -37,6 +32,45 @@ pub(super) fn project_root(importer: &Path) -> Option<&Path> {
         .ancestors()
         .skip(1)
         .find(|dir| dir.join("venus.toml").is_file())
+}
+
+fn project_imports(root: &Path) -> Result<BTreeMap<String, PathBuf>, Diagnostic> {
+    // Use the same canonical member path as Venus, independently of the cwd or member alias.
+    let directory = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let canonical = directory
+        .canonicalize()
+        .map_err(|e| problem(format!("{}: {e}", directory.display())))?;
+    for ancestor in canonical.ancestors().skip(1) {
+        let Ok(members) = super::stdlib::workspace_members(ancestor) else {
+            continue;
+        };
+        if members.values().any(|path| {
+            ancestor
+                .join(path)
+                .canonicalize()
+                .is_ok_and(|p| p == canonical)
+        }) {
+            let relative = canonical
+                .strip_prefix(ancestor)
+                .expect("ancestor of project");
+            let map = ancestor
+                .join("build/.venus/members")
+                .join(relative)
+                .join("imports");
+            if let Some(imports) = read_map(&map)? {
+                return Ok(imports);
+            }
+            break;
+        }
+    }
+    if let Some(imports) = read_map(&root.join("build/.venus/imports"))? {
+        return Ok(imports);
+    }
+    Ok(read_map(&root.join(".venus/imports"))?.unwrap_or_default())
 }
 
 fn read_map(path: &Path) -> Result<Option<BTreeMap<String, PathBuf>>, Diagnostic> {
@@ -55,7 +89,7 @@ fn read_map(path: &Path) -> Result<Option<BTreeMap<String, PathBuf>>, Diagnostic
             ))
         };
         let (name, file) = line.split_once('\t').ok_or_else(invalid)?;
-        if !crate::ir::is_c_buffer_name(name)
+        if !name.split("::").all(crate::ir::is_c_buffer_name)
             || !Path::new(file).is_absolute()
             || file.contains(['\0', '\t', '\r'])
             || imports

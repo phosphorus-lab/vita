@@ -7,7 +7,22 @@ use std::path::{Path, PathBuf};
 struct Exports(BTreeMap<String, String>);
 type Imports = BTreeMap<String, Exports>;
 
+fn ffi_intrinsics() -> [(String, String); 3] {
+    [
+        ("text".into(), super::C_TEXT.into()),
+        ("read_buffer".into(), super::READ_BUFFER.into()),
+        ("write_buffer".into(), super::WRITE_BUFFER.into()),
+    ]
+}
+
 fn builtin(path: &[String], bundled: bool) -> Option<Exports> {
+    if bundled && path == ["stdlib", "storage"] {
+        return Some(Exports(BTreeMap::from([
+            ("copy".into(), super::STORAGE_COPY.into()),
+            ("clone".into(), super::STORAGE_CLONE.into()),
+            ("same".into(), super::STORAGE_SAME.into()),
+        ])));
+    }
     if bundled && path == ["stdlib", "host"] {
         return Some(Exports(BTreeMap::from([(
             "text".into(),
@@ -15,11 +30,7 @@ fn builtin(path: &[String], bundled: bool) -> Option<Exports> {
         )])));
     }
     if path == ["stdlib", "c"] {
-        return Some(Exports(BTreeMap::from([
-            ("text".into(), super::C_TEXT.into()),
-            ("read_buffer".into(), super::READ_BUFFER.into()),
-            ("write_buffer".into(), super::WRITE_BUFFER.into()),
-        ])));
+        return Some(Exports(BTreeMap::from(ffi_intrinsics())));
     }
     (path == ["stdlib", "io"]).then(|| {
         Exports(BTreeMap::from([
@@ -310,45 +321,15 @@ fn file_identity(file: &Path) -> PathBuf {
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum ModuleIdentity {
     File(PathBuf),
-    Bundled(BundledModule),
-}
-
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum BundledModule {
-    File,
-    Path,
-    Process,
-    Text,
-}
-
-impl BundledModule {
-    fn resolve(path: &[String]) -> Option<Self> {
-        let [namespace, name] = path else {
-            return None;
-        };
-        if namespace != "stdlib" {
-            return None;
-        }
-        match name.as_str() {
-            "file" => Some(Self::File),
-            "path" => Some(Self::Path),
-            "process" => Some(Self::Process),
-            "text" => Some(Self::Text),
-            _ => None,
-        }
-    }
-
-    fn source(self) -> (&'static str, &'static str) {
-        match self {
-            Self::File => ("stdlib::file", include_str!("../../stdlib/file.vita")),
-            Self::Path => ("stdlib::path", include_str!("../../stdlib/path.vita")),
-            Self::Process => ("stdlib::process", include_str!("../../stdlib/process.vita")),
-            Self::Text => ("stdlib::text", include_str!("../../stdlib/text.vita")),
-        }
-    }
+    Embedded {
+        name: &'static str,
+        source: &'static str,
+    },
 }
 
 struct Loader<'a> {
+    stdlib: Option<PathBuf>,
+    checkout_planets: Option<BTreeMap<String, PathBuf>>,
     packages: super::package_imports::PackageImports,
     source: String,
     locations: Vec<Location>,
@@ -365,6 +346,7 @@ struct Loader<'a> {
 
 impl<'a> Loader<'a> {
     fn new(path: &Path, source: &str) -> Self {
+        let stdlib = super::stdlib::root().map(|dir| file_identity(&dir));
         Self {
             source: source.to_owned(),
             locations: vec![Location {
@@ -377,6 +359,8 @@ impl<'a> Loader<'a> {
             loaded: BTreeMap::new(),
             modules: Vec::new(),
             resolved_imports: Vec::new(),
+            checkout_planets: super::stdlib::checkout_planets(stdlib.as_deref()),
+            stdlib,
             packages: Default::default(),
             visiting: BTreeSet::new(),
             overlays: BTreeMap::new(),
@@ -395,7 +379,8 @@ impl<'a> Loader<'a> {
         if let Some(file) = &origin {
             self.visiting.insert(ModuleIdentity::File(file.clone()));
         }
-        let imports = self.resolve(program, origin.as_deref(), path, 0, false)?;
+        let trusted = origin.as_deref().is_some_and(|file| self.is_stdlib(file));
+        let imports = self.resolve(program, origin.as_deref(), path, 0, trusted)?;
         if let Some(target) = output.and_then(|p| p.canonicalize().ok())
             && self
                 .loaded
@@ -441,10 +426,7 @@ impl<'a> Loader<'a> {
         }
         let (path, file, bundled_source) = match &identity {
             ModuleIdentity::File(file) => (file.as_path(), Some(file.as_path()), None),
-            ModuleIdentity::Bundled(module) => {
-                let (name, source) = module.source();
-                (Path::new(name), None, Some(source))
-            }
+            ModuleIdentity::Embedded { name, source } => (Path::new(name), None, Some(*source)),
         };
         if !self.visiting.insert(identity.clone()) {
             return Err(from_importer(format!(
@@ -474,7 +456,7 @@ impl<'a> Loader<'a> {
             file,
             path,
             depth,
-            matches!(identity, ModuleIdentity::Bundled(_)),
+            file.is_none_or(|file| self.is_stdlib(file)),
         )?;
         self.source.push('\n');
         let offset = self.source.len();
@@ -495,6 +477,101 @@ impl<'a> Loader<'a> {
         Ok(exports)
     }
 
+    fn is_stdlib(&self, file: &Path) -> bool {
+        let Some(root) = self.stdlib.as_ref() else {
+            return false;
+        };
+        if let Some(planets) = &self.checkout_planets {
+            return planets
+                .values()
+                .any(|planet| file.starts_with(planet.join("src")));
+        }
+        let Ok(relative) = file.strip_prefix(root) else {
+            return false;
+        };
+        if root.join("venus.toml").is_file() {
+            return relative.starts_with("src");
+        }
+        let mut parts = relative.components();
+        parts.next().is_some_and(|planet| {
+            parts.as_path().starts_with("src")
+                && super::stdlib::standard_planet(root, planet.as_os_str())
+        })
+    }
+
+    // Planet ABI names must survive installation outside the source checkout.
+    fn standard_path(&self, file: &Path) -> Option<PathBuf> {
+        let root = self.stdlib.as_ref()?;
+        if let Some(planets) = &self.checkout_planets {
+            return planets.iter().find_map(|(name, planet)| {
+                let relative = file.strip_prefix(planet).ok()?;
+                relative
+                    .starts_with("src")
+                    .then(|| Path::new("stdlib").join(name).join(relative))
+            });
+        }
+        if !self.is_stdlib(file) || root.join("venus.toml").is_file() {
+            return None;
+        }
+        Some(Path::new("stdlib").join(file.strip_prefix(root).ok()?))
+    }
+
+    fn file_key(&self, file: &Path) -> String {
+        self.standard_path(file).map_or_else(
+            || stable_path(file),
+            |path| path.to_string_lossy().into_owned(),
+        )
+    }
+
+    fn standard_module(
+        &self,
+        path: &[String],
+        document: &Path,
+        embedded_importer: bool,
+    ) -> Option<ModuleIdentity> {
+        let (first, rest) = path.split_first()?;
+        let relative = if first == "stdlib"
+            && let Some((planet, modules)) = rest.split_first()
+        {
+            if let Some(root) = &self.stdlib {
+                if let Some(planets) = &self.checkout_planets {
+                    planets
+                        .get(planet)?
+                        .join(super::stdlib::module_path("", modules))
+                // Keep toolchains installed with the older single-planet layout usable.
+                } else if root.join("venus.toml").is_file() {
+                    Path::new("src")
+                        .join(rest.iter().collect::<PathBuf>())
+                        .with_extension("vita")
+                } else {
+                    if !super::stdlib::standard_planet(root, planet.as_ref()) {
+                        return None;
+                    }
+                    super::stdlib::module_path(planet, modules)
+                }
+            } else {
+                super::stdlib::module_path(planet, modules)
+            }
+        } else if embedded_importer {
+            document
+                .strip_prefix("stdlib")
+                .ok()?
+                .parent()?
+                .join(path.iter().collect::<PathBuf>())
+                .with_extension("vita")
+        } else {
+            return None;
+        };
+
+        if let Some(root) = &self.stdlib {
+            let file = file_identity(&root.join(relative));
+            return (file.exists() || self.overlays.contains_key(&file))
+                .then_some(ModuleIdentity::File(file));
+        }
+        let (name, source) = super::stdlib::embedded(&Path::new("stdlib").join(relative))?;
+        Some(ModuleIdentity::Embedded { name, source })
+    }
+
     fn resolve(
         &mut self,
         p: &mut Program,
@@ -507,43 +584,55 @@ impl<'a> Loader<'a> {
         for path in imports(p) {
             let exports = if let Some(b) = builtin(&path, bundled) {
                 b
-            } else if let Some(module) = BundledModule::resolve(&path) {
-                self.read(ModuleIdentity::Bundled(module), document, depth + 1)?
-            } else if let Some(origin) = origin {
-                let mut file = origin.parent().unwrap_or(Path::new(".")).to_path_buf();
-                for component in &path {
-                    file.push(component);
-                }
-                file.set_extension("vita");
-                if let [alias] = path.as_slice()
-                    && let Some(entry) = self
-                        .packages
-                        .dependency(origin, alias)
+            } else {
+                let name = path.join("::");
+                let declared = if let Some(origin) = origin {
+                    self.packages
+                        .dependency(origin, &name)
                         .map_err(|error| LocatedDiagnostic::at_start(document, error))?
-                {
-                    if file.exists() || self.overlays.contains_key(&file_identity(&file)) {
+                } else {
+                    None
+                };
+                let standard = self.standard_module(&path, document, bundled && origin.is_none());
+                let local = origin.map(|file| {
+                    file.parent()
+                        .unwrap_or(Path::new("."))
+                        .join(path.iter().collect::<PathBuf>())
+                        .with_extension("vita")
+                });
+                let module = if let Some(entry) = declared {
+                    if local.as_ref().is_some_and(|file| {
+                        file.exists() || self.overlays.contains_key(&file_identity(file))
+                    }) {
                         return Err(LocatedDiagnostic::at_start(
                             document,
                             problem(format!(
-                                "import `{alias}` names both a local module and a Venus dependency"
+                                "import `{name}` names both a local module and a Venus dependency"
                             )),
                         ));
                     }
-                    file = entry;
+                    ModuleIdentity::File(file_identity(&entry))
+                } else if let Some(module) = &standard {
+                    module.clone()
+                } else if let Some(local) = local {
+                    ModuleIdentity::File(file_identity(&local))
+                } else {
+                    return Err(LocatedDiagnostic::at_start(
+                        document,
+                        problem(format!("import `{name}` requires a module file")),
+                    ));
+                };
+                let toolchain_module = standard.as_ref() == Some(&module);
+                let mut exports = self.read(module, document, depth + 1)?;
+                if toolchain_module && path == ["stdlib", "ffi"] {
+                    exports.0.extend(ffi_intrinsics());
                 }
-                self.read(
-                    ModuleIdentity::File(file_identity(&file)),
-                    document,
-                    depth + 1,
-                )?
-            } else {
-                return Err(LocatedDiagnostic::at_start(
-                    document,
-                    problem(format!(
-                        "import `{}` requires a module file",
-                        path.join("::")
-                    )),
-                ));
+                if toolchain_module && path == ["stdlib", "thread"] {
+                    exports
+                        .0
+                        .insert("parallel".into(), "stdlib::thread::parallel".into());
+                }
+                exports
             };
             bind_import(&mut map, &path, exports)
                 .map_err(|error| LocatedDiagnostic::at_start(document, error))?;
@@ -650,13 +739,27 @@ pub(crate) fn prepare_path(
     let (program, loader) = prepare(path, Some(path), src, output, library)?;
     let root = file_identity(path);
     let fallback = root.parent().unwrap_or(&root);
-    let root_owner = owner(&root, fallback);
+    let file_owner = |file: &Path| {
+        loader.standard_path(file).map_or_else(
+            || owner(file, fallback),
+            |path| {
+                path.components()
+                    .take(2)
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        )
+    };
+    let root_owner = file_owner(&root);
     let module_owners = loader
         .modules
         .iter()
         .map(|module| match module {
-            ModuleIdentity::File(file) => owner(file, fallback),
-            ModuleIdentity::Bundled(_) => "stdlib".to_owned(),
+            ModuleIdentity::File(file) => file_owner(file),
+            ModuleIdentity::Embedded { name, .. } => {
+                name.split('/').take(2).collect::<Vec<_>>().join("/")
+            }
         })
         .collect();
     Ok(PreparedPath {
@@ -716,14 +819,14 @@ impl PreparedPath {
                     .clone()
             })
             .collect();
-        let root = stable_path(&self.root);
+        let root = self.loader.file_key(&self.root);
         let modules: Vec<_> = self
             .loader
             .modules
             .iter()
             .map(|identity| match identity {
-                ModuleIdentity::File(file) => stable_path(file),
-                ModuleIdentity::Bundled(module) => module.source().0.to_owned(),
+                ModuleIdentity::File(file) => self.loader.file_key(file),
+                ModuleIdentity::Embedded { name, .. } => (*name).to_owned(),
             })
             .collect();
         let function_keys = program
@@ -893,6 +996,80 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn standalone_binary_loads_separate_standard_library_planets() {
+        let path = Path::new("demo.vita");
+        let source =
+            r#"#stdlib::{path, math}; print(path::basename("/a/b")); print(math::gcd(12, 8));"#;
+        let mut program = parse(path, source)
+            .map_err(|e| e.for_compiler(path))
+            .unwrap();
+        let mut loader = Loader::new(path, source);
+        loader.stdlib = None;
+        loader
+            .link(&mut program, path, None, None, false)
+            .map_err(|e| e.for_compiler(path))
+            .unwrap();
+        crate::redesign::lower_with_keys(program, &loader.source, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn qualified_dependency_uses_its_manifest_entry_and_detects_local_conflicts() {
+        let scratch = Scratch::new();
+        let app = scratch.planet("app");
+        let dependency = scratch.planet("codec");
+        let source = dependency.join("custom.vita");
+        fs::write(&source, "@fn value() -> i32 { 7 }").unwrap();
+        fs::write(
+            app.join("build/.venus/imports"),
+            format!("codec\t{0}\nimage::bytes\t{0}\n", source.display()),
+        )
+        .unwrap();
+        let main = app.join("main.vita");
+        let source = "#codec; #image::bytes; codec::value() + bytes::value()";
+        let prepared = prepare_path(&main, source, None, false).unwrap();
+        let (program, _) = prepared.lower().unwrap();
+        assert_eq!(
+            crate::interpreter::run(&program, 1000).unwrap().to_string(),
+            "14"
+        );
+
+        fs::create_dir(app.join("image")).unwrap();
+        fs::write(app.join("image/bytes.vita"), "").unwrap();
+        let diagnostic = prepare_path(&main, source, None, false).err().unwrap();
+        assert!(
+            diagnostic
+                .to_string()
+                .contains("names both a local module and a Venus dependency")
+        );
+    }
+
+    #[test]
+    fn declared_namespaced_member_takes_precedence_over_bundled_library() {
+        let scratch = Scratch::new();
+        let app = scratch.planet("app");
+        let entry = scratch.planet("my-math").join("lib.vita");
+        fs::write(&entry, "@fn answer() -> i32 { 42 }").unwrap();
+        fs::write(
+            app.join("build/.venus/imports"),
+            format!("stdlib::math\t{}\n", entry.display()),
+        )
+        .unwrap();
+        let (program, _) = prepare_path(
+            &app.join("main.vita"),
+            "#stdlib::math; math::answer()",
+            None,
+            false,
+        )
+        .unwrap()
+        .lower()
+        .unwrap();
+        assert_eq!(
+            crate::interpreter::run(&program, 1000).unwrap().to_string(),
+            "42"
+        );
     }
 
     #[test]
