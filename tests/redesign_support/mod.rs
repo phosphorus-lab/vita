@@ -30,7 +30,11 @@ pub fn assert_output(source: &str, expected: &str) {
     assert_program(&program, expected);
 }
 pub fn assert_program(program: &vita::Program, expected: &str) {
-    let (value, mut printed) = interpreter::execute(program, 1_000_000);
+    assert_program_with_fuel(program, expected, 1_000_000);
+}
+
+pub fn assert_program_with_fuel(program: &vita::Program, expected: &str, fuel: u64) {
+    let (value, mut printed) = interpreter::execute(program, fuel);
     match value.unwrap() {
         Value::Unit => (),
         value => printed.push_str(&format!("{value}\n")),

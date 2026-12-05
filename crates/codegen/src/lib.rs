@@ -243,6 +243,26 @@ fn emit_module(
             TARGET
         }
     );
+    // Dense initializers fit in 64 KiB. The inline variants keep freestanding
+    // objects independent of libc even when the backend lowers a large copy.
+    let inline = if freestanding { ".inline" } else { "" };
+    writeln!(
+        output,
+        "declare void @llvm.memset{inline}.p0.i32(ptr, i8, i32, i1)"
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "declare void @llvm.memcpy{inline}.p0.p0.i32(ptr, ptr, i32, i1)"
+    )
+    .unwrap();
+    for (id, initializer) in globals.dense_initializers.iter().enumerate() {
+        writeln!(
+            output,
+            "@.vita.dense.{id} = private unnamed_addr constant {initializer}"
+        )
+        .unwrap();
+    }
     for (index, text) in globals.texts.iter().enumerate() {
         let encoded = encode_text(text);
         writeln!(
@@ -556,6 +576,7 @@ struct Globals {
     print_char: bool,
     texts: Vec<String>,
     packed_i32: Vec<Vec<i32>>,
+    dense_initializers: Vec<String>,
     buffer_symbols: Vec<String>,
     c_text_symbols: Vec<String>,
     buffer_layouts: Vec<(u32, bool)>,
@@ -1102,21 +1123,29 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let array = &self.dense_arrays[&local];
         let bits = array.storage_bits();
         let length = array.values.len();
-        let init = if array.values.iter().all(|&value| value == 0) {
-            "zeroinitializer".to_string()
+        let bytes = length * bits as usize / 8;
+        let alignment = bits / 8;
+        let inline = if self.globals.freestanding {
+            ".inline"
         } else {
-            let values = array
-                .values
-                .iter()
-                .map(|value| format!("i{bits} {value}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("[{values}]")
+            ""
         };
-        self.line(format!(
-            "store [{length} x i{bits}] {init}, ptr %slot.{local}, align {}",
-            bits / 8
+        let first = array.values[0];
+        if (bits == 8 || first == 0) && array.values.iter().all(|&value| value == first) {
+            self.line(format!("call void @llvm.memset{inline}.p0.i32(ptr align {alignment} %slot.{local}, i8 {first}, i32 {bytes}, i1 false)"));
+            return;
+        }
+        let values = array
+            .values
+            .iter()
+            .map(|value| format!("i{bits} {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let id = self.globals.dense_initializers.len();
+        self.globals.dense_initializers.push(format!(
+            "[{length} x i{bits}] [{values}], align {alignment}"
         ));
+        self.line(format!("call void @llvm.memcpy{inline}.p0.p0.i32(ptr align {alignment} %slot.{local}, ptr align {alignment} @.vita.dense.{id}, i32 {bytes}, i1 false)"));
     }
 
     fn dense_array_address(&mut self, local: usize, index: &Expression) -> Option<String> {

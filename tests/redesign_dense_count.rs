@@ -87,15 +87,17 @@ fn dense_count_rejects_effects_inside_the_loop() {
 
 #[test]
 fn byte_match_totals_fit_the_private_counter_at_its_width_boundary() {
-    for (len, width) in [(300, 16), (65_535, 16), (65_536, 32)] {
+    for (len, width) in [(65_535, 16), (65_536, 32)] {
         let data = vec!["0"; len].join(",");
         let original = program(&data, "0", &len.to_string(), "4294967296");
         let (optimized, _) = scalar_locals::optimize(&original);
         let ir = llvm::emit(&optimized);
         assert!(ir.lines().any(|line| line.contains("%dense.count.sum.")
             && line.contains(&format!("= add nuw i{width} "))));
-        if len == 300 {
-            assert_program(&optimized, "300\n4294967596\n");
-        }
+        redesign_support::assert_program_with_fuel(
+            &optimized,
+            &format!("{len}\n{}\n", 4_294_967_296_u64 + len as u64),
+            5_000_000,
+        );
     }
 }
