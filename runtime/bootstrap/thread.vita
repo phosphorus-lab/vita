@@ -1,0 +1,28 @@
+// The worker task stores the callback, worker, registry, scalar and pthread ID.
+fn thread_start(task: usize) {
+    $previous = thread_registry_swap(load_word(task + 16));
+    $invoke = load_word(task);
+    $worker = load_word(task + 8);
+    $value = thread_load_integer(task + 24);
+    thread_store_integer(task + 24, thread_invoke(invoke, worker, value));
+    thread_registry_swap(previous);
+}
+
+fn parallel_pair(invoke: usize, worker: usize, values: usize, task: usize) -> i64 {
+    parallel_pair_scoped(invoke, worker, values, thread_registry_current(), task)
+}
+
+// The caller keeps its stack task alive through the scoped join.
+fn parallel_pair_scoped(invoke: usize, worker: usize, values: usize, registry: usize, task: usize) -> i64 {
+    store_word(task, invoke);
+    store_word(task + 8, worker);
+    store_word(task + 16, registry);
+    thread_store_integer(task + 24, thread_load_integer(values));
+    $error = thread_spawn(task, task + 32);
+    ? error != 0 { return error; }
+    $second = thread_invoke(invoke, worker, thread_load_integer(values + 8));
+    thread_store_integer(values + 8, second);
+    thread_join(task + 32);
+    thread_store_integer(values, thread_load_integer(task + 24));
+    0
+}

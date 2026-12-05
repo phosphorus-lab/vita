@@ -1,0 +1,522 @@
+// Scalar OS helpers operating on byte spans owned by the ABI caller.
+fn fill_entropy(address: usize, length: usize) -> bool {
+    $done: usize = 0;
+    * done < length {
+        $count = entropy_read(address + done, length - done);
+        ? count < 0 {
+            ? last_error() != 4 { return false; }
+        } ! {
+            ? count == 0 { return false; }
+            done = done + as_word(count);
+        }
+    }
+    true
+}
+
+fn write_file(descriptor: i32, address: usize, length: usize) -> i32 {
+    $done: usize = 0;
+    $failure: i32 = 0;
+    * done < length && failure == 0 {
+        $count = write_bytes(descriptor, address + done, length - done);
+        ? count > 0 {
+            done = done + as_word(count);
+        } ! {
+            ? count == 0 {
+                failure = 5;
+            } ! {
+                $error = last_error();
+                ? error != 4 { failure = error; }
+            }
+        }
+    }
+    ? close_file(descriptor) < 0 && failure == 0 { return last_error(); }
+    failure
+}
+
+fn continuation(byte: usize) -> bool { byte >= 128 && byte < 192 }
+
+fn valid_utf8(address: usize, length: usize) -> bool {
+    $index: usize = 0;
+    * index < length {
+        $lead = read_byte(address + index);
+        index = index + 1;
+        ? lead >= 128 {
+            $extra: usize = 0;
+            $lower: usize = 128;
+            $upper: usize = 191;
+            ? lead >= 194 && lead <= 223 { extra = 1; }
+            ? lead >= 224 && lead <= 239 {
+                extra = 2;
+                ? lead == 224 { lower = 160; }
+                ? lead == 237 { upper = 159; }
+            }
+            ? lead >= 240 && lead <= 244 {
+                extra = 3;
+                ? lead == 240 { lower = 144; }
+                ? lead == 244 { upper = 143; }
+            }
+            ? extra == 0 { return false; }
+            ? extra > length - index { return false; }
+            $first = read_byte(address + index);
+            ? first < lower || first > upper { return false; }
+            index = index + 1;
+            extra = extra - 1;
+            * extra > 0 {
+                ? !continuation(read_byte(address + index)) { return false; }
+                index = index + 1;
+                extra = extra - 1;
+            }
+        }
+    }
+    true
+}
+
+// A missing target keeps mkstemp's default mode. An existing regular file
+// transfers its permission bits. Any other failure discards the staging path.
+fn prepare_replacement(descriptor: i32, temporary: usize, target: usize) -> i32 {
+    $mode = replacement_mode(target);
+    $failure: i32 = 0;
+    ? mode >= 0 {
+        ? set_mode(descriptor, mode) < 0 { failure = last_error(); }
+    } ! {
+        ? mode != -2 { failure = 0 - mode; }
+    }
+    ? failure != 0 {
+        close_file(descriptor);
+        discard_file(temporary);
+    }
+    failure
+}
+
+fn write_staged(descriptor: i32, address: usize, length: usize, temporary: usize) -> i32 {
+    $failure = write_file(descriptor, address, length);
+    ? failure != 0 { discard_file(temporary); }
+    failure
+}
+
+fn commit_replacement(temporary: usize, target: usize) -> i32 {
+    ? rename_file(temporary, target) == 0 { return 0; }
+    $failure = last_error();
+    discard_file(temporary);
+    failure
+}
+
+fn blank(out: usize) -> usize { reply(cstr(""), 0, out) }
+
+fn flag(value: bool, out: usize) -> usize {
+    ? value { return reply(cstr("1"), 1, out); }
+    reply(cstr("0"), 1, out)
+}
+
+fn keep(address: usize, length: usize, out: usize) -> usize {
+    retain_buffer(address);
+    reply(address, length, out)
+}
+
+fn host_allocate(size: usize) -> usize {
+    $address = try_allocate(size);
+    ? address == 0 { host_fail(cstr("out of memory")); }
+    address
+}
+
+fn copied_cstr(address: usize, length: usize) -> usize {
+    $i: usize = 0;
+    * i < length {
+        ? read_byte(address + i) == 0 { host_fail(cstr("unexpected NUL in a path or operating system argument")); }
+        i = i + 1;
+    }
+    $result = host_allocate(length + 1);
+    copy_bytes(result, address, length);
+    write_byte(result + length, 0);
+    result
+}
+
+fn separator(address: usize, length: usize) -> usize {
+    $i: usize = 0;
+    * i < length {
+        ? read_byte(address + i) == 0 { return i; }
+        i = i + 1;
+    }
+    host_fail(cstr("missing host argument separator"));
+    0
+}
+
+fn parse_int(address: usize, length: usize) -> i64 {
+    ? length == 0 { host_fail(cstr("invalid integer argument")); }
+    $mark = read_byte(address);
+    $negative = mark == 45;
+    $index: usize = 0;
+    ? negative || mark == 43 { index = 1; }
+    ? index == length { host_fail(cstr("invalid integer argument")); }
+    $limit: usize = 9223372036854775807;
+    ? negative { limit = 9223372036854775808; }
+    $value: usize = 0;
+    * index < length {
+        $byte = read_byte(address + index);
+        ? byte < 48 || byte > 57 { host_fail(cstr("invalid integer argument")); }
+        $digit = byte - 48;
+        ? value > (limit - digit) / 10 { host_fail(cstr("invalid integer argument")); }
+        value = value * 10 + digit;
+        index = index + 1;
+    }
+    ? negative {
+        ? value == 9223372036854775808 { return signed_word(value); }
+        return 0 - signed_word(value);
+    }
+    signed_word(value)
+}
+
+fn path_result(address: usize, message: usize, out: usize) -> usize {
+    $length = cstr_length(address);
+    ? !valid_utf8(address, length) { host_fail(message); }
+    keep(address, length, out)
+}
+
+fn cwd(input: usize, length: usize, out: usize) -> usize {
+    $address = current_directory();
+    ? address == 0 { host_error(cstr("cannot read current directory"), cstr("."), last_error()); }
+    path_result(address, cstr("current directory is not valid UTF-8"), out)
+}
+
+fn absolute(input: usize, length: usize, out: usize) -> usize {
+    $path = copied_cstr(input, length);
+    $resolved = resolve_path(path);
+    ? resolved == 0 { host_error(cstr("cannot resolve"), path, last_error()); }
+    deallocate(path);
+    path_result(resolved, cstr("resolved path is not valid UTF-8"), out)
+}
+
+fn file_kind(input: usize, length: usize, kind: i32, out: usize) -> usize {
+    $path = copied_cstr(input, length);
+    $mode = stat_mode(path);
+    ? mode < 0 && mode != -2 && mode != -20 {
+        host_error(cstr("cannot inspect"), path, 0 - mode);
+    }
+    deallocate(path);
+    flag(mode >= 0 && (kind == 0 || (mode / 4096 % 16) == kind), out)
+}
+
+fn exists(input: usize, length: usize, out: usize) -> usize { file_kind(input, length, 0, out) }
+fn is_file(input: usize, length: usize, out: usize) -> usize { file_kind(input, length, 8, out) }
+fn is_dir(input: usize, length: usize, out: usize) -> usize { file_kind(input, length, 4, out) }
+
+fn make_path(input: usize, length: usize, allow_existing: bool, out: usize) -> usize {
+    $path = copied_cstr(input, length);
+    ? mkdir_os(path) < 0 {
+        $error = last_error();
+        ? !allow_existing || error != 17 {
+            host_error(cstr("cannot create directory"), path, error);
+        }
+        $mode = stat_mode(path);
+        ? mode < 0 || (mode / 4096 % 16) != 4 {
+            host_error(cstr("cannot create directory"), path, error);
+        }
+    }
+    deallocate(path);
+    blank(out)
+}
+
+fn mkdir(input: usize, length: usize, out: usize) -> usize { make_path(input, length, false, out) }
+fn ensure_dir(input: usize, length: usize, out: usize) -> usize { make_path(input, length, true, out) }
+
+fn read(input: usize, length: usize, out: usize) -> usize {
+    $path = copied_cstr(input, length);
+    // O_RDONLY | O_CLOEXEC | O_NONBLOCK
+    $fd = open_file(path, 526336, 0);
+    ? fd < 0 { host_error(cstr("cannot open"), path, last_error()); }
+    $mode = fstat_mode(fd);
+    ? mode < 0 { host_error(cstr("cannot inspect"), path, 0 - mode); }
+    ? mode / 4096 % 16 != 8 { host_error(cstr("cannot read regular file"), path, 22); }
+
+    $capacity: usize = 4096;
+    $address = host_allocate(capacity);
+    $total: usize = 0;
+    $eof = false;
+    * !eof {
+        ? total == capacity {
+            ? capacity > 9223372036854775807 { host_fail(cstr("file too large to read")); }
+            capacity = capacity * 2;
+            address = reallocate(address, capacity);
+            ? address == 0 { host_fail(cstr("out of memory")); }
+        }
+        $count = read_bytes(fd, address + total, capacity - total);
+        ? count < 0 {
+            $error = last_error();
+            ? error != 4 { host_error(cstr("cannot read"), path, error); }
+        } ! {
+            ? count == 0 { eof = true; }
+            total = total + as_word(count);
+        }
+    }
+    ? close_file(fd) < 0 { host_error(cstr("cannot close"), path, last_error()); }
+    ? !valid_utf8(address, total) { host_error(cstr("file is not valid UTF-8"), path, 84); }
+    deallocate(path);
+    keep(address, total, out)
+}
+
+fn create(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $path = copied_cstr(input, offset);
+    // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666
+    $fd = open_file(path, 524481, 438);
+    ? fd < 0 { host_error(cstr("cannot create"), path, last_error()); }
+    $error = write_staged(fd, input + offset + 1, length - offset - 1, path);
+    ? error != 0 { host_error(cstr("cannot write"), path, error); }
+    deallocate(path);
+    blank(out)
+}
+
+fn replace(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $path = copied_cstr(input, offset);
+    $prefix = offset;
+    * prefix > 0 && read_byte(path + prefix - 1) != 47 { prefix = prefix - 1; }
+    $temporary = host_allocate(prefix + 13);
+    copy_bytes(temporary, path, prefix);
+    copy_bytes(temporary + prefix, cstr(".vita-XXXXXX"), 13);
+    $fd = tempfile(temporary);
+    ? fd < 0 { host_error(cstr("cannot create a temporary file for"), path, last_error()); }
+    $error = prepare_replacement(fd, temporary, path);
+    ? error != 0 { host_error(cstr("cannot prepare replacement for"), path, error); }
+    error = write_staged(fd, input + offset + 1, length - offset - 1, temporary);
+    ? error != 0 { host_error(cstr("cannot write"), path, error); }
+    error = commit_replacement(temporary, path);
+    ? error != 0 { host_error(cstr("cannot replace"), path, error); }
+    deallocate(temporary);
+    deallocate(path);
+    blank(out)
+}
+
+fn temp_dir(input: usize, length: usize, out: usize) -> usize {
+    ? length == 0 { host_fail(cstr("missing parent for temporary directory")); }
+    $parent = copied_cstr(input, length);
+    $temporary = host_allocate(length + 14);
+    copy_bytes(temporary, parent, length);
+    copy_bytes(temporary + length, cstr("/.vita-XXXXXX"), 14);
+    ? tempdir(temporary) == 0 {
+        host_error(cstr("cannot create a temporary directory in"), parent, last_error());
+    }
+    deallocate(parent);
+    keep(temporary, length + 13, out)
+}
+
+fn move_file(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $from = copied_cstr(input, offset);
+    $to = copied_cstr(input + offset + 1, length - offset - 1);
+    ? rename_file(from, to) < 0 { host_error(cstr("cannot move file to"), to, last_error()); }
+    deallocate(from);
+    deallocate(to);
+    blank(out)
+}
+
+fn remove_path(input: usize, length: usize, directory: bool, out: usize) -> usize {
+    $path = copied_cstr(input, length);
+    $status: i32 = 0;
+    $operation = cstr("cannot remove file");
+    ? directory {
+        status = rmdir_os(path);
+        operation = cstr("cannot remove directory");
+    } ! { status = unlink_os(path); }
+    ? status < 0 {
+        $error = last_error();
+        ? error != 2 { host_error(operation, path, error); }
+    }
+    deallocate(path);
+    blank(out)
+}
+
+fn remove_file(input: usize, length: usize, out: usize) -> usize { remove_path(input, length, false, out) }
+fn remove_dir(input: usize, length: usize, out: usize) -> usize { remove_path(input, length, true, out) }
+
+fn lock_directory(input: usize, length: usize, out: usize) -> usize {
+    $path = copied_cstr(input, length);
+    ? directory_locked() { host_fail(cstr("this process already holds a directory lock")); }
+    // O_RDONLY | O_CLOEXEC | O_DIRECTORY
+    $fd = open_file(path, 589824, 0);
+    ? fd < 0 { host_error(cstr("cannot open directory for locking"), path, last_error()); }
+    * lock_file(fd) < 0 {
+        $error = last_error();
+        ? error != 4 { host_error(cstr("cannot lock directory"), path, error); }
+    }
+    mark_directory_locked();
+    deallocate(path);
+    blank(out)
+}
+
+fn publish_dir(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $from = copied_cstr(input, offset);
+    $to = copied_cstr(input + offset + 1, length - offset - 1);
+    $ok = rename_noreplace(from, to) == 0;
+    ? !ok { host_report(cstr("cannot publish directory"), to, last_error()); }
+    deallocate(from);
+    deallocate(to);
+    flag(ok, out)
+}
+
+fn argc(input: usize, length: usize, out: usize) -> usize {
+    $address = host_allocate(32);
+    $used = format_int(address, arg_count());
+    keep(address, used, out)
+}
+
+fn arg(input: usize, length: usize, out: usize) -> usize {
+    $index = parse_int(input, length);
+    ? index < 0 || index >= arg_count() { return blank(out); }
+    $value = arg_value(index);
+    $used = cstr_length(value);
+    ? !valid_utf8(value, used) { host_fail(cstr("argument is not valid UTF-8")); }
+    reply(value, used, out)
+}
+
+fn env(input: usize, length: usize, out: usize) -> usize {
+    $key = copied_cstr(input, length);
+    $value = get_env(key);
+    deallocate(key);
+    ? value == 0 { return blank(out); }
+    $used = cstr_length(value);
+    ? !valid_utf8(value, used) { host_fail(cstr("environment variable is not valid UTF-8")); }
+    reply(value, used, out)
+}
+
+fn executable(input: usize, length: usize, out: usize) -> usize {
+    $source = cstr("/proc/self/exe");
+    $result = resolve_path(source);
+    ? result == 0 { host_error(cstr("cannot resolve executable"), source, last_error()); }
+    path_result(result, cstr("executable path is not valid UTF-8"), out)
+}
+
+fn executable_file(path: usize) -> bool {
+    $mode = stat_mode(path);
+    mode >= 0 && mode / 4096 % 16 == 8 && executable_os(path)
+}
+
+fn which(input: usize, length: usize, out: usize) -> usize {
+    $name = copied_cstr(input, length);
+    $i: usize = 0;
+    * i < length {
+        ? read_byte(name + i) == 47 {
+            $result: usize = 0;
+            ? executable_file(name) { result = resolve_path(name); }
+            deallocate(name);
+            ? result == 0 { return blank(out); }
+            return path_result(result, cstr("executable path is not valid UTF-8"), out);
+        }
+        i = i + 1;
+    }
+    $entry = get_env(cstr("PATH"));
+    ? entry == 0 { entry = cstr("/bin:/usr/bin"); }
+    $resolved: usize = 0;
+    $done = false;
+    * !done {
+        $prefix: usize = 0;
+        * read_byte(entry + prefix) != 0 && read_byte(entry + prefix) != 58 { prefix = prefix + 1; }
+        $extra: usize = 0;
+        ? prefix != 0 { extra = 1; }
+        $candidate = host_allocate(prefix + extra + length + 1);
+        copy_bytes(candidate, entry, prefix);
+        ? prefix != 0 { write_byte(candidate + prefix, 47); }
+        copy_bytes(candidate + prefix + extra, name, length + 1);
+        ? executable_file(candidate) { resolved = resolve_path(candidate); }
+        deallocate(candidate);
+        done = resolved != 0 || read_byte(entry + prefix) == 0;
+        ? !done { entry = entry + prefix + 1; }
+    }
+    deallocate(name);
+    ? resolved == 0 { return blank(out); }
+    path_result(resolved, cstr("executable path is not valid UTF-8"), out)
+}
+
+fn octets(address: usize, length: usize, out: usize) -> usize {
+    ? length > 9223372036854775807 { host_fail(cstr("host byte buffer too large")); }
+    $buffer = host_allocate(length * 2 + 1);
+    write_byte(buffer, 49);
+    $position: usize = 1;
+    $i: usize = 0;
+    * i < length {
+        $byte = read_byte(address + i);
+        ? byte >= 128 {
+            write_byte(buffer + position, 192 + byte / 64);
+            position = position + 1;
+            byte = 128 + byte % 64;
+        }
+        write_byte(buffer + position, byte);
+        position = position + 1;
+        i = i + 1;
+    }
+    keep(buffer, position, out)
+}
+
+fn env_lookup(input: usize, length: usize, out: usize) -> usize {
+    $key = copied_cstr(input, length);
+    $value = get_env(key);
+    deallocate(key);
+    ? value == 0 { return flag(false, out); }
+    octets(value, cstr_length(value), out)
+}
+
+fn env_has(input: usize, length: usize, out: usize) -> usize {
+    $key = copied_cstr(input, length);
+    $present = get_env(key) != 0;
+    deallocate(key);
+    flag(present, out)
+}
+
+fn env_set(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $key = copied_cstr(input, offset);
+    $value = copied_cstr(input + offset + 1, length - offset - 1);
+    $ok = set_env(key, value) == 0;
+    deallocate(value);
+    deallocate(key);
+    flag(ok, out)
+}
+
+fn env_unset(input: usize, length: usize, out: usize) -> usize {
+    $key = copied_cstr(input, length);
+    $ok = unset_env(key) == 0;
+    deallocate(key);
+    flag(ok, out)
+}
+
+fn random_hex(address: usize, length: usize, out: usize) -> usize {
+    $digits = cstr("0123456789abcdef");
+    $size = length * 2 + 1;
+    $buffer = host_allocate(size);
+    write_byte(buffer, 49);
+    $i: usize = 0;
+    * i < length {
+        $byte = read_byte(address + i);
+        $position = buffer + 1 + i * 2;
+        write_byte(position, read_byte(digits + byte / 16));
+        write_byte(position + 1, read_byte(digits + byte % 16));
+        i = i + 1;
+    }
+    keep(buffer, size, out)
+}
+
+fn random_secure(input: usize, length: usize, out: usize) -> usize {
+    $size = parse_int(input, length);
+    ? size < 0 || size > 1048576 { host_fail(cstr("invalid random byte count")); }
+    ? size == 0 { return flag(true, out); }
+    $count = as_word(size);
+    $buffer = host_allocate(count);
+    $result: usize = 0;
+    ? fill_entropy(buffer, count) {
+        result = random_hex(buffer, count, out);
+    } ! { result = flag(false, out); }
+    deallocate(buffer);
+    result
+}
+
+fn process_error(input: usize, length: usize, out: usize) -> usize {
+    print_stderr(input, length);
+    print_stderr(cstr("\n"), 1);
+    blank(out)
+}
+
+fn process_exit(input: usize, length: usize, out: usize) -> usize {
+    exit_os(parse_int(input, length));
+    blank(out)
+}

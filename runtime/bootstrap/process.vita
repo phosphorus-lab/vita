@@ -1,0 +1,318 @@
+// POSIX process arguments are NUL-separated byte strings. Each span belongs
+// to the caller until spawnp returns. All counts use the x86-64 GNU/Linux ABI.
+fn nul(text: usize, size: usize) -> usize {
+    $i: usize = 0;
+    * i < size && cmd_byte(text + i) != 0 { i = i + 1; }
+    i
+}
+
+fn decimal(text: usize, size: usize) -> usize {
+    ? size == 0 { fatal(cstr("invalid progress counts")); }
+    $i: usize = 0;
+    $n: usize = 0;
+    * i < size {
+        $b = cmd_byte(text + i);
+        ? b < 48 || b > 57 || n > 2147483647 { fatal(cstr("invalid progress counts")); }
+        n = n * 10 + (b - 48);
+        i = i + 1;
+    }
+    n
+}
+
+fn number(dst: usize, value: usize) -> usize {
+    $div: usize = 1;
+    * value / div >= 10 { div = div * 10; }
+    $p = dst;
+    * div != 0 {
+        cmd_put_byte(p, 48 + value / div % 10);
+        p = p + 1;
+        div = div / 10;
+    }
+    p - dst
+}
+
+fn print_bytes(data: usize, length: usize) {
+    $n: usize = 0;
+    * n < length {
+        $count = cmd_write_stderr(data + n, length - n);
+        ? count < 0 && cmd_os_error() == 4 { continue; }
+        ? count <= 0 { return; }
+        n = n + cmd_word(count);
+    }
+}
+
+fn print_cstr(s: usize) { print_bytes(s, cmd_c_length(s)); }
+fn fatal(s: usize) {
+    print_cstr(cstr("vita: "));
+    print_cstr(s);
+    print_cstr(cstr("\n"));
+    cmd_leave(1);
+}
+
+fn system_message(action: usize, program: usize, error: i64) {
+    print_cstr(cstr("vita: "));
+    print_cstr(action);
+    print_cstr(cstr(" '"));
+    print_cstr(program);
+    print_cstr(cstr("': "));
+    print_cstr(cmd_error_message(error));
+    print_cstr(cstr("\n"));
+}
+
+fn append(dst: usize, src: usize, count: usize) -> usize {
+    copy_bytes(dst, src, count);
+    dst + count
+}
+
+fn append_word(dst: usize, src: usize) -> usize { append(dst, src, cmd_c_length(src)) }
+
+fn escape(dst: usize, control: usize) -> usize {
+    cmd_put_byte(dst, 27);
+    append_word(dst + 1, control)
+}
+
+fn icon(frame: usize, unicode: bool) -> usize {
+    ? unicode {
+        ? frame == 0 { return cstr("🌑"); }
+        ? frame == 1 { return cstr("🌒"); }
+        ? frame == 2 { return cstr("🌓"); }
+        ? frame == 3 { return cstr("🌔"); }
+        ? frame == 4 { return cstr("🌕"); }
+        ? frame == 5 { return cstr("🌖"); }
+        ? frame == 6 { return cstr("🌗"); }
+        return cstr("🌘");
+    }
+    $i = frame % 4;
+    ? i == 0 { return cstr("|"); }
+    ? i == 1 { return cstr("/"); }
+    ? i == 2 { return cstr("-"); }
+    cstr("\\")
+}
+
+fn clipped(text: usize, size: usize, columns: usize) -> usize {
+    ? size <= columns { return size; }
+    $n = columns;
+    * n > 0 && cmd_byte(text + n) / 64 == 2 { n = n - 1; }
+    n
+}
+
+fn frame(label: usize, size: usize, done: usize, total: usize, phase: usize, color: bool, unicode: bool) {
+    $width = cmd_columns(2);
+    ? width > 0 { width = width - 1; }
+    $line = allocate(width + 160);
+    cmd_put_byte(line, 13);
+    $p = line + 1;
+    $glyph = icon(phase, unicode);
+    $glyph_width: usize = 1;
+    ? unicode { glyph_width = 2; }
+    $tint = color && (total > 0 || width > glyph_width);
+    ? tint { p = escape(p, cstr("[36m")); }
+    ? total > 0 {
+        $fraction = allocate(32);
+        $n = number(fraction, done);
+        cmd_put_byte(fraction + n, 47);
+        n = n + 1;
+        n = n + number(fraction + n, total);
+        ? width > n + glyph_width + 4 {
+            $room = width - n - glyph_width - 4;
+            $cells = room / 2;
+            ? cells > 16 { cells = 16; }
+            ? cells < 4 { cells = 0; }
+            p = append(p, label, clipped(label, size, room - cells));
+            p = append_word(p, cstr("  "));
+            $filled = done * cells / total;
+            $left = cstr("=");
+            $right = cstr("-");
+            ? unicode { left = cstr("━"); right = cstr("┄"); }
+            $i: usize = 0;
+            * i <= cells {
+                $part = right;
+                ? i < filled { part = left; }
+                ? i == filled { part = glyph; }
+                p = append_word(p, part);
+                i = i + 1;
+            }
+            p = append_word(p, cstr("  "));
+        }
+        ? width >= n { p = append(p, fraction, n); }
+        deallocate(fraction);
+    } ! {
+        ? width > glyph_width {
+            p = append_word(p, glyph);
+            cmd_put_byte(p, 32);
+            p = append(p + 1, label, clipped(label, size, width - glyph_width - 1));
+        }
+    }
+    ? tint { p = escape(p, cstr("[0m")); }
+    p = escape(p, cstr("[K"));
+    print_bytes(line, p - line);
+    deallocate(line);
+}
+
+fn supports_utf8() -> bool {
+    $locale = cmd_open_locale(cstr(""));
+    ? locale == 0 { return false; }
+    $yes = cmd_equal(cmd_language_codeset(locale), cstr("UTF-8"));
+    cmd_close_locale(locale);
+    yes
+}
+
+// Relay arbitrary child bytes unchanged. Keep partial lines visible until
+// their newline arrives, then restore the animation on a fresh line.
+fn relay(fd: i64, label: usize, size: usize, done: usize, total: usize) {
+    $color_setting = cmd_environment(cstr("NO_COLOR"));
+    $color = color_setting == 0 || cmd_byte(color_setting) == 0;
+    $unicode = supports_utf8();
+    $buffer = allocate(4096);
+    $phase: usize = 0;
+    $visible = true;
+    $start = true;
+    $clear = allocate(8);
+    cmd_put_byte(clear, 13);
+    $clear_end = escape(clear + 1, cstr("[2K"));
+    frame(label, size, done, total, phase, color, unicode);
+    * true {
+        $timeout = -1i64;
+        ? start { timeout = 100; }
+        $ready = cmd_poll_read(fd, timeout);
+        ? ready < 0 {
+            ? cmd_os_error() == 4 { continue; }
+            fatal(cstr("cannot monitor process output"));
+        }
+        ? ready == 0 {
+            phase = (phase + 1) % 8;
+            frame(label, size, done, total, phase, color, unicode);
+            visible = true;
+            continue;
+        }
+        $count = cmd_read_fd(fd, buffer, 4096);
+        ? count < 0 {
+            ? cmd_os_error() == 4 { continue; }
+            fatal(cstr("cannot read process output"));
+        }
+        ? visible { print_bytes(clear, clear_end - clear); visible = false; }
+        ? count == 0 { break; }
+        print_bytes(buffer, cmd_word(count));
+        start = cmd_byte(buffer + cmd_word(count) - 1) == 10;
+        ? start && cmd_word(ready) / 16 % 2 == 0 {
+            phase = (phase + 1) % 8;
+            frame(label, size, done, total, phase, color, unicode);
+            visible = true;
+        }
+    }
+    cmd_close_fd(fd);
+    deallocate(clear);
+    deallocate(buffer);
+}
+
+fn run(args: usize, length: usize, label: usize, size: usize, done: usize, total: usize) -> usize {
+    ? length == 0 || cmd_byte(args) == 0 { fatal(cstr("empty process command")); }
+    $count: usize = 1;
+    $i: usize = 0;
+    * i < length {
+        ? cmd_byte(args + i) == 0 { count = count + 1; }
+        i = i + 1;
+    }
+    $argv = allocate((count + 1) * 8);
+    $program = allocate(length + 1);
+    copy_bytes(program, args, length);
+    cmd_put_byte(program + length, 0);
+    store_word(argv, program);
+    $item: usize = 1;
+    i = 0;
+    * i < length {
+        ? cmd_byte(program + i) == 0 {
+            store_word(argv + item * 8, program + i + 1);
+            item = item + 1;
+        }
+        i = i + 1;
+    }
+    store_word(argv + item * 8, 0);
+    ? cmd_flush_output() < 0 {
+        system_message(cstr("cannot flush output before starting"), program, cmd_os_error());
+        cmd_leave(1);
+    }
+    $term = cmd_environment(cstr("TERM"));
+    $show = size > 0 && cmd_columns(2) > 0 && (term == 0 || !cmd_equal(term, cstr("dumb")));
+    $read = -1i64;
+    $write = -1i64;
+    $actions: usize = 0;
+    ? show {
+        $fds = allocate(8);
+        ? cmd_make_pipe(fds) < 0 { fatal(cstr("cannot create process output pipe")); }
+        read = cmd_load_int(fds);
+        write = cmd_load_int(fds + 4);
+        deallocate(fds);
+        actions = allocate(80);
+        ? cmd_actions_init(actions) != 0 || cmd_actions_dup(actions, write, 2) != 0 ||
+            (cmd_same_terminal() && cmd_actions_dup(actions, write, 1) != 0) { fatal(cstr("cannot redirect process output")); }
+    }
+    $child = allocate(8);
+    $error = cmd_spawn(child, program, actions, argv);
+    ? show {
+        cmd_actions_destroy(actions);
+        deallocate(actions);
+        cmd_close_fd(write);
+        ? error != 0 { cmd_close_fd(read); } ! { relay(read, label, size, done, total); }
+    }
+    deallocate(argv);
+    $result: usize = 0;
+    ? error != 0 {
+        system_message(cstr("cannot start"), program, error);
+        result = 126;
+        ? error == 2 { result = 127; }
+    } ! {
+        $pid = cmd_load_int(child);
+        * cmd_wait_child(pid, child) < 0 {
+            ? cmd_os_error() != 4 { system_message(cstr("cannot wait for"), program, cmd_os_error()); cmd_leave(1); }
+        }
+        $status = cmd_word(cmd_load_int(child));
+        $signal = status % 128;
+        result = status / 256 % 256;
+        ? signal != 0 { result = 128 + signal; }
+    }
+    deallocate(child);
+    deallocate(program);
+    result
+}
+
+fn request(mode: usize, input: usize, length: usize, out: usize) -> usize {
+    $args = input;
+    $remaining = length;
+    $done: usize = 0;
+    $total: usize = 0;
+    ? mode == 2 {
+        $n = nul(args, remaining);
+        done = decimal(args, n);
+        ? n == remaining { fatal(cstr("invalid progress counts")); }
+        args = args + n + 1;
+        remaining = remaining - n - 1;
+        n = nul(args, remaining);
+        total = decimal(args, n);
+        ? n == remaining || total == 0 || total > 2147483647 || done > total { fatal(cstr("invalid progress counts")); }
+        args = args + n + 1;
+        remaining = remaining - n - 1;
+    }
+    $label = args;
+    $size: usize = 0;
+    ? mode != 0 {
+        size = nul(args, remaining);
+        ? size == remaining { fatal(cstr("missing host argument separator")); }
+        args = args + size + 1;
+        remaining = remaining - size - 1;
+    }
+    $status = run(args, remaining, label, size, done, total);
+    $reply = allocate(32);
+    store_word(out, number(reply, status));
+    cmd_retain_reply(reply);
+    reply
+}
+
+fn terminal_width(input: usize, length: usize, out: usize) -> usize {
+    $n: usize = 0;
+    ? length == 1 && cmd_byte(input) >= 48 && cmd_byte(input) <= 50 { n = cmd_columns(cmd_byte(input) - 48); }
+    $reply = allocate(32);
+    store_word(out, number(reply, n));
+    cmd_retain_reply(reply);
+    reply
+}

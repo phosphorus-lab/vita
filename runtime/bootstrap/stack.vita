@@ -1,0 +1,8 @@
+// glibc x86-64 stack attributes live in the caller's native stack frame.
+fn stack_base(attr: usize, base: usize, size: usize) -> usize {
+    ? thread_attributes(current_thread(), attr) != 0 { return 0; }
+    $error = attribute_stack(attr, base, size);
+    destroy_attributes(attr);
+    ? error != 0 { return 0; }
+    load_word(base)
+}

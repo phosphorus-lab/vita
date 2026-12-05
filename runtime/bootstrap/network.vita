@@ -1,0 +1,369 @@
+// Hosted x86-64 GNU/Linux socket registry. Nodes contain the next pointer,
+// random positive handle, descriptor, and socket kind at eight-byte offsets.
+fn find(handle: usize) -> usize {
+    $location = net_registry();
+    $entry = load_word(location);
+    * entry != 0 && load_word(entry + 8) != handle {
+        location = entry;
+        entry = load_word(location);
+    }
+    location
+}
+
+fn lookup(handle: usize, kind: usize) -> usize {
+    $entry = load_word(find(handle));
+    ? entry != 0 && load_word(entry + 24) == kind { return entry; }
+    0
+}
+
+fn cleanup(registry: usize) {
+    $entry = registry;
+    * entry != 0 {
+        $next = load_word(entry);
+        net_close_fd(net_signed(load_word(entry + 16)));
+        deallocate(entry);
+        entry = next;
+    }
+}
+
+fn text(value: usize, size: usize, out: usize) -> usize {
+    store_word(out, size);
+    value
+}
+
+fn literal(value: usize, out: usize) -> usize {
+    text(value, net_strlen(value), out)
+}
+
+// Owned replies use the same scratch slot as the host text ABI.
+fn owned(value: usize, size: usize, out: usize) -> usize {
+    net_retain(value);
+    text(value, size, out)
+}
+
+fn tagged(value: usize, size: usize, out: usize) -> usize {
+    $reply = allocate(size + 1);
+    net_store_byte(reply, 49);
+    copy_bytes(reply + 1, value, size);
+    owned(reply, size + 1, out)
+}
+
+// The output buffer can store 20 digits and a trailing NUL.
+fn decimal(value: usize, output: usize) -> usize {
+    $rest = value;
+    $size: usize = 0;
+    * true {
+        net_store_byte(output + size, 48 + rest % 10);
+        size = size + 1;
+        rest = rest / 10;
+        ? rest == 0 { break; }
+    }
+    $first: usize = 0;
+    $last = size - 1;
+    * first < last {
+        $byte = net_byte(output + first);
+        net_store_byte(output + first, net_byte(output + last));
+        net_store_byte(output + last, byte);
+        first = first + 1;
+        last = last - 1;
+    }
+    net_store_byte(output + size, 0);
+    size
+}
+
+fn number(value: usize, out: usize) -> usize {
+    $reply = allocate(22);
+    net_store_byte(reply, 49);
+    $size = decimal(value, reply + 1);
+    owned(reply, size + 1, out)
+}
+
+fn register(fd: i64, kind: usize, out: usize) -> usize {
+    $entry = allocate(32);
+    $handle: usize = 0;
+    * true {
+        ? !net_entropy(entry) {
+            net_close_fd(fd);
+            deallocate(entry);
+            return literal(cstr("0cannot allocate a socket handle"), out);
+        }
+        handle = load_word(entry) % 9223372036854775808;
+        ? handle != 0 && load_word(find(handle)) == 0 { break; }
+    }
+    $registry = net_registry();
+    store_word(entry, load_word(registry));
+    store_word(entry + 8, handle);
+    store_word(entry + 16, net_unsigned(fd));
+    store_word(entry + 24, kind);
+    store_word(registry, entry);
+    number(handle, out)
+}
+
+fn find_nul(input: usize, size: usize) -> usize {
+    $index: usize = 0;
+    * index < size && net_byte(input + index) != 0 { index = index + 1; }
+    index
+}
+
+fn parse(input: usize, size: usize) -> usize {
+    $index: usize = 0;
+    $value: usize = 0;
+    ? size > 0 && net_byte(input) == 43 { index = 1; }
+    * index < size {
+        $byte = net_byte(input + index);
+        ? byte < 48 || byte > 57 { return 18446744073709551615; }
+        $digit = byte - 48;
+        ? value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
+            return 18446744073709551615;
+        }
+        value = value * 10 + digit;
+        index = index + 1;
+    }
+    value
+}
+
+fn addresses(host: usize, size: usize, port: usize, socket_type: usize, passive: bool) -> usize {
+    ? port > 65535 || (!passive && (size == 0 || port == 0)) || find_nul(host, size) != size {
+        return 0;
+    }
+    $name: usize = 0;
+    ? size != 0 {
+        name = allocate(size + 1);
+        copy_bytes(name, host, size);
+        net_store_byte(name + size, 0);
+    }
+    $service = allocate(6);
+    decimal(port, service);
+    $flags: usize = 1024;
+    ? passive { flags = flags + 1; } // AI_NUMERICSERV | AI_PASSIVE
+    $result = net_getaddrinfo(name, service, socket_type, flags);
+    deallocate(service);
+    deallocate(name);
+    result
+}
+
+fn resolve(input: usize, size: usize, out: usize) -> usize {
+    $results = addresses(input, size, 1, 1, false);
+    ? results == 0 { return literal(cstr("0cannot resolve host"), out); }
+    $buffer = allocate(1025);
+    $success = net_nameinfo(load_word(results + 24), net_load_int(results + 16), buffer);
+    net_freeaddrinfo(results);
+    ? !success {
+        deallocate(buffer);
+        return literal(cstr("0cannot format network address"), out);
+    }
+    $reply = tagged(buffer, net_strlen(buffer), out);
+    deallocate(buffer);
+    reply
+}
+
+fn open(input: usize, size: usize, kind: usize, out: usize) -> usize {
+    $prefix = find_nul(input, size);
+    ? prefix == size { return literal(cstr("0cannot resolve socket address"), out); }
+    $passive = kind != 0;
+    $socket_type: usize = 1;
+    ? kind == 2 { socket_type = 2; }
+    $host = input + prefix + 1;
+    $results = addresses(host, size - prefix - 1, parse(input, prefix), socket_type, passive);
+    ? results == 0 { return literal(cstr("0cannot resolve socket address"), out); }
+    $entry = results;
+    $fd: i64 = -1;
+    * entry != 0 {
+        $family = net_load_int(entry + 4);
+        $flags = net_load_int(entry + 8) + 524288; // SOCK_CLOEXEC
+        $protocol = net_load_int(entry + 12);
+        fd = net_socket(family, flags, protocol);
+        ? fd >= 0 {
+            ? kind == 1 { net_reuse(fd); }
+            $address = load_word(entry + 24);
+            $length = net_load_int(entry + 16);
+            $status: i64 = -1;
+            ? passive { status = net_bind(fd, address, length); }
+            ! { status = net_connect(fd, address, length); }
+            ? status == 0 && (kind != 1 || net_listen(fd, 4096) == 0) { break; }
+            net_close_fd(fd);
+            fd = -1;
+        }
+        entry = load_word(entry + 40);
+    }
+    net_freeaddrinfo(results);
+    ? fd >= 0 { return register(fd, kind, out); }
+    ? passive { return literal(cstr("0cannot bind socket"), out); }
+    literal(cstr("0cannot connect TCP socket"), out)
+}
+
+fn tcp_connect(input: usize, size: usize, out: usize) -> usize { open(input, size, 0, out) }
+fn tcp_listen(input: usize, size: usize, out: usize) -> usize { open(input, size, 1, out) }
+fn udp_bind(input: usize, size: usize, out: usize) -> usize { open(input, size, 2, out) }
+
+fn tcp_accept(input: usize, size: usize, out: usize) -> usize {
+    $entry = lookup(parse(input, size), 1);
+    ? entry == 0 { return literal(cstr("0invalid TCP listener handle"), out); }
+    $listener = net_signed(load_word(entry + 16));
+    $fd = net_accept(listener, 524288);
+    * fd < 0 && net_errno() == 4 { fd = net_accept(listener, 524288); }
+    ? fd < 0 { return literal(cstr("0cannot accept TCP connection"), out); }
+    register(fd, 0, out)
+}
+
+fn local_port(input: usize, size: usize, out: usize) -> usize {
+    $entry = load_word(find(parse(input, size)));
+    ? entry == 0 { return literal(cstr("0invalid socket handle"), out); }
+    $addr = allocate(128); // sockaddr_storage
+    $success = net_getsockname(net_signed(load_word(entry + 16)), addr);
+    ? !success {
+        deallocate(addr);
+        return literal(cstr("0cannot read local socket address"), out);
+    }
+    $family = net_byte(addr) + net_byte(addr + 1) * 256;
+    $port = net_byte(addr + 2) * 256 + net_byte(addr + 3);
+    deallocate(addr);
+    ? family != 2 && family != 10 { return literal(cstr("0unsupported socket address family"), out); }
+    number(port, out)
+}
+
+fn hex_value(ascii: usize) -> usize {
+    ? ascii >= 48 && ascii <= 57 { return ascii - 48; }
+    ? ascii >= 65 && ascii <= 70 { return ascii - 55; }
+    ? ascii >= 97 && ascii <= 102 { return ascii - 87; }
+    16
+}
+
+fn hex_digit(value: usize) -> usize {
+    ? value < 10 { return 48 + value; }
+    87 + value
+}
+
+fn decode_hex(input: usize, count: usize, buffer: usize) -> bool {
+    $index: usize = 0;
+    * index < count {
+        $first = input + index * 2;
+        $high = hex_value(net_byte(first));
+        $low = hex_value(net_byte(first + 1));
+        ? high == 16 || low == 16 { return false; }
+        net_store_byte(buffer + index, high * 16 + low);
+        index = index + 1;
+    }
+    true
+}
+
+fn hex_reply(bytes: usize, size: usize, out: usize) -> usize {
+    $length = size * 2 + 1;
+    $buffer = allocate(length);
+    net_store_byte(buffer, 49);
+    $index: usize = 0;
+    * index < size {
+        $byte = net_byte(bytes + index);
+        $position = buffer + 1 + index * 2;
+        net_store_byte(position, hex_digit(byte / 16));
+        net_store_byte(position + 1, hex_digit(byte % 16));
+        index = index + 1;
+    }
+    owned(buffer, length, out)
+}
+
+fn tcp_send(input: usize, size: usize, out: usize) -> usize {
+    $prefix = find_nul(input, size);
+    $entry = lookup(parse(input, prefix), 0);
+    ? entry == 0 || prefix == size { return literal(cstr("0invalid TCP stream handle"), out); }
+    $length = size - prefix - 1;
+    ? length % 2 != 0 || length > 2097152 { return literal(cstr("0invalid or oversized hex payload"), out); }
+    $count = length / 2;
+    $buffer = allocate(count + 1);
+    ? !decode_hex(input + prefix + 1, count, buffer) {
+        deallocate(buffer);
+        return literal(cstr("0invalid or oversized hex payload"), out);
+    }
+    $fd = net_signed(load_word(entry + 16));
+    $sent = net_send(fd, buffer, count, 16384); // MSG_NOSIGNAL
+    * sent < 0 && net_errno() == 4 { sent = net_send(fd, buffer, count, 16384); }
+    deallocate(buffer);
+    ? sent < 0 { return literal(cstr("0cannot send TCP data"), out); }
+    number(net_unsigned(sent), out)
+}
+
+fn udp_send(input: usize, size: usize, out: usize) -> usize {
+    $prefix = find_nul(input, size);
+    $entry = lookup(parse(input, prefix), 2);
+    ? entry == 0 || prefix == size { return literal(cstr("0invalid UDP socket handle"), out); }
+    $port_text = input + prefix + 1;
+    $port_size = find_nul(port_text, size - prefix - 1);
+    $header = prefix + 1 + port_size;
+    ? header == size { return literal(cstr("0cannot resolve UDP destination"), out); }
+    $name_size_text = input + header + 1;
+    $name_size_digits = find_nul(name_size_text, size - header - 1);
+    $body = header + 1 + name_size_digits;
+    ? body == size { return literal(cstr("0cannot resolve UDP destination"), out); }
+    $name = input + body + 1;
+    $name_size = parse(name_size_text, name_size_digits);
+    ? name_size > size - body - 1 { return literal(cstr("0cannot resolve UDP destination"), out); }
+    $length = size - body - name_size - 1;
+    ? length % 2 != 0 || length > 2097152 { return literal(cstr("0invalid or oversized hex payload"), out); }
+    $count = length / 2;
+    $buffer = allocate(count + 1);
+    ? !decode_hex(name + name_size, count, buffer) {
+        deallocate(buffer);
+        return literal(cstr("0invalid or oversized hex payload"), out);
+    }
+    $results = addresses(name, name_size, parse(port_text, port_size), 2, false);
+    ? results == 0 {
+        deallocate(buffer);
+        return literal(cstr("0cannot resolve UDP destination"), out);
+    }
+    $fd = net_signed(load_word(entry + 16));
+    $address = results;
+    $sent: i64 = -1;
+    * address != 0 {
+        $addr = load_word(address + 24);
+        $addrlen = net_load_int(address + 16);
+        sent = net_sendto(fd, buffer, count, 16384, addr, addrlen);
+        * sent < 0 && net_errno() == 4 { sent = net_sendto(fd, buffer, count, 16384, addr, addrlen); }
+        ? sent >= 0 { break; }
+        $error = net_errno();
+        ? error != 97 && error != 22 { break; } // EAFNOSUPPORT, EINVAL
+        address = load_word(address + 40);
+    }
+    net_freeaddrinfo(results);
+    deallocate(buffer);
+    ? sent < 0 { return literal(cstr("0cannot send UDP datagram"), out); }
+    number(net_unsigned(sent), out)
+}
+
+fn receive(input: usize, size: usize, kind: usize, out: usize) -> usize {
+    $prefix = find_nul(input, size);
+    $entry = lookup(parse(input, prefix), kind);
+    ? entry == 0 || prefix == size { return literal(cstr("0invalid receive socket handle"), out); }
+    $limit = parse(input + prefix + 1, size - prefix - 1);
+    ? limit == 0 || limit > 1048576 { return literal(cstr("0receive size is out of range"), out); }
+    $flags: usize = 0;
+    ? kind == 2 { flags = 32; } // MSG_TRUNC
+    $buffer = allocate(limit);
+    $fd = net_signed(load_word(entry + 16));
+    $count = net_recv(fd, buffer, limit, flags);
+    * count < 0 && net_errno() == 4 { count = net_recv(fd, buffer, limit, flags); }
+    ? count < 0 {
+        deallocate(buffer);
+        return literal(cstr("0cannot receive socket data"), out);
+    }
+    ? net_unsigned(count) > limit {
+        deallocate(buffer);
+        return literal(cstr("0UDP datagram exceeded receive size"), out);
+    }
+    $reply = hex_reply(buffer, net_unsigned(count), out);
+    deallocate(buffer);
+    reply
+}
+
+fn tcp_recv(input: usize, size: usize, out: usize) -> usize { receive(input, size, 0, out) }
+fn udp_recv(input: usize, size: usize, out: usize) -> usize { receive(input, size, 2, out) }
+
+fn close(input: usize, size: usize, out: usize) -> usize {
+    $position = find(parse(input, size));
+    $entry = load_word(position);
+    ? entry == 0 { return literal(cstr("0"), out); }
+    store_word(position, load_word(entry));
+    $status = net_close_fd(net_signed(load_word(entry + 16)));
+    deallocate(entry);
+    ? status == 0 { return literal(cstr("1"), out); }
+    literal(cstr("0"), out)
+}

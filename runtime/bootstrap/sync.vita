@@ -1,0 +1,230 @@
+// x86-64 glibc supplies an eight-byte-aligned, 40-byte pthread_mutex_t.
+// A registry stores its mutex, next handle, and first resource. A resource
+// stores its handle, kind, reference count, next entry, and aligned payload.
+fn sync_create() -> usize {
+    $registry = sync_allocate(56);
+    sync_lock_init(registry, 0);
+    sync_store_integer(registry + 40, 0);
+    store_word(registry + 48, 0);
+    registry
+}
+
+fn sync_swap(registry: usize) -> usize {
+    $prior = sync_tls_get();
+    sync_tls_set(registry);
+    prior
+}
+
+fn sync_current() -> usize {
+    $registry = sync_tls_get();
+    ? registry == 0 {
+        registry = sync_create();
+        sync_tls_set(registry);
+    }
+    registry
+}
+
+fn free_resource(resource: usize) {
+    $kind = load_word(resource + 8);
+    ? kind != 0 { sync_lock_destroy(resource + 32); }
+    ? kind == 2 { deallocate(load_word(resource + 96)); }
+    deallocate(resource);
+}
+
+fn sync_destroy(registry: usize) {
+    // Registry ownership outlives every joined worker and operation.
+    $resource = load_word(registry + 48);
+    * resource != 0 {
+        $next = load_word(resource + 24);
+        free_resource(resource);
+        resource = next;
+    }
+    sync_lock_destroy(registry);
+    deallocate(registry);
+}
+
+fn create_resource(registry: usize, kind: usize, initial: i64, result: usize) {
+    ? kind == 2 && (initial <= 0 || initial > 2305843009213693951i64) {
+        sync_store_integer(result, 5);
+        return;
+    }
+
+    $resource = sync_allocate(104);
+    store_word(resource + 8, kind);
+    store_word(resource + 16, 1);
+    ? kind == 0 {
+        sync_atomic_store(resource + 32, initial);
+    } ! {
+        sync_lock_init(resource + 32, kind);
+        sync_store_integer(resource + 72, initial);
+        ? kind == 2 {
+            sync_store_integer(resource + 80, 0);
+            sync_store_integer(resource + 88, 0);
+            store_word(resource + 96, sync_allocate(sync_unsigned(initial) * 8));
+        }
+    }
+
+    sync_lock(registry);
+    $previous = sync_load_integer(registry + 40);
+    ? previous == 9223372036854775807i64 {
+        sync_unlock(registry);
+        free_resource(resource);
+        sync_store_integer(result, 3);
+        return;
+    }
+    $handle = previous + 1;
+    sync_store_integer(registry + 40, handle);
+    sync_store_integer(resource, handle);
+    store_word(resource + 24, load_word(registry + 48));
+    store_word(registry + 48, resource);
+    sync_unlock(registry);
+    sync_store_integer(result + 8, handle);
+}
+
+// Lookup pins an entry under the registry lock. A removed entry remains
+// alive until the last in-flight operation releases its reference.
+fn acquire(registry: usize, handle: i64) -> usize {
+    sync_lock(registry);
+    $resource = load_word(registry + 48);
+    * resource != 0 && sync_load_integer(resource) != handle {
+        resource = load_word(resource + 24);
+    }
+    ? resource != 0 {
+        store_word(resource + 16, load_word(resource + 16) + 1);
+    }
+    sync_unlock(registry);
+    resource
+}
+
+fn release(registry: usize, resource: usize) {
+    sync_lock(registry);
+    $references = load_word(resource + 16) - 1;
+    store_word(resource + 16, references);
+    sync_unlock(registry);
+    ? references == 0 { free_resource(resource); }
+}
+
+fn close_resource(registry: usize, handle: i64, result: usize) {
+    sync_lock(registry);
+    $link = registry + 48;
+    $resource = load_word(link);
+    * resource != 0 && sync_load_integer(resource) != handle {
+        link = resource + 24;
+        resource = load_word(link);
+    }
+    ? resource != 0 { store_word(link, load_word(resource + 24)); }
+    sync_unlock(registry);
+    ? resource == 0 {
+        sync_store_integer(result, 1);
+        return;
+    }
+    release(registry, resource);
+}
+
+fn atomic_operation(resource: usize, operation: i64, argument: i64, replacement: i64, result: usize) {
+    $value = resource + 32;
+    ? operation == 4 {
+        sync_store_integer(result, sync_atomic_load(value));
+        return;
+    }
+    ? operation == 5 {
+        sync_atomic_store(value, argument);
+        sync_store_integer(result, argument);
+        return;
+    }
+    ? sync_atomic_cas(value, argument, replacement) { sync_store_integer(result, 1); }
+}
+
+fn mutex_operation(resource: usize, operation: i64, argument: i64, replacement: i64, result: usize) {
+    $lock = resource + 32;
+    $slot = resource + 72;
+    sync_lock(lock);
+    $previous = sync_load_integer(slot);
+    $answer = previous;
+    ? operation == 8 || operation == 10 {
+        sync_store_integer(slot, argument);
+        ? operation == 8 { answer = argument; }
+    }
+    ? operation == 9 {
+        answer = 0;
+        ? previous == argument {
+            sync_store_integer(slot, replacement);
+            answer = 1;
+        }
+    }
+    sync_unlock(lock);
+    sync_store_integer(result, answer);
+}
+
+fn queue_operation(resource: usize, operation: i64, argument: i64, expected_head: i64,
+                   expected_count: i64, index: i64, next_head: i64, next_count: i64, result: usize) {
+    $lock = resource + 32;
+    sync_lock(lock);
+    $capacity = sync_load_integer(resource + 72);
+    $head = sync_load_integer(resource + 80);
+    $count = sync_load_integer(resource + 88);
+    ? operation == 11 {
+        sync_unlock(lock);
+        sync_store_integer(result + 8, capacity);
+        sync_store_integer(result + 16, head);
+        sync_store_integer(result + 24, count);
+        return;
+    }
+    ? head != expected_head || count != expected_count {
+        sync_unlock(lock);
+        sync_store_integer(result, 4);
+        return;
+    }
+    ? index < 0 || index >= capacity || next_head < 0 || next_head >= capacity ||
+        next_count < 0 || next_count > capacity {
+        sync_invalid_transition();
+    }
+    // A repeated snapshot supplies the same ring positions after wrap.
+    // Reading the slot at commit returns the current value.
+    $slot = load_word(resource + 96) + sync_unsigned(index) * 8;
+    ? operation == 12 {
+        sync_store_integer(slot, argument);
+    } ! {
+        sync_store_integer(result + 8, sync_load_integer(slot));
+    }
+    sync_store_integer(resource + 80, next_head);
+    sync_store_integer(resource + 88, next_count);
+    sync_unlock(lock);
+}
+
+fn sync_dispatch(operation: i64, handle: i64, argument: i64, third: i64,
+                 count: i64, index: i64, next_head: i64, next_count: i64, result: usize) {
+    sync_store_integer(result, 0);
+    sync_store_integer(result + 8, 0);
+    sync_store_integer(result + 16, 0);
+    sync_store_integer(result + 24, 0);
+    $registry = sync_current();
+    ? operation >= 0 && operation <= 2 {
+        create_resource(registry, sync_unsigned(operation), handle, result);
+        return;
+    }
+    ? operation == 3 {
+        close_resource(registry, handle, result);
+        return;
+    }
+
+    ? operation < 4 || operation > 13 { sync_invalid_transition(); }
+    $kind: usize = 0;
+    ? operation >= 7 { kind = 1; }
+    ? operation >= 11 { kind = 2; }
+    $resource = acquire(registry, handle);
+    ? resource == 0 {
+        sync_store_integer(result, 1);
+        return;
+    }
+    ? load_word(resource + 8) != kind {
+        sync_store_integer(result, 2);
+    } ! {
+        ? kind == 0 { atomic_operation(resource, operation, argument, third, result + 8); }
+        ? kind == 1 { mutex_operation(resource, operation, argument, third, result + 8); }
+        ? kind == 2 {
+            queue_operation(resource, operation, argument, third, count, index, next_head, next_count, result);
+        }
+    }
+    release(registry, resource);
+}
