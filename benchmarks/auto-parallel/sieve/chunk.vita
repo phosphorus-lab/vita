@@ -59,6 +59,6 @@ fn main() {
         }
         low = high;
     }
-    $answer = [count];
+    $answer = [count + 0];
     c::read_buffer("total", answer);
 }
