@@ -387,14 +387,18 @@ impl Audit {
             }
             | CellArrayLength(value)
             | UnwrapResult(value)
-            | CheckArrayLength { array: value, .. }
             | CellAccess { cell: value, .. }
             | Field { base: value, .. }
             | Try(value, _)
             | Length(value)
             | CheckedNegate(value)
             | Not(value) => self.expression(value),
-            CellArrayIndex {
+            CheckArrayLength {
+                array: left,
+                length: right,
+                ..
+            }
+            | CellArrayIndex {
                 array: left,
                 index: right,
             }

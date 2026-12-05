@@ -238,7 +238,15 @@ fn type_name(ty: &ast::Type) -> String {
             {
                 dimensions.push('[');
                 if let Some(len) = len {
-                    dimensions.push_str(&len.to_string());
+                    match len {
+                        ast::ArrayLength::Fixed(len) => dimensions.push_str(&len.to_string()),
+                        ast::ArrayLength::Binding(value) => match &value.kind {
+                            ExprKind::Name(path) => dimensions
+                                .push_str(path.last().unwrap().rsplit('.').next().unwrap()),
+                            ExprKind::Field { name, .. } => dimensions.push_str(name),
+                            _ => unreachable!("array length binding"),
+                        },
+                    }
                 }
                 dimensions.push(']');
                 element = inner;
@@ -272,6 +280,14 @@ impl Visit for Index<'_> {
         for p in &f.params {
             self.param_binding(p);
         }
+        for t in f
+            .params
+            .iter_mut()
+            .filter_map(|p| p.ty.as_mut())
+            .chain(f.return_type.as_mut())
+        {
+            self.ty(t)?;
+        }
         self.block(&mut f.body)?;
         self.scopes.pop();
         Ok(())
@@ -286,6 +302,9 @@ impl Visit for Index<'_> {
                     value,
                     ty,
                 } => {
+                    if let Some(ty) = ty {
+                        self.ty(ty)?;
+                    }
                     self.expr(value)?;
                     self.bind(name, *name_span, "$", ty.as_ref());
                 }

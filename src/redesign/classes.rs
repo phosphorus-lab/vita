@@ -155,19 +155,40 @@ impl Classes {
             if !method.generics.is_empty() || method.params.len() != signature.params.len() {
                 return Err(error(format!("signature mismatch for `{class}::{name}`")));
             }
+            let names: HashMap<_, _> = signature
+                .params
+                .iter()
+                .zip(&method.params)
+                .map(|(a, b)| (a.name.clone(), b.name.clone()))
+                .collect();
+            let specialize = |mut ty: ast::Type| {
+                let mut current = &mut ty;
+                while let ast::Type::Array { element, len } = current {
+                    if let Some(ast::ArrayLength::Binding(e)) = len
+                        && let ast::ExprKind::Name(path) = &mut e.kind
+                        && let [name] = path.as_mut_slice()
+                        && let Some(actual) = names.get(name)
+                    {
+                        name.clone_from(actual);
+                    }
+                    current = element;
+                }
+                ty
+            };
             for (param, required) in method.params.iter_mut().zip(&signature.params) {
-                if param.ty.is_some() && param.ty != required.ty {
+                let required = required.ty.clone().map(specialize);
+                if param.ty.is_some() && param.ty != required {
                     return Err(error(format!(
                         "parameter type mismatch for `{class}::{name}`"
                     )));
                 }
-                param.ty.clone_from(&required.ty);
+                param.ty = required;
             }
-            let result = signature.return_type.as_ref().unwrap_or(&ast::Type::Unit);
-            if method.return_type.as_ref().is_some_and(|ty| ty != result) {
+            let result = specialize(signature.return_type.clone().unwrap_or(ast::Type::Unit));
+            if method.return_type.as_ref().is_some_and(|ty| ty != &result) {
                 return Err(error(format!("return type mismatch for `{class}::{name}`")));
             }
-            method.return_type = Some(result.clone());
+            method.return_type = Some(result);
         }
         for (name, signature) in required {
             let key = method_key(record, &format!("{class}::{name}"));
@@ -210,7 +231,23 @@ impl Classes {
                     .filter_map(|p| p.ty.as_ref())
                     .chain(m.return_type.as_ref())
                 {
-                    enums.resolve(records, t, &HashMap::new(), &mut Vec::new(), site)?;
+                    let mut axis = t;
+                    while let ast::Type::Array { element, len } = axis {
+                        if let Some(ast::ArrayLength::Binding(bound)) = len
+                            && let ast::ExprKind::Name(path) = &bound.kind
+                            && !m.params.iter().any(|p| path.as_slice() == [p.name.as_str()]
+                                && matches!(&p.ty, Some(ast::Type::Named {path, args}) if path == &["usize"] && args.is_empty())) {
+                            return Err(Diagnostic::new(locations.span(bound.span.start), "array length must name a usize parameter"));
+                        }
+                        axis = element;
+                    }
+                    enums.resolve(
+                        records,
+                        &super::dimensions::binding_layout(t),
+                        &HashMap::new(),
+                        &mut Vec::new(),
+                        site,
+                    )?;
                 }
             }
         }

@@ -227,7 +227,6 @@ fn children(expression: &Expression) -> Vec<&Expression> {
         | ExpressionKind::CellRecordField {
             receiver: value, ..
         }
-        | ExpressionKind::CheckArrayLength { array: value, .. }
         | ExpressionKind::UnwrapResult(value)
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
@@ -239,7 +238,12 @@ fn children(expression: &Expression) -> Vec<&Expression> {
         | ExpressionKind::Try(value, _)
         | ExpressionKind::CheckedNegate(value)
         | ExpressionKind::Not(value) => vec![value],
-        ExpressionKind::CellArrayIndex { array, index } => vec![array, index],
+        ExpressionKind::CheckArrayLength {
+            array,
+            length: index,
+            ..
+        }
+        | ExpressionKind::CellArrayIndex { array, index } => vec![array, index],
         ExpressionKind::CellArraySlice { array, start, end } => vec![array, start, end],
         ExpressionKind::IndexChecked { slice, index }
         | ExpressionKind::IndexProven { slice, index } => vec![slice, index],
@@ -440,7 +444,6 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
         | ExpressionKind::CellRecordField {
             receiver: value, ..
         }
-        | ExpressionKind::CheckArrayLength { array: value, .. }
         | ExpressionKind::UnwrapResult(value)
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
@@ -452,7 +455,12 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
         | ExpressionKind::Try(value, _)
         | ExpressionKind::CheckedNegate(value)
         | ExpressionKind::Not(value) => rewrite_expression(value, certificates, site),
-        ExpressionKind::CellArrayIndex { array, index } => {
+        ExpressionKind::CheckArrayLength {
+            array,
+            length: index,
+            ..
+        }
+        | ExpressionKind::CellArrayIndex { array, index } => {
             rewrite_expression(array, certificates, site);
             rewrite_expression(index, certificates, site);
         }

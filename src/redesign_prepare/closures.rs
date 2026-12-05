@@ -82,6 +82,9 @@ impl Visit for Lift {
                     local: params.iter().map(|p| p.name.clone()).collect(),
                     fields: BTreeSet::new(),
                 };
+                for ty in params.iter_mut().filter_map(|param| param.ty.as_mut()) {
+                    rewrite.ty(ty)?;
+                }
                 rewrite.expr(body)?;
                 let fields = rewrite
                     .fields

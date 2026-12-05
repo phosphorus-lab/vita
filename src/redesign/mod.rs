@@ -1,6 +1,7 @@
 mod c_buffer;
 mod classes;
 mod closures;
+mod dimensions;
 mod enums;
 mod hover;
 pub use hover::HoverInfo;
@@ -180,7 +181,7 @@ fn lower_inner(
                 let span = param
                     .name_span
                     .map_or_else(origin, |span| compiler.locations.span(span.start));
-                compiler.annotation(param.ty.as_ref().unwrap(), &HashMap::new(), span)
+                compiler.binding_annotation(param.ty.as_ref().unwrap(), &HashMap::new(), span)
             })
             .collect::<Result<_, _>>()?;
         compiler.ensure(index, parameters, HashMap::new(), None, origin())?;
@@ -317,7 +318,7 @@ impl Compiler<'_> {
         let result = function
             .return_type
             .as_ref()
-            .map(|ty| self.annotation(ty, &generics, span))
+            .map(|ty| self.binding_annotation(ty, &generics, span))
             .transpose()?;
         if entry
             && result
@@ -361,7 +362,22 @@ impl Compiler<'_> {
             }
             parameter_locals.push(local);
         }
+        let mut setup = Vec::new();
+        for (param, &local) in function.params.iter().zip(&parameter_locals) {
+            let bounds = checker.capture_dimensions(param.ty.as_ref(), &mut setup)?;
+            if !bounds.is_empty() {
+                let at = param
+                    .name_span
+                    .map_or(span, |s| checker.compiler.locations.span(s.start));
+                let value = checker.check_dimensions(checker.local(local, at), &bounds, at);
+                setup.push(Statement::Evaluate(value));
+                checker.binding_dimensions.insert(local, bounds);
+            }
+        }
+        checker.result_dimensions =
+            checker.capture_dimensions(function.return_type.as_ref(), &mut setup)?;
         let mut body = checker.block(&function.body, Tail::Return)?;
+        body.statements.splice(..0, setup);
         if !body.returns {
             if checker
                 .result
@@ -450,6 +466,8 @@ struct Checker<'a, 'b> {
     module: Option<usize>,
     locals: Vec<ir::Local>,
     scopes: Vec<HashMap<String, usize>>,
+    binding_dimensions: HashMap<usize, Vec<(usize, usize)>>,
+    result_dimensions: Vec<(usize, usize)>,
     loops: Vec<bool>,
     result: Option<Type>,
     entry: bool,
@@ -474,6 +492,8 @@ impl<'a, 'b> Checker<'a, 'b> {
             declaration,
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
+            binding_dimensions: HashMap::new(),
+            result_dimensions: Vec::new(),
             loops: Vec::new(),
             result,
             entry,
@@ -594,6 +614,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         }
         let expected = self.result.clone().or(expected);
         let value = expression_type(value, expected.as_ref(), span)?;
+        let value = self.check_dimensions(value, &self.result_dimensions, span);
         let actual = source_type(&value.ty);
         if self.entry && !matches!(actual, Type::Scalar(_) | Type::Unit) {
             return Err(Diagnostic::new(
@@ -639,30 +660,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                 ty,
                 value,
             } => {
-                let span = self.span(value);
-                let expected = ty
-                    .as_ref()
-                    .map(|ty| self.compiler.annotation(ty, &self.generics, span))
-                    .transpose()?;
-                let value = self.expr(value, expected.as_ref())?;
-                if expression_terminates(&value) {
-                    return Ok((Statement::Evaluate(value), true));
-                }
-                if value.ty == Type::Unit {
-                    return Err(Diagnostic::new(
-                        span,
-                        "binding a unit value is not implemented",
-                    ));
-                }
-                let value = cell(value, false);
-                // An implicit length comes from the current value on each bind.
-                let binding_type = match expected {
-                    Some(array @ Type::CellArray(..)) => array,
-                    _ => value.ty.clone(),
-                };
-                let local = self.declare(name, binding_type, span)?;
-                self.hover_local(*name_span, local);
-                Statement::Initialize { local, value }
+                return self.bind_value(name, *name_span, ty.as_ref(), value);
             }
             Stmt::Assign { target, op, value } => self.assignment(target, *op, value)?,
             Stmt::Expr(value) => {
@@ -970,7 +968,15 @@ impl<'a, 'b> Checker<'a, 'b> {
         if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
             let (local, path, ty) = self.place(target)?;
             if operation.is_none() && (!shared || !matches!(ty, Type::Cell(_))) {
-                let value = cell(self.expr(value, Some(&source_type(&ty)))?, false);
+                let mut value = cell(self.expr(value, Some(&source_type(&ty)))?, false);
+                if matches!(ty, Type::CellArray(..))
+                    && let Some(bounds) = self.binding_dimensions.get(&local)
+                    && path
+                        .iter()
+                        .all(|step| matches!(step, ir::CellProjection::Index(_)))
+                {
+                    self.contextualize_empty(&mut value, bounds, path.len());
+                }
                 return Ok(Statement::CellPathRebind {
                     local,
                     path,
@@ -1016,6 +1022,14 @@ impl<'a, 'b> Checker<'a, 'b> {
                 ));
             }
             let value = cell(self.expr(value, Some(&declared))?, false);
+            let value = self.check_dimensions(
+                value,
+                self.binding_dimensions
+                    .get(&local)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                span,
+            );
             if shared {
                 return Ok(Statement::CellPathRebind {
                     local,
@@ -2026,13 +2040,13 @@ impl<'a, 'b> Checker<'a, 'b> {
                             "could not infer every function type parameter from its arguments",
                         ));
                     }
-                    let actual = self.compiler.annotation(ty, &generics, span)?;
+                    let actual = self.compiler.binding_annotation(ty, &generics, span)?;
                     (
                         expression_type(value, Some(&actual), self.span(argument))?,
                         actual,
                     )
                 } else {
-                    let actual = self.compiler.annotation(ty, &generics, span)?;
+                    let actual = self.compiler.binding_annotation(ty, &generics, span)?;
                     (self.expr(argument, Some(&actual))?, actual)
                 }
             } else {
@@ -2324,7 +2338,7 @@ fn annotation(ty: &ast::Type, span: Span) -> Result<Type, Diagnostic> {
         }
         ast::Type::Array { element, len } => {
             let element = annotation(element, span)?;
-            array_type(element, *len, span)
+            array_type(element, dimensions::fixed_length(len, span)?, span)
         }
         _ => Err(Diagnostic::new(span, "this type is not implemented")),
     }
@@ -2528,7 +2542,7 @@ fn expression_type(
                 IrExpr::CheckArrayLength {
                     array: Box::new(lowered),
                     axis,
-                    length,
+                    length: Box::new(integer(length as i128, Scalar::Usize, span)),
                 },
                 span,
             );

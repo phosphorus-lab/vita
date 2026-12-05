@@ -134,7 +134,7 @@ impl EnumDefinitions {
         }
         if let ast::Type::Array { element, len } = ty {
             let element = self.resolve(records, element, generics, active, span)?;
-            return array_type(element, *len, span);
+            return array_type(element, super::dimensions::fixed_length(len, span)?, span);
         }
         annotation(ty, span)
     }

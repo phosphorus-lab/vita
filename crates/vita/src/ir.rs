@@ -520,6 +520,8 @@ pub enum PrimitiveOp {
     NormalizeHex,
     /// Evaluate the count once, then evaluate the element once per array slot.
     ArrayRepeat,
+    /// Set one inner extent on a freshly constructed, possibly empty array.
+    InitializeEmptyExtent(usize),
     Octets(OctetOp),
     TextSlice,
     TextCheckOffset,
@@ -622,7 +624,7 @@ pub enum ExpressionKind {
     CheckArrayLength {
         array: Box<Expression>,
         axis: usize,
-        length: usize,
+        length: Box<Expression>,
     },
     CellArrayIndex {
         array: Box<Expression>,

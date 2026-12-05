@@ -1069,7 +1069,8 @@ impl Interpreter<'_, '_> {
                 let Value::CellMap(map, _) = &value else {
                     unreachable!("checked array length operand")
                 };
-                if dimensions(map.clone()).nth(*axis) != Some(*length) {
+                let length = self.expression(length, locals)?.integer() as usize;
+                if dimensions(map.clone()).nth(*axis) != Some(length) {
                     return Err(RuntimeError::Failure {
                         kind: FailureKind::ArrayLength,
                         span,

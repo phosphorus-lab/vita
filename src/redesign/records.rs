@@ -503,8 +503,16 @@ impl Records {
                     .iter()
                     .find(|param| param.name == *name)
                     .and_then(|param| param.ty.as_ref());
-                ty.map(|ty| enums.resolve(self, ty, &HashMap::new(), active, origin()))
-                    .transpose()
+                ty.map(|ty| {
+                    enums.resolve(
+                        self,
+                        &super::dimensions::binding_layout(ty),
+                        &HashMap::new(),
+                        active,
+                        origin(),
+                    )
+                })
+                .transpose()
             }
             ExprKind::Array(elements) => {
                 let Some(first) = elements.first() else {

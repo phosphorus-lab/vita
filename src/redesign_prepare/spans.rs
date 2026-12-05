@@ -156,7 +156,6 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
         | ExpressionKind::CellRecordField {
             receiver: value, ..
         }
-        | ExpressionKind::CheckArrayLength { array: value, .. }
         | ExpressionKind::UnwrapResult(value)
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
@@ -168,7 +167,12 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
         | ExpressionKind::Try(value, _)
         | ExpressionKind::CheckedNegate(value)
         | ExpressionKind::Not(value) => remap_expression(value, remap),
-        ExpressionKind::CellArrayIndex { array, index } => {
+        ExpressionKind::CheckArrayLength {
+            array,
+            length: index,
+            ..
+        }
+        | ExpressionKind::CellArrayIndex { array, index } => {
             remap_expression(array, remap);
             remap_expression(index, remap);
         }

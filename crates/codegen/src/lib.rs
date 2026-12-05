@@ -482,8 +482,7 @@ fn may_replace_map(expression: &Expression) -> bool {
         | CellRecordField {
             receiver: value, ..
         }
-        | Field { base: value, .. }
-        | CheckArrayLength { array: value, .. } => may_replace_map(value),
+        | Field { base: value, .. } => may_replace_map(value),
         CellArrayNew(values)
         | CellRecordNew(values)
         | Array(values)
@@ -494,7 +493,12 @@ fn may_replace_map(expression: &Expression) -> bool {
         | Primitive { args: values, .. }
         | Storage { args: values, .. }
         | Variant { values, .. } => values.iter().any(may_replace_map),
-        CellArrayIndex {
+        CheckArrayLength {
+            array: left,
+            length: right,
+            ..
+        }
+        | CellArrayIndex {
             array: left,
             index: right,
         }
@@ -2564,6 +2568,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             } => {
                 let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
+                let length = self.expression(length)?;
                 let valid = self.value(format!(
                     "call i1 @__vita_array_axis_length(ptr {pointer}, i64 {axis}, i64 {length})"
                 ));

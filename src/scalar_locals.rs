@@ -380,8 +380,7 @@ impl Rewriter {
             | CellRecordField {
                 receiver: value, ..
             }
-            | Field { base: value, .. }
-            | CheckArrayLength { array: value, .. } => {
+            | Field { base: value, .. } => {
                 self.expression(value)?;
             }
             CellArrayNew(values)
@@ -417,7 +416,12 @@ impl Rewriter {
                     self.expression(argument)?;
                 }
             }
-            CellArrayIndex {
+            CheckArrayLength {
+                array: left,
+                length: right,
+                ..
+            }
+            | CellArrayIndex {
                 array: left,
                 index: right,
             }

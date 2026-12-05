@@ -331,14 +331,22 @@ impl Parser<'_> {
             }))
     }
 
-    fn array_length(&mut self) -> Parsed<usize> {
+    fn array_length(&mut self) -> Parsed<ArrayLength> {
         let span = self.span();
+        if matches!(self.peek(), Some(Token::Identifier(_))) {
+            let name = self.name()?;
+            return Ok(ArrayLength::Binding(Box::new(Expr {
+                kind: ExprKind::Name(vec![name]),
+                span,
+            })));
+        }
         let Some(Token::Integer(spelling)) = self.bump() else {
             return Err(ParseError::new(span, "expected an array length"));
         };
         spelling
             .replace('_', "")
             .parse()
+            .map(ArrayLength::Fixed)
             .map_err(|_| ParseError::new(span, "invalid array length"))
     }
 
@@ -1049,11 +1057,17 @@ mod tests {
         };
         let Some(Type::Array {
             element,
-            len: Some(2),
+            len: Some(ArrayLength::Fixed(2)),
         }) = &function.params[0].ty
         else {
             panic!("expected an outer dimension of length 2");
         };
-        assert!(matches!(**element, Type::Array { len: Some(3), .. }));
+        assert!(matches!(
+            **element,
+            Type::Array {
+                len: Some(ArrayLength::Fixed(3)),
+                ..
+            }
+        ));
     }
 }

@@ -1175,3 +1175,109 @@ fn repeat_checks_constant_allocation_before_a_returning_initializer() {
         "42\n",
     );
 }
+
+#[test]
+fn named_array_dimensions_capture_values_before_the_initializer() {
+    assert_output(
+        r#"
+        fn make(n: usize) -> i32[] { &n += 1; [1; n - 1] }
+        $n = 2usize; $alias = n;
+        $a: [i32; n] = make(n);
+        print(n); &alias += 4;
+        a = [3, 4]; print(a.len());
+        { $n = 1usize; $b: i32[n] = [9]; print(b[0]); }
+        $zero = 0usize; $b: i32[zero] = []; print(b.len());
+        a[1]
+        "#,
+        "3\n2\n9\n0\n4\n",
+    );
+    for source in [
+        "$n = 2usize; $a: i32[n] = [1];",
+        "$n = 2usize; $a: [i32; n] = [1; n]; &n += 1; a = [0; n];",
+        "$n = 2usize; $a: [i32; n] = [1; n]; &a = [1];",
+        "$n = 2usize; $m = 1usize; $a: [[i32; m]; n] = [[0,1]; n];",
+    ] {
+        assert_failure(source, FailureKind::ArrayLength);
+    }
+}
+
+#[test]
+fn named_array_dimensions_check_function_parameters_and_returns() {
+    assert_output(
+        "fn row<T>(size: usize, rows: [[T; size]; 2]) -> T[size] {
+             &size += 1; rows[0]
+         }
+         $n = 2usize; $a = [[3,4],[5,6]]; $r = row(n,a); print(n); r[1]",
+        "3\n4\n",
+    );
+    for source in [
+        "fn accept(n: usize, xs: i32[n]) { print(1); } accept(2, [3]);",
+        "fn bad(n: usize) -> [i32; n] { &n += 1; return [0; n]; } bad(2);",
+        "fn change(n: usize, xs: i32[n]) { &n += 1; xs = [0; n]; } change(1,[0]);",
+    ] {
+        assert_failure(source, FailureKind::ArrayLength);
+    }
+    for source in [
+        "$x: i32[missing] = [1];",
+        "$n = 2i32; $x: [i32; n] = [1,2];",
+        "fn f(n: bool, x: i32[n]) {}",
+    ] {
+        redesign_support::assert_error(source);
+    }
+}
+
+#[test]
+fn named_array_dimensions_preserve_empty_shapes_and_existing_array_identity() {
+    assert_output(
+        "fn verify(m: i32[0][3]) { print(m.len()); }
+         fn empty(n: usize) -> i32[0][n] { [] }
+         $n = 3usize; $rows = 0usize;
+         $a: i32[rows][n] = [[0; n]; rows]; verify(a);
+         a = []; verify(a);
+         $cube: i32[2][0][n] = [[], []]; cube[0] = []; verify(cube[0]); verify(empty(3));
+         a = true => { true => [], false => [] }; verify(a);
+         $f = || { $b: i32[n] = [0; n]; b.len() }; f()",
+        "0\n0\n0\n0\n0\n3\n",
+    );
+    assert_failure(
+        "$n = 3usize; $a: i32[0][2] = []; $b: i32[0][n] = a;",
+        FailureKind::ArrayLength,
+    );
+}
+
+#[test]
+fn named_array_dimensions_in_closures_and_inferred_fields() {
+    assert_output(
+        "struct Packet { items }
+         impl Packet { fn make(n: usize, xs: i32[n]) { .{ items = xs } } }
+         $n = 3usize; $size = |xs: [i32; n]| xs.len();
+         print(size([1,2,3])); Packet::make(n,[4,5,6]).items[2]",
+        "3\n6\n",
+    );
+}
+
+#[test]
+fn named_array_dimensions_in_class_contracts_follow_parameter_positions() {
+    assert_output(
+        "class Row { fn run(n: usize, xs: i32[n]) -> i32[n]; }
+         struct S { x: i32 }
+         impl S: Row { fn run(size: usize, xs: [i32; size]) -> [i32; size] { xs } }
+         $s = S { x = 0 }; s.run(2,[3,4])[0]",
+        "3\n",
+    );
+}
+
+#[test]
+fn named_array_dimensions_prove_the_extent_of_a_repeat_with_the_same_count() {
+    let same = vita::redesign::check(
+        "fn size(n: usize) -> usize { $a: [i32; n] = [0; n]; a.len() } size(4)",
+    )
+    .unwrap();
+    let different = vita::redesign::check(
+        "fn size(n: usize, m: usize) -> usize { $a: [i32; n] = [0; m]; a.len() } size(4,4)",
+    )
+    .unwrap();
+    let check = "call i1 @__vita_array_axis_length(";
+    assert!(!vita::llvm::emit(&same).contains(check));
+    assert!(vita::llvm::emit(&different).contains(check));
+}

@@ -15,6 +15,18 @@ pub(super) fn evaluate(
     if let Octets(op) = op {
         return super::octets::evaluate(op, values, span);
     }
+    if let InitializeEmptyExtent(axis) = op {
+        let array = std::mem::replace(&mut values[0], Value::Unit);
+        let Value::CellMap(map, _) = &array else {
+            unreachable!("checked array")
+        };
+        if let super::CellMapStorage::EmptyArray { inner_lengths } =
+            Rc::make_mut(&mut map.borrow_mut())
+        {
+            inner_lengths[axis] = values[1].integer() as usize;
+        }
+        return Ok(array);
+    }
     Ok(match (op, &*values) {
         (Format, values) => {
             let mut text = String::new();

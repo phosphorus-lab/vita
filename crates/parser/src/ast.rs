@@ -73,6 +73,23 @@ pub struct Variant {
     pub name: String,
     pub payload: Option<Type>,
 }
+#[derive(Debug, Clone)]
+pub enum ArrayLength {
+    Fixed(usize),
+    Binding(Box<Expr>),
+}
+
+// Source locations are diagnostic metadata, not part of a type signature.
+impl PartialEq for ArrayLength {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Fixed(a), Self::Fixed(b)) => a == b,
+            (Self::Binding(a), Self::Binding(b)) => a.kind == b.kind,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
     Named {
@@ -81,7 +98,7 @@ pub enum Type {
     },
     Array {
         element: Box<Type>,
-        len: Option<usize>,
+        len: Option<ArrayLength>,
     },
     Unit,
 }

@@ -48,7 +48,12 @@ pub(crate) fn walk_function(
 }
 pub(crate) fn walk_type(v: &mut (impl Visit + ?Sized), ty: &mut Type) -> Result<(), Diagnostic> {
     match ty {
-        Type::Array { element, .. } => v.ty(element)?,
+        Type::Array { element, len } => {
+            if let Some(ArrayLength::Binding(value)) = len {
+                v.expr(value)?;
+            }
+            v.ty(element)?;
+        }
         Type::Named { args, .. } => {
             for a in args {
                 v.ty(a)?;

@@ -65,9 +65,12 @@ impl Emitter<'_, '_> {
             self.track_value(&value, &arg.ty);
             values.push(value);
         }
-        if op == PrimitiveOp::Octets(OctetOp::Write) {
+        if matches!(
+            op,
+            PrimitiveOp::Octets(OctetOp::Write) | PrimitiveOp::InitializeEmptyExtent(_)
+        ) {
             // The first operand stays on the cleanup stack while evaluating
-            // the other arguments. The write runtime takes it at the call.
+            // the other arguments. The operation takes ownership at the call.
             self.temporaries.remove(depth);
         }
         let result = match op {
@@ -75,6 +78,22 @@ impl Emitter<'_, '_> {
             PrimitiveOp::Format => self.primitive_format(args, &values),
             PrimitiveOp::Parse(scalar) => self.primitive_parse(&values[0], scalar),
             PrimitiveOp::ArrayRepeat => unreachable!("array repeat operands are not eager"),
+            PrimitiveOp::InitializeEmptyExtent(axis) => {
+                let map = self.cell_pointer(&values[0]);
+                let length = self.value(format!("call i64 @__vita_array_length(ptr {map})"));
+                let empty = self.value(format!("icmp eq i64 {length}, 0"));
+                let set = self.fresh_label();
+                let done = self.fresh_label();
+                self.conditional(&empty, &set, &done);
+                self.label(&set);
+                let slot = self.value(format!(
+                    "call ptr @__vita_empty_extent_at(ptr {map}, i64 {axis})"
+                ));
+                self.line(format!("store i64 {}, ptr {slot}", values[1]));
+                self.branch(&done);
+                self.label(&done);
+                values[0].clone()
+            }
             PrimitiveOp::Abs => {
                 let scalar = args[0].ty.scalar().unwrap();
                 self.primitive_abs(&values[0], scalar, expression.span)

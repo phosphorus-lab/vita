@@ -5,7 +5,11 @@ fn binding_sharing_and_precedence() {
     let program = parse("$a: i32[3] = [1, 2 * 3, 4]; $b = a[0..2]; &b[0] += 1;").unwrap();
     let [
         Stmt::Bind {
-            ty: Some(Type::Array { len: Some(3), .. }),
+            ty:
+                Some(Type::Array {
+                    len: Some(ArrayLength::Fixed(3)),
+                    ..
+                }),
             value,
             ..
         },
@@ -40,6 +44,7 @@ fn binding_sharing_and_precedence() {
 fn prefix_and_postfix_array_types_have_the_same_dimensions() {
     for (prefix, postfix) in [
         ("[i32; 1_000]", "i32[1000]"),
+        ("[[T; cols]; rows]", "T[rows][cols]"),
         ("[[i32; 3]; 2]", "i32[2][3]"),
         ("[i32[]; 2]", "i32[2][]"),
         ("[i32; 0][]", "i32[][0]"),
@@ -51,7 +56,7 @@ fn prefix_and_postfix_array_types_have_the_same_dimensions() {
         };
         assert_eq!(f.params[0].ty, f.params[1].ty);
     }
-    for bad in ["[i32; ]", "[i32; -1]", "[i32; n]", "[i32; 3.5]", "[i32; 2"] {
+    for bad in ["[i32; ]", "[i32; -1]", "[i32; 3.5]", "[i32; 2"] {
         assert!(parse(&format!("fn f(a: {bad}) {{}}")).is_err(), "{bad}");
     }
 }

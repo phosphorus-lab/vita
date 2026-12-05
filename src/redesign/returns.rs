@@ -34,7 +34,7 @@ impl Compiler<'_> {
     ) -> Option<Type> {
         let function = &self.functions[index];
         if let Some(ty) = &function.return_type {
-            return self.annotation(ty, generics, origin()).ok();
+            return self.binding_annotation(ty, generics, origin()).ok();
         }
         if let Some(ty) = self
             .instances
@@ -171,7 +171,11 @@ impl Checker<'_, '_> {
             {
                 let ty = ty
                     .as_ref()
-                    .and_then(|ty| self.compiler.annotation(ty, &self.generics, origin()).ok())
+                    .and_then(|ty| {
+                        self.compiler
+                            .binding_annotation(ty, &self.generics, origin())
+                            .ok()
+                    })
                     .or_else(|| self.probe_value(value));
                 if let Some(ty) = ty {
                     self.probe_bind(name, ty);

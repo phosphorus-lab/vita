@@ -415,7 +415,6 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
         | ExpressionKind::CellRecordField {
             receiver: value, ..
         }
-        | ExpressionKind::CheckArrayLength { array: value, .. }
         | ExpressionKind::UnwrapResult(value)
         | ExpressionKind::CellArrayLength(value)
         | ExpressionKind::CellNew(value)
@@ -427,7 +426,12 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
         | ExpressionKind::Try(value, _)
         | ExpressionKind::CheckedNegate(value)
         | ExpressionKind::Not(value) => map_expression(value, visit),
-        ExpressionKind::CellArrayIndex { array, index } => {
+        ExpressionKind::CheckArrayLength {
+            array,
+            length: index,
+            ..
+        }
+        | ExpressionKind::CellArrayIndex { array, index } => {
             map_expression(array, visit);
             map_expression(index, visit);
         }

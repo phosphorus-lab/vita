@@ -313,7 +313,6 @@ impl Pass<'_> {
             ExpressionKind::CellNew(inner)
             | ExpressionKind::CTextCall { value: inner, .. }
             | ExpressionKind::CellRead(inner)
-            | ExpressionKind::CheckArrayLength { array: inner, .. }
             | ExpressionKind::UnwrapResult(inner)
             | ExpressionKind::CellArrayLength(inner)
             | ExpressionKind::CheckedNegate(inner)
@@ -322,7 +321,12 @@ impl Pass<'_> {
             | ExpressionKind::CellRecordField {
                 receiver: inner, ..
             } => self.expr(inner, live, jumps),
-            ExpressionKind::CellArrayIndex { array, index }
+            ExpressionKind::CheckArrayLength {
+                array,
+                length: index,
+                ..
+            }
+            | ExpressionKind::CellArrayIndex { array, index }
             | ExpressionKind::CheckedBinary {
                 left: array,
                 right: index,
