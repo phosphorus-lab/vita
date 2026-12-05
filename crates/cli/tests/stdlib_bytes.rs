@@ -282,6 +282,12 @@ fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
             Result::Err(_) => print(999),
         };
         print(first(alias));
+        $receiver = bytes::Buffer::new(100049);
+        receiver.write_u8(0, 44) => {
+            Result::Ok(data) => print(first(data)),
+            Result::Err(_) => print(999),
+        };
+        print(first(receiver));
         "#,
     )
     .unwrap();
@@ -294,7 +300,7 @@ fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
                 .unwrap(),
         )
     };
-    let expected = b"41\n42\n43\n0\n";
+    let expected = b"41\n42\n43\n0\n44\n0\n";
     assert_eq!(vitac(&["run", "test.vita"]), expected);
     vitac(&["emit-llvm", "test.vita", "-o", "test.ll"]);
     let llvm = scratch.0.join("test.ll");
@@ -315,22 +321,23 @@ fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
         r#"
         #include <assert.h>
         #include <stddef.h>
-        static const size_t payloads[] = {100003, 100019, 100043};
-        static unsigned allocations[3], copies[3];
+        static const size_t payloads[] = {100003, 100019, 100043, 100049};
+        static unsigned allocations[4], copies[4];
         void *__real_malloc(size_t);
         void *__wrap_malloc(size_t n) {
-            for (size_t i = 0; i < 3; ++i)
+            for (size_t i = 0; i < 4; ++i)
                 if (n == payloads[i] + 8) ++allocations[i];
             return __real_malloc(n);
         }
         void count_copy(size_t n) {
-            for (size_t i = 0; i < 3; ++i)
+            for (size_t i = 0; i < 4; ++i)
                 if (n == payloads[i]) ++copies[i];
         }
         __attribute__((destructor)) static void verify(void) {
             assert(allocations[0] == 1 && copies[0] == 0);
             assert(allocations[1] == 1 && copies[1] == 0);
             assert(allocations[2] == 2 && copies[2] == 1);
+            assert(allocations[3] == 2 && copies[3] == 1);
         }
         "#,
     )
@@ -349,4 +356,30 @@ fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
         );
         assert_eq!(output(Command::new(binary).output().unwrap()), expected);
     }
+}
+
+#[test]
+fn exported_buffer_methods_share_the_codec_and_copy_on_write_behavior() {
+    assert_modes(
+        r#"
+        #stdlib::{bytes, encoding};
+        $original: bytes::Buffer = bytes::Buffer::from_utf8("one");
+        $copy = original;
+        $modified = copy.write_u8(0, 79) => {
+            Result::Ok(data) => data,
+            Result::Err(_) => copy,
+        };
+        print(original.to_hex());
+        print(modified.to_hex());
+        print(encoding::base64_encode(modified));
+        modified.slice(1, modified.len()) => {
+            Result::Ok(data) => data.to_utf8() => {
+                Result::Ok(text) => print(text),
+                Result::Err(reason) => print(reason),
+            },
+            Result::Err(reason) => print(reason),
+        };
+        "#,
+        "6f6e65\n4f6e65\nT25l\nne\n",
+    );
 }

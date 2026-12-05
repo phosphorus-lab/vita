@@ -321,7 +321,7 @@ impl Function {
         let Some(&local) = self.parameters.first() else {
             return false;
         };
-        let Type::CellEnum { name, variants } = &self.locals[local].ty else {
+        let Type::CellRecord { name, fields } = &self.locals[local].ty else {
             return false;
         };
         let Some(module) = name.strip_suffix(".Buffer") else {
@@ -330,13 +330,13 @@ impl Function {
         let Some((owner, function)) = self.name.rsplit_once('.') else {
             return false;
         };
-        module == owner
-            && matches!(variants.as_slice(),
-                [(variant, Some(Type::Scalar(Scalar::Octets)))] if variant == "Data")
+        module.ends_with(".#packed")
+            && module == owner
+            && matches!(fields.as_slice(),
+                [(field, Type::Cell(Scalar::Octets))] if field == "raw")
             && matches!(
                 function,
-                "storage"
-                    | "write"
+                "write_buffer"
                     | "write_u8"
                     | "write_u16_le"
                     | "write_u16_be"

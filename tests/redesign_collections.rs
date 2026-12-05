@@ -124,7 +124,7 @@ fn mixed_hashes_split_when_new_hash_matches_the_leaf_head() {
                     Bucket::Branch(directory) => {{
                         ? directory.bitmap != 33026 || directory.children.len() != 3 {{ return false; }}
                         $middle = bucket_entries(directory.children[1]);
-                        list_first(middle) => {{
+                        chain_first(middle) => {{
                             Result::Ok(entry) => entry.key == 9 && entry.value == 109,
                             Result::Err(_) => false,
                         }}
@@ -180,7 +180,7 @@ fn removing_the_last_child_prunes_a_sparse_hash_path() {
                     key += 1;
                 }}
                 $empty = table.root => {{
-                    Bucket::Leaf(entries) => list_len(entries) == 0,
+                    Bucket::Leaf(entries) => chain_len(entries) == 0,
                     Bucket::Branch(_) => false,
                 }};
                 empty && hash_map_len(alias) == 0 && hash_map_put(alias, 4usize, 42usize)

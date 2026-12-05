@@ -382,10 +382,11 @@ impl Compiler<'_> {
         self.instances[index].body = Some(ir::Function {
             name: function.name.clone(),
             parameters: parameter_locals,
-            receiver: function
-                .params
-                .first()
-                .is_some_and(|param| param.name == records::RECEIVER),
+            receiver: !function.name.starts_with(records::SCALAR_METHOD)
+                && function
+                    .params
+                    .first()
+                    .is_some_and(|param| param.name == records::RECEIVER),
             result,
             locals,
             body,
@@ -1593,142 +1594,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             return Ok(value);
         }
         match &callee.kind {
-            ExprKind::Field { receiver, name } => {
-                let (receiver, shared) = receiver.as_deref().map_or((None, false), |value| {
-                    let (value, shared) = unshare(value);
-                    (Some(value), shared)
-                });
-                let resolved = if let Some(receiver) = receiver
-                    && is_receiver_place(receiver)
-                {
-                    let (local, path, ty) = self.place(receiver)?;
-                    MethodReceiver {
-                        ty,
-                        access: ir::CellReceiver::Place { local, path },
-                        shared,
-                    }
-                } else {
-                    let value = self.receiver(receiver, span)?;
-                    if expression_terminates(&value) {
-                        return Ok(value);
-                    }
-                    Self::method_receiver(value, shared)
-                };
-                if name == "unwrap"
-                    && let Type::CellEnum {
-                        name: enum_name,
-                        variants,
-                    } = &resolved.ty
-                    && enum_name.starts_with("Result<")
-                {
-                    let span = self
-                        .compiler
-                        .locations
-                        .span(callee.span.end.saturating_sub(name.len()));
-                    if shared || !arguments.is_empty() {
-                        return Err(Diagnostic::new(
-                            span,
-                            "Result.unwrap() takes no arguments and needs no shared access",
-                        ));
-                    }
-                    let [(ok, Some(payload)), (err, Some(_))] = variants.as_slice() else {
-                        return Err(Diagnostic::new(
-                            span,
-                            "unwrap requires Result with Ok(T) and Err(E) variants",
-                        ));
-                    };
-                    if ok != "Ok" || err != "Err" {
-                        return Err(Diagnostic::new(
-                            span,
-                            "unwrap requires Result with Ok(T) followed by Err(E)",
-                        ));
-                    }
-                    let payload = self
-                        .compiler
-                        .records
-                        .expand_edge(payload)
-                        .unwrap_or_else(|| payload.clone());
-                    let result = self.read_receiver(resolved, span);
-                    return Ok(expression(
-                        return_abi(payload, false),
-                        IrExpr::UnwrapResult(Box::new(result)),
-                        span,
-                    ));
-                }
-                if let Type::Scalar(scalar) | Type::Cell(scalar) = resolved.ty {
-                    return self.primitive_method(resolved, scalar, name, arguments, span);
-                }
-                if name == "len" && matches!(resolved.ty, Type::CellArray(..)) {
-                    if shared || !arguments.is_empty() {
-                        return Err(Diagnostic::new(
-                            span,
-                            "`len` takes no arguments and needs no shared access",
-                        ));
-                    }
-                    let lowered = self.receiver(receiver, span)?;
-                    return Ok(expression(
-                        Type::Scalar(Scalar::Usize),
-                        IrExpr::CellArrayLength(Box::new(lowered)),
-                        span,
-                    ));
-                }
-                if let Type::CellRecord { name: record, .. } = &resolved.ty
-                    && self.compiler.classes.candidates(record, name).is_empty()
-                    && !self
-                        .compiler
-                        .names
-                        .contains_key(&records::method_key(record, name))
-                    && let Ok((field, ty)) = record_field(&resolved.ty, name, span)
-                {
-                    let access = match resolved.access {
-                        ir::CellReceiver::Place { local, mut path } => {
-                            path.push(ir::CellProjection::Field(field));
-                            ir::CellReceiver::Place { local, path }
-                        }
-                        ir::CellReceiver::Value(receiver) => {
-                            ir::CellReceiver::Value(Box::new(expression(
-                                ty.clone(),
-                                IrExpr::CellRecordField { receiver, field },
-                                span,
-                            )))
-                        }
-                    };
-                    return self.call_callable(
-                        MethodReceiver { ty, access, shared },
-                        arguments,
-                        expected,
-                        span,
-                    );
-                }
-                let mut name = name.clone();
-                if receiver.is_none()
-                    && let Some(class) = self
-                        .compiler
-                        .classes
-                        .implementation_methods
-                        .get(&self.compiler.functions[self.declaration].name)
-                    && self.compiler.classes.has_method(class, &name)
-                {
-                    name = format!("{class}::{name}");
-                }
-                // A bound identifies its class even if the concrete argument
-                // implements another class with a method of the same name.
-                if let ir::CellReceiver::Place { local, path } = &resolved.access
-                    && path.is_empty()
-                {
-                    let f = &self.compiler.functions[self.declaration];
-                    if let Some(annotation) = f.params.get(*local).and_then(|p| p.ty.as_ref())
-                        && let Some(parameter) = declared_generic(annotation, &f.generics)
-                        && let Some((_, class)) = f.bounds.iter().find(|(p, _)| p == parameter)
-                    {
-                        let class = class.path.join("::");
-                        if self.compiler.classes.has_method(&class, &name) {
-                            name = format!("{class}::{name}");
-                        }
-                    }
-                }
-                self.method(resolved, &name, arguments, expected, span)
-            }
+            ExprKind::Field { .. } => self.field_call(callee, arguments, expected, span),
             ExprKind::Name(path) => {
                 if let Some(value) = self.storage_call(path, arguments, span)? {
                     return Ok(value);
@@ -1866,6 +1732,162 @@ impl<'a, 'b> Checker<'a, 'b> {
         )
     }
 
+    fn field_call(
+        &mut self,
+        callee: &Expr,
+        arguments: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let ExprKind::Field { receiver, name } = &callee.kind else {
+            unreachable!("checked field call syntax");
+        };
+        let (receiver, shared) = receiver.as_deref().map_or((None, false), |value| {
+            let (value, shared) = unshare(value);
+            (Some(value), shared)
+        });
+        let resolved = if let Some(receiver) = receiver
+            && is_receiver_place(receiver)
+        {
+            let (local, path, ty) = self.place(receiver)?;
+            MethodReceiver {
+                ty,
+                access: ir::CellReceiver::Place { local, path },
+                shared,
+            }
+        } else {
+            let value = self.receiver(receiver, span)?;
+            if expression_terminates(&value) {
+                return Ok(value);
+            }
+            Self::method_receiver(value, shared)
+        };
+        if name == "unwrap"
+            && let Type::CellEnum {
+                name: enum_name,
+                variants,
+            } = &resolved.ty
+            && enum_name.starts_with("Result<")
+        {
+            let span = self
+                .compiler
+                .locations
+                .span(callee.span.end.saturating_sub(name.len()));
+            if shared || !arguments.is_empty() {
+                return Err(Diagnostic::new(
+                    span,
+                    "Result.unwrap() takes no arguments and needs no shared access",
+                ));
+            }
+            let [(ok, Some(payload)), (err, Some(_))] = variants.as_slice() else {
+                return Err(Diagnostic::new(
+                    span,
+                    "unwrap requires Result with Ok(T) and Err(E) variants",
+                ));
+            };
+            if ok != "Ok" || err != "Err" {
+                return Err(Diagnostic::new(
+                    span,
+                    "unwrap requires Result with Ok(T) followed by Err(E)",
+                ));
+            }
+            let payload = self
+                .compiler
+                .records
+                .expand_edge(payload)
+                .unwrap_or_else(|| payload.clone());
+            let result = self.read_receiver(resolved, span);
+            return Ok(expression(
+                return_abi(payload, false),
+                IrExpr::UnwrapResult(Box::new(result)),
+                span,
+            ));
+        }
+        if let Type::Scalar(scalar) | Type::Cell(scalar) = resolved.ty {
+            if scalar == Scalar::Str
+                && let Some(method) = self.compiler.records.text_method(name)
+            {
+                let method = method.to_owned();
+                if shared {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("primitive method `{name}` does not take a shared receiver"),
+                    ));
+                }
+                return self.invoke(&method, Some(resolved), arguments, expected, span);
+            }
+            return self.primitive_method(resolved, scalar, name, arguments, span);
+        }
+        if name == "len" && matches!(resolved.ty, Type::CellArray(..)) {
+            if shared || !arguments.is_empty() {
+                return Err(Diagnostic::new(
+                    span,
+                    "`len` takes no arguments and needs no shared access",
+                ));
+            }
+            let lowered = self.receiver(receiver, span)?;
+            return Ok(expression(
+                Type::Scalar(Scalar::Usize),
+                IrExpr::CellArrayLength(Box::new(lowered)),
+                span,
+            ));
+        }
+        if let Type::CellRecord { name: record, .. } = &resolved.ty
+            && self.compiler.classes.candidates(record, name).is_empty()
+            && !self
+                .compiler
+                .names
+                .contains_key(&records::method_key(record, name))
+            && let Ok((field, ty)) = record_field(&resolved.ty, name, span)
+        {
+            let access = match resolved.access {
+                ir::CellReceiver::Place { local, mut path } => {
+                    path.push(ir::CellProjection::Field(field));
+                    ir::CellReceiver::Place { local, path }
+                }
+                ir::CellReceiver::Value(receiver) => ir::CellReceiver::Value(Box::new(expression(
+                    ty.clone(),
+                    IrExpr::CellRecordField { receiver, field },
+                    span,
+                ))),
+            };
+            return self.call_callable(
+                MethodReceiver { ty, access, shared },
+                arguments,
+                expected,
+                span,
+            );
+        }
+        let mut name = name.clone();
+        if receiver.is_none()
+            && let Some(class) = self
+                .compiler
+                .classes
+                .implementation_methods
+                .get(&self.compiler.functions[self.declaration].name)
+            && self.compiler.classes.has_method(class, &name)
+        {
+            name = format!("{class}::{name}");
+        }
+        // A bound identifies its class even if the concrete argument
+        // implements another class with a method of the same name.
+        if let ir::CellReceiver::Place { local, path } = &resolved.access
+            && path.is_empty()
+        {
+            let f = &self.compiler.functions[self.declaration];
+            if let Some(annotation) = f.params.get(*local).and_then(|p| p.ty.as_ref())
+                && let Some(parameter) = declared_generic(annotation, &f.generics)
+                && let Some((_, class)) = f.bounds.iter().find(|(p, _)| p == parameter)
+            {
+                let class = class.path.join("::");
+                if self.compiler.classes.has_method(&class, &name) {
+                    name = format!("{class}::{name}");
+                }
+            }
+        }
+        self.method(resolved, &name, arguments, expected, span)
+    }
+
     fn call_callable(
         &mut self,
         receiver: MethodReceiver,
@@ -1938,7 +1960,8 @@ impl<'a, 'b> Checker<'a, 'b> {
             return Err(Diagnostic::new(span, "the entry function cannot be called"));
         }
         let template = &self.compiler.functions[function];
-        if name.starts_with("#method:")
+        let scalar_method = name.starts_with(records::SCALAR_METHOD);
+        if (name.starts_with("#method:") || name.starts_with("#associated:") || scalar_method)
             && !name.starts_with("#method:#closure")
             && !template.public
             && self.module != crate::redesign_prepare::module_of(name)
@@ -1975,7 +1998,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                     &mut generics,
                 );
             }
-            parameters.push(receiver.ty.clone());
+            parameters.push(source_type(&receiver.ty));
         }
         if let (Some(expected), Some(ty)) = (expected, &template.return_type) {
             self.compiler
@@ -2066,7 +2089,14 @@ impl<'a, 'b> Checker<'a, 'b> {
             .result
             .clone()
             .expect("checked or forward-declared result");
-        let kind = if let Some(receiver) = receiver {
+        let kind = if scalar_method {
+            let value = self.read_receiver(receiver.expect("scalar method receiver"), span);
+            lowered.insert(0, cell(value, false));
+            IrExpr::Call {
+                function,
+                arguments: lowered,
+            }
+        } else if let Some(receiver) = receiver {
             IrExpr::CellMethodCall {
                 callee: ir::ReceiverCallee::Function(function),
                 receiver: receiver.access,

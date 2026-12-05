@@ -1,5 +1,16 @@
 #runtime::host::time;
 
+@struct Duration { count_ns: i64 }
+
+impl Duration {
+    @fn from_nanoseconds(count: i64) -> Duration { .{ count_ns = count } }
+    @fn from_milliseconds(count: i64) -> Duration { .{ count_ns = milliseconds(count) } }
+    @fn from_seconds(count: i64) -> Duration { .{ count_ns = seconds(count) } }
+
+    @fn as_nanoseconds() -> i64 { .count_ns }
+    @fn sleep() -> bool { sleep_ns(.count_ns) }
+}
+
 // Nanoseconds since the Unix epoch.
 @fn now_ns() -> i64 { time::now_ns() }
 

@@ -131,16 +131,19 @@ mod tests {
     use crate::interpreter::{Interpreter, StackBudget};
     use std::{cell::RefCell, io, path::Path};
 
-    fn payload(value: &Value) -> Value {
+    fn result_payload(value: &Value) -> Value {
         let Value::CellMap(map, _) = value else {
-            panic!("expected enum, got {value:?}");
+            panic!("expected Result, got {value:?}");
         };
         map.borrow()[1].clone()
     }
 
     fn buffer_storage(value: &Value) -> Rc<[u8]> {
-        let Value::Cell(cell, _) = payload(value) else {
-            panic!("expected a buffer payload cell");
+        let Value::CellMap(map, _) = value else {
+            panic!("expected Buffer, got {value:?}");
+        };
+        let Value::Cell(cell, _) = map.borrow()[0].clone() else {
+            panic!("expected a buffer storage cell");
         };
         let Value::Octets(data) = cell.borrow().clone() else {
             panic!("expected packed bytes");
@@ -161,7 +164,12 @@ mod tests {
             program
                 .functions
                 .iter()
-                .position(|function| function.name.ends_with(name))
+                .position(|function| {
+                    function
+                        .name
+                        .rsplit_once(".#packed.")
+                        .is_some_and(|(_, member)| member == name)
+                })
                 .unwrap_or_else(|| panic!("checked function {name} missing"))
         };
         let mut interpreter = Interpreter {
@@ -179,16 +187,13 @@ mod tests {
         };
         let integer = |value| Value::Cell(Rc::new(RefCell::new(Value::Integer(value))), false);
         let make = |interpreter: &mut Interpreter<'_, '_>| {
-            interpreter.call(find(".new"), vec![integer(4)]).unwrap()
+            interpreter.call(find("new"), vec![integer(4)]).unwrap()
         };
         let write = |interpreter: &mut Interpreter<'_, '_>, buffer| {
             let result = interpreter
-                .call(
-                    find(".write_u16_be"),
-                    vec![buffer, integer(1), integer(258)],
-                )
+                .call(find("write_u16_be"), vec![buffer, integer(1), integer(258)])
                 .unwrap();
-            buffer_storage(&payload(&result))
+            buffer_storage(&result_payload(&result))
         };
 
         let unique = make(&mut interpreter);

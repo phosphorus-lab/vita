@@ -56,7 +56,7 @@ fn without_module_prefix(name: &str) -> &str {
         && !id.is_empty()
         && id.bytes().all(|byte| byte.is_ascii_digit())
     {
-        spelling
+        spelling.strip_prefix("#packed.").unwrap_or(spelling)
     } else {
         name
     }

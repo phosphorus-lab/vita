@@ -1,5 +1,26 @@
 #stdlib::host;
 
+@struct Command {
+    program: str,
+    arguments: str[],
+}
+
+impl Command {
+    @fn new(program: str, arguments: str[]) -> Command {
+        .{ program = program, arguments = arguments }
+    }
+
+    @fn run() -> i32 { run(.program, .arguments) }
+
+    @fn run_with_status(label: str) -> i32 {
+        run_with_status(.program, .arguments, label)
+    }
+
+    @fn run_with_progress(label: str, done: i32, total: i32) -> i32 {
+        run_with_progress(.program, .arguments, label, done, total)
+    }
+}
+
 @fn exit(code: i32) { host::text("exit", str::format("{code}")); }
 @fn error(message: str) { host::text("error", message); }
 

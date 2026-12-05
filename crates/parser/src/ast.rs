@@ -13,11 +13,13 @@ pub struct Program {
 pub enum Item {
     Function(Function),
     Struct {
+        public: bool,
         name: String,
         generics: Vec<String>,
         fields: Vec<Param>,
     },
     Enum {
+        public: bool,
         name: String,
         generics: Vec<String>,
         variants: Vec<Variant>,

@@ -3,7 +3,106 @@
 #stdlib::host;
 #stdlib::string;
 
-enum TcpAttempt<T> { Ready(T), WouldBlock }
+@enum TcpAttempt<T> { Ready(T), WouldBlock }
+
+// Shared operations supported by every TCP and UDP socket handle.
+@class Socket {
+    fn local_port() -> Result<i64, str>;
+    fn poll(interest: i64, timeout_ms: i64) -> Result<i64, str>;
+    fn close() -> bool;
+}
+
+@struct TcpStream { handle: i64 }
+@struct TcpListener { handle: i64 }
+@struct UdpSocket { handle: i64 }
+
+impl TcpStream {
+    @fn connect(name: str, port: i64) -> Result<TcpStream, str> {
+        tcp_connect(name, port) => {
+            Result::Ok(handle) => Result::Ok(.{ handle = handle }),
+            Result::Err(message) => Result::Err(message),
+        }
+    }
+
+    @fn send(data: bytes::Buffer) -> Result<i64, str> { tcp_send(.handle, data) }
+    @fn recv(limit: usize) -> Result<bytes::Buffer, str> { tcp_recv(.handle, limit) }
+
+    @fn try_send(data: bytes::Buffer) -> Result<TcpAttempt<i64>, str> {
+        tcp_try_send_hex(.handle, data.to_hex())
+    }
+
+    @fn try_recv(limit: usize) -> Result<TcpAttempt<bytes::Buffer>, str> {
+        tcp_try_recv_hex(.handle, limit) => {
+            Result::Ok(attempt) => attempt => {
+                TcpAttempt::WouldBlock => Result::Ok(TcpAttempt::WouldBlock),
+                TcpAttempt::Ready(hex) => bytes::Buffer::from_hex(hex) => {
+                    Result::Ok(data) => Result::Ok(TcpAttempt::Ready(data)),
+                    Result::Err(message) => Result::Err(message),
+                },
+            },
+            Result::Err(message) => Result::Err(message),
+        }
+    }
+}
+
+impl TcpListener {
+    @fn bind(address: str, port: i64) -> Result<TcpListener, str> {
+        tcp_listen(address, port) => {
+            Result::Ok(handle) => Result::Ok(.{ handle = handle }),
+            Result::Err(message) => Result::Err(message),
+        }
+    }
+
+    @fn accept() -> Result<TcpStream, str> {
+        tcp_accept(.handle) => {
+            Result::Ok(handle) => Result::Ok(TcpStream { handle = handle }),
+            Result::Err(message) => Result::Err(message),
+        }
+    }
+
+    @fn try_accept() -> Result<TcpAttempt<TcpStream>, str> {
+        tcp_try_accept(.handle) => {
+            Result::Ok(attempt) => attempt => {
+                TcpAttempt::WouldBlock => Result::Ok(TcpAttempt::WouldBlock),
+                TcpAttempt::Ready(handle) => Result::Ok(TcpAttempt::Ready(TcpStream { handle = handle })),
+            },
+            Result::Err(message) => Result::Err(message),
+        }
+    }
+}
+
+impl UdpSocket {
+    @fn bind(address: str, port: i64) -> Result<UdpSocket, str> {
+        udp_bind(address, port) => {
+            Result::Ok(handle) => Result::Ok(.{ handle = handle }),
+            Result::Err(message) => Result::Err(message),
+        }
+    }
+
+    @fn send(name: str, port: i64, data: bytes::Buffer) -> Result<i64, str> {
+        udp_send(.handle, name, port, data)
+    }
+
+    @fn recv(limit: usize) -> Result<bytes::Buffer, str> { udp_recv(.handle, limit) }
+}
+
+impl TcpStream: Socket {
+    fn local_port() { local_port(.handle) }
+    fn poll(interest, timeout_ms) { poll(.handle, interest, timeout_ms) }
+    fn close() { close(.handle) }
+}
+
+impl TcpListener: Socket {
+    fn local_port() { local_port(.handle) }
+    fn poll(interest, timeout_ms) { poll(.handle, interest, timeout_ms) }
+    fn close() { close(.handle) }
+}
+
+impl UdpSocket: Socket {
+    fn local_port() { local_port(.handle) }
+    fn poll(interest, timeout_ms) { poll(.handle, interest, timeout_ms) }
+    fn close() { close(.handle) }
+}
 
 @fn tcp_would_block<T>(attempt: TcpAttempt<T>) -> bool {
     attempt => {
@@ -146,7 +245,7 @@ fn try_number(reply: str) -> Result<TcpAttempt<i64>, str> {
 
 @fn close(socket: i64) -> bool { host::text("net_close", str::format("{socket}")) == "1" }
 
-@fn tcp_send(stream: i64, data) { tcp_send_hex(stream, bytes::to_hex(data)) }
+@fn tcp_send(stream: i64, data: bytes::Buffer) { tcp_send_hex(stream, data.to_hex()) }
 
 @fn tcp_recv(stream: i64, limit: usize) {
     tcp_recv_hex(stream, limit) => {
@@ -155,8 +254,8 @@ fn try_number(reply: str) -> Result<TcpAttempt<i64>, str> {
     }
 }
 
-@fn udp_send(socket: i64, name: str, port: i64, data) {
-    udp_send_hex(socket, name, port, bytes::to_hex(data))
+@fn udp_send(socket: i64, name: str, port: i64, data: bytes::Buffer) {
+    udp_send_hex(socket, name, port, data.to_hex())
 }
 
 @fn udp_recv(socket: i64, limit: usize) {

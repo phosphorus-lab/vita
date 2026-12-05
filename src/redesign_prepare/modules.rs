@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 struct Exports {
+    types: BTreeMap<String, String>,
     functions: BTreeMap<String, String>,
     classes: BTreeMap<String, String>,
 }
@@ -14,6 +15,7 @@ impl From<BTreeMap<String, String>> for Exports {
     fn from(functions: BTreeMap<String, String>) -> Self {
         Self {
             functions,
+            types: BTreeMap::new(),
             classes: BTreeMap::new(),
         }
     }
@@ -143,6 +145,7 @@ impl Namespace {
             }
         }
         let mut exports = BTreeMap::new();
+        let mut public_types = BTreeMap::new();
         let mut public_classes = BTreeMap::new();
         for item in &mut p.items {
             match item {
@@ -172,10 +175,14 @@ impl Namespace {
                     }
                 }
                 Item::Struct {
+                    public,
                     name,
                     fields,
                     generics,
                 } => {
+                    if *public {
+                        public_types.insert(name.clone(), format!("{}{name}", this.prefix));
+                    }
                     this.generics.clone_from(generics);
                     this.binding(name);
                     for field in fields {
@@ -185,10 +192,14 @@ impl Namespace {
                     }
                 }
                 Item::Enum {
+                    public,
                     name,
                     variants,
                     generics,
                 } => {
+                    if *public {
+                        public_types.insert(name.clone(), format!("{}{name}", this.prefix));
+                    }
                     this.generics.clone_from(generics);
                     this.binding(name);
                     for ty in variants.iter_mut().filter_map(|v| v.payload.as_mut()) {
@@ -207,6 +218,10 @@ impl Namespace {
                         this.class_ref(class)?;
                     }
                     for f in methods {
+                        if matches!(target, Type::Named { path, args } if path == &["str"] && args.is_empty())
+                        {
+                            this.binding(&mut f.name);
+                        }
                         this.function(f)?;
                     }
                 }
@@ -217,6 +232,7 @@ impl Namespace {
         this.block(&mut p.body)?;
         Ok(Exports {
             functions: exports,
+            types: public_types,
             classes: public_classes,
         })
     }
@@ -244,8 +260,27 @@ impl Namespace {
         Ok(())
     }
 
+    // Resolve the owner of an imported type or Type::member at its use site.
+    fn import_type(&self, path: &mut Vec<String>) -> Result<bool, Diagnostic> {
+        let [module, name, ..] = path.as_slice() else {
+            return Ok(false);
+        };
+        let Some(exports) = self.imports.get(module) else {
+            return Ok(false);
+        };
+        let ty = exports
+            .types
+            .get(name)
+            .ok_or_else(|| problem(format!("module `{module}` has no public type `{name}`")))?;
+        path.splice(..2, [ty.clone()]);
+        Ok(true)
+    }
+
     fn path(&self, path: &mut Vec<String>) -> Result<(), Diagnostic> {
         if path == &["str", "format"] {
+            return Ok(());
+        }
+        if path.len() > 2 && self.import_type(path)? {
             return Ok(());
         }
         if let [module, member] = path.as_slice()
@@ -300,7 +335,9 @@ impl Visit for Namespace {
             *path = vec![binding.clone()];
             receiver.span.start = start;
         }
-        if let ExprKind::Name(p) = &mut e.kind {
+        if let ExprKind::Name(p) = &mut e.kind
+            && p.as_slice() != ["#receiver"]
+        {
             self.path(p)?;
         }
         visit::walk_expr(self, e)
@@ -315,7 +352,7 @@ impl Visit for Namespace {
             if let Some(span) = payload_span {
                 self.source_span(span);
             }
-            if path.first().is_some_and(|n| self.types.contains(n)) {
+            if !self.import_type(path)? && path.first().is_some_and(|n| self.types.contains(n)) {
                 self.binding_name(&mut path[0]);
             }
             if let Some(n) = payload {
@@ -346,6 +383,7 @@ impl Visit for Namespace {
             *path = vec!["#octets".to_owned()];
         }
         if let Type::Named { path, args } = t
+            && !self.import_type(path)?
             && !matches!(path.as_slice(), [name] if args.is_empty() && self.generics.contains(name))
             && path.first().is_some_and(|n| self.types.contains(n))
         {
@@ -524,10 +562,10 @@ impl<'a> Loader<'a> {
         // A standalone library must give its declarations the same identities
         // they have when linked into a consuming project.
         let prefix = if library {
-            let prefix = format!("#m{}.", self.modules.len());
-            self.modules.push(ModuleIdentity::File(
-                origin.expect("a library entry has a file"),
-            ));
+            let entry = origin.expect("a library entry has a file");
+            let standard = self.standard_path(&entry);
+            let prefix = self.module_prefix(standard.as_deref());
+            self.modules.push(ModuleIdentity::File(entry));
             prefix
         } else {
             String::new()
@@ -594,7 +632,11 @@ impl<'a> Loader<'a> {
         });
         self.source.push_str(source);
         self.next_line += source.bytes().filter(|c| *c == b'\n').count() + 1;
-        let prefix = format!("#m{}.", self.modules.len());
+        let standard = match file {
+            Some(file) => self.standard_path(file),
+            None => Some(path.to_path_buf()),
+        };
+        let prefix = self.module_prefix(standard.as_deref());
         let exports = Namespace::apply(&mut module, prefix, names, offset)
             .map_err(|error| LocatedDiagnostic::at_start(path, error))?;
         self.items.extend(module.items);
@@ -602,6 +644,15 @@ impl<'a> Loader<'a> {
         self.modules.push(identity.clone());
         self.loaded.insert(identity, exports.clone());
         Ok(exports)
+    }
+
+    fn module_prefix(&self, standard: Option<&Path>) -> String {
+        let module = self.modules.len();
+        // Only the toolchain's packed byte routines may transfer buffer ownership at a call.
+        if standard == Some(Path::new("stdlib/bytes/src/lib.vita")) {
+            return format!("#m{module}.#packed.");
+        }
+        format!("#m{module}.")
     }
 
     fn is_stdlib(&self, file: &Path) -> bool {

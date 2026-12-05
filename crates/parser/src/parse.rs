@@ -122,15 +122,13 @@ impl Parser<'_> {
                 methods,
             });
         }
-        if public {
-            return Ok(Item::Function(self.function(true, false)?));
-        }
         if self.eat_word("struct") {
             let name = self.name()?;
             let generics = self.generics()?;
             self.expect("{")?;
             let fields = self.list("}", Self::param)?;
             return Ok(Item::Struct {
+                public,
                 name,
                 generics,
                 fields,
@@ -152,10 +150,14 @@ impl Parser<'_> {
                 Ok(Variant { name, payload })
             })?;
             return Ok(Item::Enum {
+                public,
                 name,
                 generics,
                 variants,
             });
+        }
+        if public {
+            return Ok(Item::Function(self.function(true, false)?));
         }
         if self.eat_word("impl") {
             if self.is("<") {
@@ -738,11 +740,13 @@ impl Parser<'_> {
         } else if self.eat(".") {
             if self.eat("{") {
                 self.record_literal(None)?
-            } else {
+            } else if matches!(self.peek(), Some(Token::Identifier(_))) {
                 ExprKind::Field {
                     receiver: None,
                     name: self.name()?,
                 }
+            } else {
+                ExprKind::Name(vec!["#receiver".into()])
             }
         } else if self.eat("|") {
             let params = self.list("|", Self::param)?;

@@ -42,6 +42,8 @@ fn file_operations_and_process_arguments() {
         file::move_file("before.txt", "final.txt");
         file::remove_dir("scratch");
         ? file::read("final.txt") != "ไทย\0Vita" { process::exit(3); }
+        $command = process::Command::new("sh", ["-c", "exit 8"]);
+        ? command.run() != 8 { process::exit(8); }
         ? process::terminal_width(1) != 0 || process::terminal_width(2) != 0 { process::exit(5); }
         ? process::run_with_status("sh", ["-c", "exit 7"], "Building") != 7 { process::exit(6); }
         ? process::run_with_progress("sh", ["-c", "exit 9"], "Orbiting test", 1, 2) != 9 { process::exit(7); }

@@ -1,36 +1,77 @@
 #runtime::core::string;
 
-@fn before(text: str, sep: str) -> str { string::before(text, sep) }
-@fn after(text: str, sep: str) -> str { string::after(text, sep) }
-@fn starts(text: str, prefix: str) -> bool { string::starts(text, prefix) }
-@fn ends(text: str, suffix: str) -> bool { string::ends(text, suffix) }
-@fn slice(text: str, from: usize, to: usize) -> str { string::slice(text, from, to) }
-@fn find_ascii(text: str, from: usize, bytes: str) -> usize { string::find_ascii(text, from, bytes) }
-@fn find_control(text: str, from: usize) -> usize { string::find_control(text, from) }
+@fn before(text: str, sep: str) -> str { text.before(sep) }
+@fn after(text: str, sep: str) -> str { text.after(sep) }
+@fn starts(text: str, prefix: str) -> bool { text.starts(prefix) }
+@fn ends(text: str, suffix: str) -> bool { text.ends(suffix) }
+@fn slice(text: str, from: usize, to: usize) -> str { text.slice(from, to) }
+@fn find_ascii(text: str, from: usize, bytes: str) -> usize { text.find_ascii(from, bytes) }
+@fn find_control(text: str, from: usize) -> usize { text.find_control(from) }
 @fn ascii_byte(value: usize) -> str { string::ascii_byte(value) }
+@fn strip_prefix(text: str, prefix: str) -> str { text.strip_prefix(prefix) }
+@fn strip_suffix(text: str, suffix: str) -> str { text.strip_suffix(suffix) }
+@fn replace(text: str, pattern: str, replacement: str) -> str { text.replace(pattern, replacement) }
+@fn split(text: str, sep: str) -> str[] { text.split(sep) }
 
-// Remove one matching prefix or return the original text.
-@fn strip_prefix(text: str, prefix: str) -> str {
-    ? !starts(text, prefix) { return text; }
-    slice(text, prefix.byte_len(), text.byte_len())
-}
+impl str {
+    @fn before(sep: str) -> str { string::before(., sep) }
+    @fn after(sep: str) -> str { string::after(., sep) }
+    @fn starts(prefix: str) -> bool { string::starts(., prefix) }
+    @fn ends(suffix: str) -> bool { string::ends(., suffix) }
+    @fn slice(from: usize, to: usize) -> str { str::slice(., from, to) }
+    @fn find_ascii(from: usize, bytes: str) -> usize { string::find_ascii(., from, bytes) }
+    @fn find_control(from: usize) -> usize { string::find_control(., from) }
 
-// Remove one matching suffix or return the original text.
-@fn strip_suffix(text: str, suffix: str) -> str {
-    ? !ends(text, suffix) { return text; }
-    slice(text, 0, text.byte_len() - suffix.byte_len())
-}
-
-// Replace nonoverlapping occurrences. An empty pattern leaves the text unchanged.
-@fn replace(text: str, pattern: str, replacement: str) -> str {
-    ? pattern == "" { return text; }
-
-    $remaining = text;
-    $result = "";
-    * remaining.contains(pattern) {
-        $prefix = before(remaining, pattern);
-        result = str::format("{result}{prefix}{replacement}");
-        remaining = after(remaining, pattern);
+    @fn strip_prefix(prefix: str) -> str {
+        ? !.starts(prefix) { return .; }
+        .slice(prefix.byte_len(), .byte_len())
     }
-    str::format("{result}{remaining}")
+
+    @fn strip_suffix(suffix: str) -> str {
+        ? !.ends(suffix) { return .; }
+        .slice(0, .byte_len() - suffix.byte_len())
+    }
+
+    // Replace nonoverlapping occurrences. An empty pattern leaves the text unchanged.
+    @fn replace(pattern: str, replacement: str) -> str {
+        ? pattern == "" { return .; }
+
+        $remaining = .;
+        $result = "";
+        * remaining.contains(pattern) {
+            $prefix = remaining.before(pattern);
+            result = str::format("{result}{prefix}{replacement}");
+            remaining = remaining.after(pattern);
+        }
+        str::format("{result}{remaining}")
+    }
+
+    // Preserve empty fields. An empty separator leaves the input in one field.
+    @fn split(sep: str) -> str[] {
+        $text = .;
+        $width = sep.byte_len();
+        ? width == 0 { return [text]; }
+
+        $end = text.byte_len();
+        $count = 1usize;
+        $start = 0usize;
+        * {
+            $at = string::find_from(text, sep, start);
+            ? at == end { break; }
+            count += 1;
+            start = at + width;
+        }
+
+        $parts = [""; count];
+        $index = 0usize;
+        start = 0;
+        * index < count {
+            $at = string::find_from(text, sep, start);
+            parts[index] = text.slice(start, at);
+            ? at == end { break; }
+            index += 1;
+            start = at + width;
+        }
+        parts
+    }
 }

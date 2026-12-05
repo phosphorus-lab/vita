@@ -182,3 +182,64 @@ fn iterator_operations_preserve_order_and_skip_empty_inputs() {
         "3\n0\n8\n1\n468\n48\n13\n234\n468\n0\n10\n7\n",
     );
 }
+
+#[test]
+fn exported_collection_methods_and_size_capability_work_across_modules() {
+    assert_output(
+        r#"
+        #stdlib::{collections, iter};
+
+        fn size<T: collections::Sized>(items: T) -> usize { items.len() }
+        fn empty<T: collections::Sized>(items: T) -> bool { items.is_empty() }
+
+        $list: collections::List<i32> = collections::List::new([1, 2]);
+        $extended = list.prepend(0).reverse();
+        print(collections::Sized::list.len());
+        print(size(extended));
+        print(empty(list.empty_like()));
+        extended.first() => {
+            Result::Ok(item) => print(item), Result::Err(error) => print(error)
+        };
+
+        $stack = collections::Stack::new([1, 2, 3]);
+        $alias = stack;
+        alias.push(4);
+        stack.pop() => {
+            Result::Ok(item) => print(item), Result::Err(error) => print(error)
+        };
+        print(size(alias));
+
+        $queue = collections::Queue::new([1, 2]);
+        queue.push(3);
+        print(size(queue));
+        queue.pop() => {
+            Result::Ok(item) => print(item), Result::Err(error) => print(error)
+        };
+
+        $hash = |item: usize| item;
+        $table = collections::HashMap::new([0usize], [""], hash);
+        print(empty(table));
+        print(table.put(1, "one"));
+        table.get(1) => {
+            Result::Ok(value) => print(value), Result::Err(error) => print(error)
+        };
+        print(table.remove(1));
+        print(empty(table));
+
+        $set = collections::Set::new([1usize], hash);
+        print(set.insert(2));
+        print(set.contains(2));
+        print(set.remove(1));
+        print(size(set));
+
+        $mapped = iter::Map::new([2, 3], |item: i32| item * 2);
+        print(size(mapped));
+        print(mapped.at(1));
+        print(mapped.fold(0, |acc: i32, item: i32| acc * 10 + item));
+        "#,
+        concat!(
+            "2\n3\ntrue\n2\n4\n3\n3\n1\ntrue\ntrue\none\n",
+            "true\ntrue\ntrue\ntrue\ntrue\n1\n2\n6\n46\n",
+        ),
+    );
+}

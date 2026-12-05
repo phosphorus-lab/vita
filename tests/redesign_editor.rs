@@ -30,6 +30,20 @@ fn bundled_modules_load_in_memory_and_ignore_filesystem_shadows() {
 }
 
 #[test]
+fn imported_buffer_hovers_show_its_public_name() {
+    let path = PathBuf::from("/vita-editor-fixture/main.vita");
+    let source = "#stdlib::bytes; $buf = bytes::Buffer::new(3); buf.len()";
+    let analysis = analyze_redesign_buffer(&path, source, &HashMap::new());
+    assert!(analysis.diagnostic.is_none(), "{:?}", analysis.diagnostic);
+    assert!(
+        analysis
+            .hovers
+            .iter()
+            .any(|hover| { &source[hover.start..hover.end] == "buf" && hover.ty == "Buffer" })
+    );
+}
+
+#[test]
 fn analyzes_an_unsaved_entry_and_import() {
     let root = PathBuf::from("/vita-editor-fixture/main.vita");
     let dependency = root.with_file_name("math.vita");

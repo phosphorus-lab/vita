@@ -34,7 +34,7 @@ impl Classes {
                 name,
                 span,
                 methods,
-                ..
+                public,
             } = item
             else {
                 remaining.push(item);
@@ -51,7 +51,8 @@ impl Classes {
                 ));
             }
             let mut signatures = BTreeMap::new();
-            for method in methods {
+            for mut method in methods {
+                method.public = public;
                 let site = method.source.map_or(site, |s| locations.span(s.name.start));
                 if !method.generics.is_empty() {
                     return Err(Diagnostic::new(
@@ -147,6 +148,7 @@ impl Classes {
             let signature = required
                 .get(name)
                 .ok_or_else(|| error(format!("class `{class}` has no method `{name}`")))?;
+            method.public |= signature.public;
             if !provided.insert(name.clone()) {
                 return Err(error(format!("duplicate method `{class}::{name}`")));
             }

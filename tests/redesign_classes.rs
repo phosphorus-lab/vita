@@ -120,3 +120,54 @@ fn exported_classes_keep_their_identity_across_modules() {
     let program = vita::compile_redesign_file(&file).unwrap();
     assert_program(&program, "12\n");
 }
+
+#[test]
+fn exported_types_support_associated_calls_and_public_contracts() {
+    let dir = Scratch::new();
+    std::fs::write(
+        dir.0.join("api.vita"),
+        r#"
+        @struct Counter { n: i32 }
+        struct Internal { n: i32 }
+        @enum Output { Number(i32), Missing }
+        @class Read {
+            fn read() -> i32;
+            fn doubled() -> i32 { .read() * 2 }
+        }
+        impl Counter {
+            @fn new(n: i32) -> Counter { .{ n=n } }
+            fn private_factory() -> Counter { .{ n=99 } }
+        }
+        impl Counter: Read { fn read() { .n } }
+        "#,
+    )
+    .unwrap();
+    let file = dir.0.join("main.vita");
+    std::fs::write(
+        &file,
+        r#"
+        #api;
+        fn sample<T: api::Read>(x: T) -> api::Output {
+            api::Output::Number(x.doubled())
+        }
+        $counter: api::Counter = api::Counter::new(6);
+        $other = api::Counter { n=2 };
+        print(other.read());
+        sample(counter) => { api::Output::Number(n) => print(n), api::Output::Missing => print(0) };
+    "#,
+    )
+    .unwrap();
+    assert_program(&vita::compile_redesign_file(&file).unwrap(), "2\n12\n");
+    for (source, error) in [
+        ("$hidden: api::Internal = .{ n=0 };", "no public type"),
+        ("$hidden = api::Counter::private_factory();", "private"),
+    ] {
+        std::fs::write(&file, format!("#api; {source}")).unwrap();
+        assert!(
+            vita::compile_redesign_file(&file)
+                .unwrap_err()
+                .message
+                .contains(error)
+        );
+    }
+}

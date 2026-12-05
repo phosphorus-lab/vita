@@ -57,3 +57,78 @@
 @fn close(handle: i64) -> Result<i64, str> {
     sync::close(handle)
 }
+
+// A close invalidates the shared runtime handle, including its aliases.
+@class Closeable {
+    fn close() -> Result<i64, str>;
+}
+
+@class IntegerCell {
+    fn load() -> Result<i64, str>;
+    fn store(value: i64) -> Result<i64, str>;
+    fn add(delta: i64) -> Result<i64, str>;
+}
+
+@struct Atomic { handle: i64 }
+@struct Mutex { handle: i64 }
+@struct Channel { handle: i64 }
+
+impl Atomic {
+    @fn new(initial: i64) -> Result<Atomic, str> {
+        atomic(initial) => {
+            Result::Ok(id) => Result::Ok(Atomic { handle = id }),
+            Result::Err(reason) => Result::Err(reason),
+        }
+    }
+
+    @fn compare_exchange(expected: i64, value: i64) -> Result<bool, str> {
+        atomic_compare_exchange(.handle, expected, value)
+    }
+}
+
+impl Atomic: IntegerCell {
+    @fn load() { atomic_load(.handle) }
+    @fn store(value) { atomic_store(.handle, value) }
+    @fn add(delta) { atomic_add(.handle, delta) }
+}
+
+impl Atomic: Closeable {
+    @fn close() { sync::close(.handle) }
+}
+
+impl Mutex {
+    @fn new(initial: i64) -> Result<Mutex, str> {
+        mutex(initial) => {
+            Result::Ok(id) => Result::Ok(Mutex { handle = id }),
+            Result::Err(reason) => Result::Err(reason),
+        }
+    }
+
+    @fn swap(value: i64) -> Result<i64, str> { mutex_swap(.handle, value) }
+}
+
+impl Mutex: IntegerCell {
+    @fn load() { mutex_get(.handle) }
+    @fn store(value) { mutex_set(.handle, value) }
+    @fn add(delta) { mutex_add(.handle, delta) }
+}
+
+impl Mutex: Closeable {
+    @fn close() { sync::close(.handle) }
+}
+
+impl Channel {
+    @fn new(capacity: i64) -> Result<Channel, str> {
+        channel(capacity) => {
+            Result::Ok(id) => Result::Ok(Channel { handle = id }),
+            Result::Err(reason) => Result::Err(reason),
+        }
+    }
+
+    @fn send(value: i64) -> Result<i64, str> { sync::send(.handle, value) }
+    @fn try_receive() -> Result<i64, str> { sync::try_receive(.handle) }
+}
+
+impl Channel: Closeable {
+    @fn close() { sync::close(.handle) }
+}

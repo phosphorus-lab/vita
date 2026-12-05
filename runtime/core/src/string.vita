@@ -7,9 +7,9 @@ fn matches_at(text: str, needle: str, at: usize) -> bool {
     true
 }
 
-fn find_byte(text: str, byte: usize) -> usize {
+fn find_byte(text: str, byte: usize, from: usize) -> usize {
     $length = text.byte_len();
-    $i: usize = 0;
+    $i = from;
     * i < length {
         ? text.byte_at(i) == byte { return i; }
         i += 1;
@@ -17,28 +17,29 @@ fn find_byte(text: str, byte: usize) -> usize {
     length
 }
 
-fn find(text: str, needle: str) -> usize {
+@fn find_from(text: str, needle: str, from: usize) -> usize {
+    $i = text.check_offset(from);
     $length = needle.byte_len();
-    ? length == 0 { return 0; }
-    ? length == 1 { return find_byte(text, needle.byte_at(0)); }
-    ? length > text.byte_len() { return text.byte_len(); }
-    $last = text.byte_len() - length;
-    $i: usize = 0;
+    ? length == 0 { return i; }
+    ? length == 1 { return find_byte(text, needle.byte_at(0), i); }
+    $text_length = text.byte_len();
+    ? length > text_length - i { return text_length; }
+    $last = text_length - length;
     * i <= last {
         ? matches_at(text, needle, i) { return i; }
         i += 1;
     }
-    text.byte_len()
+    text_length
 }
 
 @fn before(text: str, sep: str) -> str {
-    $at = find(text, sep);
+    $at = find_from(text, sep, 0);
     ? at == text.byte_len() { return text; }
     str::slice(text, 0, at)
 }
 
 @fn after(text: str, sep: str) -> str {
-    $at = find(text, sep);
+    $at = find_from(text, sep, 0);
     ? at == text.byte_len() { return ""; }
     str::slice(text, at + sep.byte_len(), text.byte_len())
 }

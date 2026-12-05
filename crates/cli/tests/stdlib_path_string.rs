@@ -92,6 +92,36 @@ fn text_search_and_slices_use_utf8_byte_offsets() {
 }
 
 #[test]
+fn split_methods_return_indexable_arrays_and_preserve_empty_fields() {
+    assert_output(
+        r#"
+        #stdlib::string;
+        $line = " a é ";
+        $parts: str[] = line.split(" ");
+        print(parts.len());
+        print(parts[0] == "");
+        print(parts[1]);
+        print(parts[2]);
+        print(parts[3] == "");
+        print("".split(",")[0] == "");
+        print("x".split(",")[0]);
+        print("aé世éb".split("é")[1]);
+        print("aaaaa".split("aa")[2]);
+        print("abc".split("").len());
+        print("abc".split("")[0]);
+        print("a\0b".split("\0")[1]);
+        print(string::split("a b", " ")[1]);
+        print("éz".starts("é"));
+        print("éz".slice(2, 3));
+        print("é::z".before("::"));
+        print("é::z".after("::"));
+        print("é::z".replace("::", "/"));
+        "#,
+        "4\ntrue\na\né\ntrue\ntrue\nx\n世\na\n1\nabc\nb\nb\ntrue\nz\né\nz\né/z\n",
+    );
+}
+
+#[test]
 fn path_helpers_respect_component_boundaries_and_root() {
     assert_output(
         r#"
@@ -219,4 +249,25 @@ fn incremental_build_discovers_and_reloads_planet_source() {
             );
         }
     }
+}
+
+#[test]
+fn path_methods_preserve_lexical_path_operations() {
+    assert_output(
+        r#"
+        #stdlib::path;
+        $root: path::Path = path::Path::new("/srv");
+        $tail = path::Path::new("data/é.tar.gz");
+        $file = root.join(tail);
+        print(file.is_absolute());
+        $parent = file.parent();
+        print(parent.as_str());
+        print(file.basename());
+        print(file.stem());
+        print(file.extension());
+        $relative = file.relative_to(root);
+        print(relative.as_str());
+        "#,
+        "true\n/srv/data\né.tar.gz\né.tar\ngz\ndata/é.tar.gz\n",
+    );
 }

@@ -1,6 +1,22 @@
 #stdlib::process;
 #stdlib::string;
 
+// A Linux path. Construction preserves the original spelling.
+@struct Path { text: str }
+
+impl Path {
+    @fn new(text: str) -> Path { .{ text = text } }
+
+    @fn as_str() -> str { .text }
+    @fn parent() -> Path { Path::new(parent(.text)) }
+    @fn basename() -> str { basename(.text) }
+    @fn extension() -> str { extension(.text) }
+    @fn stem() -> str { stem(.text) }
+    @fn is_absolute() -> bool { is_absolute(.text) }
+    @fn join(tail: Path) -> Path { Path::new(join(.text, tail.text)) }
+    @fn relative_to(base: Path) -> Path { Path::new(relative(base.text, .text)) }
+}
+
 struct LastComponent {
     from: usize,
     to: usize,

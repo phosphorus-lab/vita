@@ -57,6 +57,9 @@ fn hosted_services_agree_in_all_modes() {
         };
 
         require(time::now_ns() > 0);
+        $duration: time::Duration = time::Duration::from_milliseconds(1);
+        require(duration.as_nanoseconds() == 1000000);
+        require(duration.sleep());
         require(text(time::utc(0)) == "1970-01-01T00:00:00Z");
         require(text(time::utc(-1)) == "1969-12-31T23:59:59Z");
         $start = time::monotonic_ns();
@@ -64,6 +67,11 @@ fn hosted_services_agree_in_all_modes() {
         require(time::monotonic_ns() - start >= time::milliseconds(1));
         require(!time::sleep_ns(-1));
 
+        $generator: random::Generator = random::Generator::new(1);
+        $copy = generator;
+        require(generator.next() == 48271);
+        require(generator.next() == 182605794);
+        require(copy.next() == 48271);
         require(random::next(1) == 48271);
         require(random::next(random::next(1)) == 182605794);
         require(text(random::secure_hex(16)).byte_len() == 32);
@@ -78,6 +86,55 @@ fn hosted_services_agree_in_all_modes() {
             Result::Err(_) => process::exit(5),
         };
 
+        fn socket_port<T: net::Socket>(socket: T) -> i64 {
+            number(socket.local_port())
+        }
+
+        fn receive_one(server: net::TcpStream) {
+            require(number(server.poll(1, 1000)) % 2 == 1);
+            server.try_recv(1) => {
+                Result::Ok(attempt) => net::tcp_ready(attempt) => {
+                    Result::Ok(data) => require(data.to_hex() == "78"),
+                    Result::Err(_) => process::exit(42),
+                },
+                Result::Err(_) => process::exit(43),
+            };
+            require(server.close());
+        }
+
+        fn send_one(listener: net::TcpListener, client: net::TcpStream) {
+            $data = bytes::Buffer::from_utf8("x");
+            client.try_send(data) => {
+                Result::Ok(attempt) => require(number(net::tcp_ready(attempt)) == 1),
+                Result::Err(_) => process::exit(44),
+            };
+            require(number(listener.poll(1, 1000)) % 2 == 1);
+            listener.try_accept() => {
+                Result::Ok(attempt) => net::tcp_ready(attempt) => {
+                    Result::Ok(server) => { receive_one(server); },
+                    Result::Err(_) => process::exit(45),
+                },
+                Result::Err(_) => process::exit(46),
+            };
+            require(client.close());
+        }
+
+        net::TcpListener::bind("127.0.0.1", 0) => {
+            Result::Ok(listener) => {
+                require(socket_port(listener) > 0);
+                require(number(listener.poll(1, 0)) == 0);
+                listener.try_accept() => {
+                    Result::Ok(attempt) => require(net::tcp_would_block(attempt)),
+                    Result::Err(_) => process::exit(40),
+                };
+                net::TcpStream::connect("127.0.0.1", socket_port(listener)) => {
+                    Result::Ok(client) => { send_one(listener, client); },
+                    Result::Err(_) => process::exit(47),
+                };
+                require(listener.close());
+            },
+            Result::Err(_) => process::exit(41),
+        };
         require(text(net::resolve("127.0.0.1")) == "127.0.0.1");
         $localhost = text(net::resolve("localhost"));
         require(localhost == "127.0.0.1" || localhost == "::1");

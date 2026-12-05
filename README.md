@@ -47,6 +47,8 @@ Declare a local with `$name = value;` or supply a type with `$name: T = value;`.
 
 An array binding declared as `$values: i32[]` takes its current length from the assigned value and can be rebound to another `i32` array of a different length. A binding declared as `$values: i32[3]` or inferred from a three-element array literal requires length three. When the source length is known only at runtime, Vita checks it before rebinding. A successful check preserves element sharing. A statically known length mismatch is a compile error.
 
+Use `$zeros: [i32; 10] = [0; 10];` for ten integers. In an expression, `[value; count]` evaluates the `usize` count once, then evaluates `value` for each slot in order. A zero count skips the initializer. Repeating a binding such as `[x; n]` shares the existing value in each slot, just like writing `[x, x, ...]`. A literal such as `[0; n]` gives each slot its own value. In a type annotation, `[T; 10]` and `T[10]` both use an integer literal for the fixed length. Use `T[]` for a length determined at runtime. For example, `[[i32; 3]; 2]` and `i32[2][3]` both describe two rows of three integers.
+
 Multidimensional arrays are rectangular and have one element type. Dimensions are written outermost first, so `$samples: i32[2][3] = [[1, 2, 3], [4, 5, 6]];` declares two rows of three integers. Each `[]` takes its length from the assigned value. Sibling subarrays must have the same shape, including their inner dimensions. Vita rejects statically known mismatches and checks runtime shapes when constructing arrays, assigning to fixed dimensions, or replacing a subarray. Whole-array assignment can change dimensions declared with `[]`. Subarray replacement preserves the selected subarray’s existing shape. Zero-length dimensions are allowed.
 
 Shared assignment to an array binding (`&b = source;`), an array field (`&obj.items = source;`) or a subarray (`&samples[0] = source;`) preserves the destination array's shape. Every alias of that array sees the replacement elements. References to its former elements and slices taken from the destination keep the cells they captured. The destination shares the new element cells with the source. Ordinary element assignment still detaches the written location. Vita rejects a shared assignment that would create a cycle in recursive data.
@@ -203,7 +205,7 @@ Restore::counter.run();
 clear(&counter);
 ```
 
-An unqualified call such as `counter.run()` first selects the method declared in `impl Counter`, even when its body never accesses the receiver. Otherwise a unique class method is selected. When several classes supply that name, qualify the instance with the intended class. A generic parameter bound to a class can call its methods directly. Membership is explicit and checked at compile time. Export a class with `@class` to use its name from another module.
+An unqualified call such as `counter.run()` first selects the method declared in `impl Counter`, even when its body never accesses the receiver. Otherwise a unique class method is selected. When several classes supply that name, qualify the instance with the intended class. A generic parameter bound to a class can call its methods directly. Membership is explicit and checked at compile time. Export a class with `@class` to make its contract and methods available across modules. Use `@struct` or `@enum` to export a data type. A caller can name the type in an annotation, call its public associated functions, and match variants of an exported enum.
 
 ### Generic structs
 
@@ -270,25 +272,38 @@ fn main() {
 }
 ```
 
+Use methods on values and class bounds on functions that accept several kinds of value. For example, this program splits a command line at literal spaces and checks the size of the resulting list.
+
+```vita
+#stdlib::{collections, io, string};
+
+fn empty<T: collections::Sized>(items: T) -> bool { items.is_empty() }
+
+$words = "echo hello".split(" ");
+$items = collections::List::new(words);
+io::writeln(empty(items));            // false
+io::writeln(items.first().unwrap()); // echo
+```
+
 | Module | Operations |
 | --- | --- |
-| `bytes` | Construct binary buffers from UTF-8, hex, byte values or a zero-filled length. Slice and concatenate buffers. Read and replace unsigned 8-, 16-, 32- and 64-bit words with checked offsets and explicit endianness for multi-byte values. A write returns the updated buffer. It reuses uniquely owned backing storage and copies the payload when another owner still needs the original bytes. |
-| `collections` | Construct persistent lists with `list`, `list_prepend`, `list_first`, `list_rest`, `list_reverse` and `list_len`. Stack and queue operations include push, pop, peek and length. Hash maps and sets support lookup, insertion, removal and length. |
+| `bytes` | Construct a `bytes::Buffer` from UTF-8, hex, a byte value or a zero-filled length. Call methods such as `buf.read_u16_le(offset)` and `buf.to_hex()`. Slice and concatenate buffers. Read and replace unsigned 8-, 16-, 32- and 64-bit words with checked offsets and explicit endianness for multi-byte values. Writes return the updated buffer. The by-value functions such as `bytes::write_u8(buf, offset, value)` can reuse uniquely owned storage. When another owner still needs the original bytes, the write copies the payload. |
+| `collections` | `List`, `Stack`, `Queue`, `HashMap` and `Set` implement `Sized` with `len()` and `is_empty()`. Lists support `prepend`, `first`, `rest` and `reverse`. Stack and queue operations include push, pop, peek and length. Hash maps and sets support lookup, insertion, removal and length. |
 | `encoding` | Encode and decode UTF-8, hex and Base64. The Base64 codec uses the standard alphabet and checks padding and unused bits. Decoders return a `Result` for invalid input. |
 | `env` | Read with `get`, test with `has`, or modify the process environment with `set` and `unset`. `get` distinguishes a missing variable from an empty value. |
 | `ffi` | Call C adapters through `text`, `read_buffer` and `write_buffer`. Check a callback identifier with `valid_symbol(name)`. The `c` module names remain available. |
 | `file` | Read UTF-8 files with `read`, create a new file with `create`, or atomically create or replace contents with `write`. Inspect paths with `exists`, `is_file`, `is_dir`, `cwd`, and `absolute`. Create, rename, publish, lock and remove paths using the [file module](planets/file/src/lib.vita). |
-| `iter` | Use `map` for a lazy indexed view, `map_len` and `map_at` to inspect it, and `fold_map` to consume it. `map_collect`, `filter` and `filter_list` yield lists. `fold` consumes an array and `fold_list` consumes a list. |
+| `iter` | Use `iter::Map::new(items, transform)` for a lazy indexed view. Its methods include `at(index)`, `fold(initial, combine)` and the operations from `collections::Sized`. `map_collect`, `filter` and `filter_list` yield lists. `fold` consumes an array and `fold_list` consumes a list. |
 | `math` | Compute the greatest common divisor with `gcd(a: u64, b: u64)`. Two zero inputs give zero. |
 | `mem` | `copy(value)` creates a fresh outer cell with shared child cells. `clone(value)` copies all reachable cells, preserving sharing among those copies. `same(left, right)` tests whether values refer to the same cell. |
-| `net` | Resolve host names, connect to or listen for TCP, bind and send UDP, receive binary data, look up a bound port, and close socket handles. Check socket readiness with `poll` and use nonblocking TCP operations. |
-| `path` | Compute `parent`, `basename`, `extension` and `stem` lexically. Use `is_absolute` and `join` with Unix paths, and `relative(base, path)` with two canonical absolute paths. |
-| `process` | Read arguments with `argc` and `arg`, read environment variables with `env`, locate executables with `which` and `executable`, write a line to stderr with `error`, and set the exit status with `exit`. `run(program, arguments)` passes each string as one argument and waits for the child's exit status. `run_forwarded(program, start)` forwards the current arguments starting at an index. |
-| `random` | Advance a deterministic generator with `next(state: u64)`. Obtain up to 1 MiB of OS-generated random bytes per call with `secure(count)` or `secure_hex(count)`. |
-| `string` | Split around the first delimiter with `before` and `after`, test or remove prefixes and suffixes, replace literal matches, and scan or slice using UTF-8 byte offsets. |
-| `sync` | Create `i64` atomics, mutex-protected integers and bounded FIFO channels. Use `close(handle)` to invalidate the handle. |
+| `net` | Resolve host names, use `TcpStream`, `TcpListener` and `UdpSocket` through their `Socket` capability, receive binary data, look up a bound port, and close socket handles. Check socket readiness with `poll` and use nonblocking TCP operations. |
+| `path` | Construct a `path::Path` and call `parent()`, `basename()`, `extension()` or `stem()` for lexical path operations. Use `is_absolute` and `join` with Unix paths, and `relative(base, path)` with two canonical absolute paths. |
+| `process` | Read arguments with `argc` and `arg`, read environment variables with `env`, locate executables with `which` and `executable`, write a line to stderr with `error`, and set the exit status with `exit`. `process::Command::new(program, arguments).run()` passes each string as one argument and waits for the child's exit status. `run_forwarded(program, start)` forwards the current arguments starting at an index. |
+| `random` | Create a deterministic `random::Generator` from a seed and call `next()` to advance it. Obtain up to 1 MiB of OS-generated random bytes per call with `secure(count)` or `secure_hex(count)`. |
+| `string` | Use `text.split(separator)` for a `str[]` of all parts. Split around the first delimiter with `before` and `after`, test or remove prefixes and suffixes, replace literal matches, and scan or slice using UTF-8 byte offsets. |
+| `sync` | Create `sync::Atomic`, `sync::Mutex` or a bounded FIFO `sync::Channel` with `new(...)`. Atomic and Mutex implement `IntegerCell` with `load()`, `store(value)` and `add(delta)`. All three implement `Closeable`. Calling `close()` invalidates their shared runtime handle. |
 | `thread` | Query the online processor count with `available()`. Use `parallel(worker, inputs)` to run a named worker on an i64 array or slice and join its results in order. |
-| `time` | Read an `i64` nanosecond count with `now_ns()` (Unix epoch) or `monotonic_ns()` (elapsed-time measurements), convert integer durations with `seconds` and `milliseconds`, sleep with `sleep_ns`, and format Unix seconds in UTC with `utc`. |
+| `time` | Read an `i64` nanosecond count with `now_ns()` (Unix epoch) or `monotonic_ns()` (elapsed-time measurements), construct a `Duration` with `from_seconds`, `from_milliseconds` or `from_nanoseconds`, sleep with `sleep_ns`, and format Unix seconds in UTC with `utc`. |
 
 Hash maps and sets grow by splitting buckets along the bits of a caller-supplied `usize` hash. Each branch uses a 16-slot bitmap and stores only occupied children. A leaf with more than eight entries splits when any two stored hashes differ. Keys with identical hashes share a collision chain. Keys must support equality, and equal keys must hash consistently. Stored keys are copied. `hash_map(key_type, value_type, hash)` creates an empty map using the two arrays to infer key and value types. `set(items, hash)` inserts the supplied items. Stack, queue, map and set updates are visible through aliases. Empty stack or queue reads and missing map keys return an error. Lists keep their structure when prepended to, and can still share element cells under Vita's shared-binding rules.
 

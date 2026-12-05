@@ -1,42 +1,57 @@
 #stdlib::collections;
 
-struct Map<T, F> { items: T[], transform: F }
+@struct Map<T, F> { items: T[], transform: F }
 
-// Describes an indexed view. The transform runs at each access.
-@fn map<T, F>(items: T[], transform: F) -> Map<T, F> {
-    .{ items = items, transform = transform }
+impl Map<T, F> {
+    // Describes an indexed view. The transform runs at each access.
+    @fn new(items: T[], transform: F) -> Map<T, F> {
+        .{ items = items, transform = transform }
+    }
+
+    @fn at(index: usize) {
+        $transform = .transform;
+        transform(.items[index])
+    }
+
+    @fn fold<U, C>(initial: U, combine: C) -> U {
+        $index: usize = 0;
+        * index < .len() {
+            initial = combine(initial, .at(index));
+            index += 1;
+        }
+        initial
+    }
 }
 
-@fn map_len<T, F>(mapped: Map<T, F>) -> usize { mapped.items.len() }
-
-@fn map_at<T, F>(mapped: Map<T, F>, index: usize) {
-    mapped.transform(mapped.items[index])
+impl Map<T, F>: collections::Sized {
+    @fn len() { .items.len() }
 }
+
+@fn map<T, F>(items: T[], transform: F) -> Map<T, F> { Map::new(items, transform) }
+
+@fn map_len<T, F>(mapped: Map<T, F>) -> usize { mapped.len() }
+
+@fn map_at<T, F>(mapped: Map<T, F>, index: usize) { mapped.at(index) }
 
 @fn fold_map<T, F, U, C>(mapped: Map<T, F>, initial: U, combine: C) -> U {
-    $index: usize = 0;
-    * index < map_len(mapped) {
-        initial = combine(initial, map_at(mapped, index));
-        index += 1;
-    }
-    initial
+    mapped.fold(initial, combine)
 }
 
 // The output array supplies the element type, including when items is empty.
 @fn map_collect<T, U, F>(items: T[], transform: F, output_type: U[]) {
-    $result = collections::list(output_type[0..0]);
+    $result = collections::List::new(output_type[0..0]);
     * $item:items {
-        result = collections::list_prepend(result, transform(item));
+        result = result.prepend(transform(item));
     }
-    collections::list_reverse(result)
+    result.reverse()
 }
 
 @fn filter<T, F>(items: T[], predicate: F) {
-    $result = collections::list(items[0..0]);
+    $result = collections::List::new(items[0..0]);
     * $item:items {
-        ? predicate(item) { result = collections::list_prepend(result, item); }
+        ? predicate(item) { result = result.prepend(item); }
     }
-    collections::list_reverse(result)
+    result.reverse()
 }
 
 @fn fold<T, U, F>(items: T[], initial: U, combine: F) -> U {
@@ -45,21 +60,21 @@ struct Map<T, F> { items: T[], transform: F }
 }
 
 @fn fold_list(items, initial, combine) {
-    * collections::list_len(items) > 0 {
-        collections::list_first(items) => {
+    * items.len() > 0 {
+        items.first() => {
             Result::Ok(item) => { initial = combine(initial, item); },
             Result::Err(_) => {},
         };
-        items = collections::list_rest(items);
+        items = items.rest();
     }
     initial
 }
 
 @fn filter_list(items, predicate) {
-    $empty = collections::list_empty_like(items);
+    $empty = items.empty_like();
     $reversed = fold_list(items, empty, |result, item| {
-        ? predicate(item) { return collections::list_prepend(result, item); }
+        ? predicate(item) { return result.prepend(item); }
         result
     });
-    collections::list_reverse(reversed)
+    reversed.reverse()
 }

@@ -1,7 +1,7 @@
 #stdlib::bytes;
 
-fn byte(data, at: usize) -> u64 {
-    bytes::read_u8(data, at) => { Result::Ok(value) => value, Result::Err(_) => 0u64 }
+fn byte(data: bytes::Buffer, at: usize) -> u64 {
+    data.read_u8(at) => { Result::Ok(value) => value, Result::Err(_) => 0u64 }
 }
 
 fn letter(index: u64) -> char {
@@ -14,7 +14,7 @@ fn letter(index: u64) -> char {
     char::from_ascii(alphabet.byte_at(offset))
 }
 
-fn encode_group(data, at: usize, remaining: usize) -> str {
+fn encode_group(data: bytes::Buffer, at: usize, remaining: usize) -> str {
     $a = byte(data, at);
     $b = remaining >= 2 ? { byte(data, at + 1) }! { 0u64 };
     $c = remaining >= 3 ? { byte(data, at + 2) }! { 0u64 };
@@ -25,7 +25,7 @@ fn encode_group(data, at: usize, remaining: usize) -> str {
     str::format("{one}{two}{three}{four}")
 }
 
-fn encode_groups(data, length: usize, begin: usize, end: usize) -> str {
+fn encode_groups(data: bytes::Buffer, length: usize, begin: usize, end: usize) -> str {
     ? end - begin > 16 {
         $mid = begin + (end - begin) / 2;
         $left = encode_groups(data, length, begin, mid);
@@ -42,8 +42,8 @@ fn encode_groups(data, length: usize, begin: usize, end: usize) -> str {
     output
 }
 
-@fn encode(data) -> str {
-    $length = bytes::len(data);
+@fn encode(data: bytes::Buffer) -> str {
+    $length = data.len();
     encode_groups(data, length, 0, (length + 2) / 3)
 }
 
@@ -56,19 +56,19 @@ fn sextet(n: usize) -> usize {
     64
 }
 
-fn append_byte(data, byte: usize) {
+fn append_byte(data: bytes::Buffer, byte: usize) {
     $value = u64::parse(str::format("{byte}")) => {
         Result::Ok(value) => value,
         Result::Err(_) => 0u64,
     };
-    bytes::from_byte(value) => {
-        Result::Ok(piece) => bytes::concat(data, piece),
+    bytes::Buffer::from_byte(value) => {
+        Result::Ok(piece) => data.concat(piece),
         Result::Err(_) => data,
     }
 }
 
 // Padding is permitted only in the final group, with all unused bits zero.
-fn decode_group(data, text: str, at: usize) {
+fn decode_group(data: bytes::Buffer, text: str, at: usize) {
     $a = sextet(text.byte_at(at));
     $b = sextet(text.byte_at(at + 1));
     ? a == 64 || b == 64 { return bytes::error("invalid base64"); }
@@ -104,9 +104,9 @@ fn decode_groups(text: str, begin: usize, end: usize) {
             Result::Ok(value) => value,
             Result::Err(reason) => { return bytes::error(reason); },
         };
-        return Result::Ok(bytes::concat(left, right));
+        return Result::Ok(left.concat(right));
     }
-    $output = bytes::empty();
+    $output = bytes::Buffer::empty();
     * begin < end {
         output = decode_group(output, text, begin * 4) => {
             Result::Ok(value) => value,

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use vita_parser::ast::{self, Expr, ExprKind, Function, Item, Literal, Param, Stmt};
 
 pub(super) const RECEIVER: &str = "#receiver";
+pub(super) const SCALAR_METHOD: &str = "#scalar-method:";
 
 pub(super) fn static_key(record: &str, method: &str) -> String {
     format!("#associated:{record}:{method}")
@@ -20,6 +21,7 @@ pub(super) fn method_key(record: &str, method: &str) -> String {
 pub(super) struct Records {
     declarations: HashMap<String, Declaration>,
     constructors: HashMap<String, Vec<Function>>,
+    text_methods: HashMap<String, String>,
     layouts: RefCell<HashMap<String, Layout>>,
 }
 
@@ -47,6 +49,7 @@ impl Records {
                 name,
                 generics,
                 fields,
+                ..
             } = item
             {
                 if super::supported_scalar(name).is_some() {
@@ -83,6 +86,7 @@ impl Records {
 
         let mut output = Vec::with_capacity(items.len());
         let mut constructors = HashMap::<String, Vec<Function>>::new();
+        let mut text_methods = HashMap::new();
         for item in std::mem::take(items) {
             let Item::Impl {
                 target,
@@ -97,6 +101,46 @@ impl Records {
             let Some((name, arguments)) = nominal(&target) else {
                 return Err(problem("an impl target must be a named record type"));
             };
+            if name == "str" && arguments.is_empty() && capability.is_none() {
+                for mut method in methods {
+                    let member = method
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .expect("nonempty method name");
+                    if matches!(
+                        member,
+                        "trim"
+                            | "contains"
+                            | "check_offset"
+                            | "byte_at"
+                            | "byte_len"
+                            | "char_count"
+                    ) {
+                        return Err(problem(format!(
+                            "cannot redeclare built-in str method `{member}`"
+                        )));
+                    }
+                    let symbol = format!("{SCALAR_METHOD}{}", method.name);
+                    if text_methods
+                        .insert(member.to_owned(), symbol.clone())
+                        .is_some()
+                    {
+                        return Err(problem(format!("duplicate str method `{member}`")));
+                    }
+                    method.name = symbol;
+                    method.params.insert(
+                        0,
+                        Param {
+                            name: RECEIVER.into(),
+                            name_span: None,
+                            ty: Some(target.clone()),
+                        },
+                    );
+                    output.push(Item::Function(method));
+                }
+                continue;
+            }
             let Some(declaration) = declarations.get(&name) else {
                 return Err(problem(format!("impl for `{name}` is not implemented")));
             };
@@ -172,6 +216,7 @@ impl Records {
         let records = Self {
             declarations,
             constructors,
+            text_methods,
             layouts: RefCell::default(),
         };
         for name in &declaration_order {
@@ -179,6 +224,10 @@ impl Records {
             records.instantiate(enums, name, &arguments, &mut Vec::new(), origin())?;
         }
         Ok(records)
+    }
+
+    pub(super) fn text_method(&self, name: &str) -> Option<&str> {
+        self.text_methods.get(name).map(String::as_str)
     }
 
     pub(super) fn contains(&self, name: &str) -> bool {
@@ -465,6 +514,10 @@ impl Records {
                     .map(|t| super::array_type(t, Some(elements.len()), origin()))
                     .transpose()
             }
+            ExprKind::ArrayRepeat { value, count } => self
+                .infer_expr(enums, active, value, parameters)?
+                .map(|t| super::array_type(t, super::constant_array_length(count), origin()))
+                .transpose(),
             _ => Ok(None),
         }
     }

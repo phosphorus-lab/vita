@@ -475,3 +475,28 @@ define i32 @__wrap_pthread_join(i64 %tid, ptr %value) {
         b"joined\nvita: could not start Vita worker\n"
     );
 }
+
+#[test]
+fn typed_resources_share_the_runtime_handle_and_report_stale_aliases() {
+    assert_modes(
+        r#"
+        #stdlib::sync;
+        fn increment<T: sync::IntegerCell>(cell: T) { cell.add(1).unwrap(); }
+        fn release<T: sync::Closeable>(resource: T) { resource.close().unwrap(); }
+        $atomic: sync::Atomic = sync::Atomic::new(2).unwrap();
+        $alias = atomic;
+        increment(atomic);
+        print(alias.load().unwrap());
+        print(atomic.compare_exchange(3, 7).unwrap());
+        $mutex = sync::Mutex::new(10).unwrap();
+        increment(mutex);
+        print(mutex.load().unwrap());
+        $channel = sync::Channel::new(1).unwrap();
+        channel.send(37).unwrap();
+        print(channel.try_receive().unwrap());
+        release(atomic); release(mutex); release(channel);
+        alias.load() => { Result::Ok(_) => print("open"), Result::Err(reason) => print(reason) };
+        "#,
+        "3\ntrue\n11\n37\ninvalid synchronization handle\n",
+    );
+}

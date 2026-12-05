@@ -1,44 +1,52 @@
 #stdlib::mem;
 
-enum List<T> { Empty, Link(Node<T>) }
-struct Node<T> { item: T, tail: List<T>, len: usize }
+@class Sized {
+    fn len() -> usize;
+    fn is_empty() -> bool { .len() == 0 }
+}
 
-@fn list<T>(items: T[]) -> List<T> {
-    $result: List<T> = List::Empty;
+enum Chain<T> { Empty, Link(Node<T>) }
+struct Node<T> { item: T, tail: Chain<T>, len: usize }
+
+fn chain<T>(items: T[]) -> Chain<T> {
+    $result: Chain<T> = Chain::Empty;
     $index = items.len();
     * index > 0 {
         index -= 1;
-        result = list_prepend(result, items[index]);
+        result = chain_prepend(result, items[index]);
     }
     result
 }
 
-@fn list_empty_like<T>(items: List<T>) -> List<T> { List::Empty }
-
-@fn list_prepend<T>(items: List<T>, item: T) -> List<T> {
-    $node: Node<T> = .{ item = item, tail = items, len = list_len(items) + 1 };
-    List::Link(node)
+fn chain_prepend<T>(items: Chain<T>, item: T) -> Chain<T> {
+    $node: Node<T> = .{ item = item, tail = items, len = chain_len(items) + 1 };
+    Chain::Link(node)
 }
 
-@fn list_len<T>(items: List<T>) -> usize {
-    items => { List::Empty => 0, List::Link(node) => node.len + 0 }
+fn chain_len<T>(items: Chain<T>) -> usize {
+    items => { Chain::Empty => 0, Chain::Link(node) => node.len + 0 }
 }
 
-@fn list_first<T>(items: List<T>) -> Result<T, str> {
-    items => { List::Empty => Result::Err("empty list"), List::Link(node) => Result::Ok(node.item) }
+fn chain_first<T>(items: Chain<T>) -> Result<T, str> {
+    items => { Chain::Empty => Result::Err("empty list"), Chain::Link(node) => Result::Ok(node.item) }
 }
 
-@fn list_rest<T>(items: List<T>) -> List<T> {
-    items => { List::Empty => items, List::Link(node) => node.tail }
+// Rebuild only the outer enum cell before linking it into a shared update.
+fn chain_snapshot<T>(items: Chain<T>) -> Chain<T> {
+    items => { Chain::Empty => Chain::Empty, Chain::Link(node) => Chain::Link(node) }
 }
 
-@fn list_reverse<T>(items: List<T>) -> List<T> {
-    $result: List<T> = List::Empty;
-    * list_len(items) > 0 {
+fn chain_rest<T>(items: Chain<T>) -> Chain<T> {
+    items => { Chain::Empty => items, Chain::Link(node) => node.tail }
+}
+
+fn chain_reverse<T>(items: Chain<T>) -> Chain<T> {
+    $result: Chain<T> = Chain::Empty;
+    * chain_len(items) > 0 {
         items => {
-            List::Empty => {},
-            List::Link(node) => {
-                result = list_prepend(result, node.item);
+            Chain::Empty => {},
+            Chain::Link(node) => {
+                result = chain_prepend(result, node.item);
                 items = node.tail;
             },
         };
@@ -46,73 +54,125 @@ struct Node<T> { item: T, tail: List<T>, len: usize }
     result
 }
 
-struct Stack<T> { items: List<T> }
+@struct List<T> { chain: Chain<T> }
 
-@fn stack<T>(items: T[]) -> Stack<T> {
-    .{ items = list_reverse(list(items)) }
+impl List<T> {
+    @fn new(items: T[]) -> List<T> { .{ chain = chain(items) } }
+
+    @fn empty_like() -> List<T> { .{ chain = Chain::Empty } }
+
+    @fn prepend(item: T) -> List<T> { .{ chain = chain_prepend(.chain, item) } }
+
+    @fn first() -> Result<T, str> { chain_first(.chain) }
+
+    @fn rest() -> List<T> { .{ chain = chain_rest(.chain) } }
+
+    @fn reverse() -> List<T> { .{ chain = chain_reverse(.chain) } }
 }
 
-@fn stack_len<T>(stack: Stack<T>) -> usize { list_len(stack.items) }
-
-@fn stack_push<T>(stack: Stack<T>, item: T) {
-    &stack = .{ items = list_prepend(stack.items, item) };
+impl List<T>: Sized {
+    @fn len() { chain_len(.chain) }
 }
 
-@fn stack_peek<T>(stack: Stack<T>) -> Result<T, str> { list_first(stack.items) }
+@fn list<T>(items: T[]) -> List<T> { List::new(items) }
 
-@fn stack_pop<T>(stack: Stack<T>) -> Result<T, str> {
-    $item = list_first(stack.items);
-    &stack = .{ items = list_rest(stack.items) };
-    item
-}
+@fn list_empty_like<T>(items: List<T>) -> List<T> { items.empty_like() }
 
-struct Queue<T> { front: List<T>, back: List<T> }
+@fn list_prepend<T>(items: List<T>, item: T) -> List<T> { items.prepend(item) }
 
-@fn queue<T>(items: T[]) -> Queue<T> {
-    .{ front = list(items), back = List::Empty }
-}
+@fn list_len<T>(items: List<T>) -> usize { items.len() }
 
-@fn queue_len<T>(queue: Queue<T>) -> usize { list_len(queue.front) + list_len(queue.back) }
+@fn list_first<T>(items: List<T>) -> Result<T, str> { items.first() }
 
-@fn queue_push<T>(queue: Queue<T>, item: T) {
-    &queue = .{ front = queue.front, back = list_prepend(queue.back, item) };
-}
+@fn list_rest<T>(items: List<T>) -> List<T> { items.rest() }
 
-fn queue_refill<T>(queue: Queue<T>) {
-    ? list_len(queue.front) == 0 && list_len(queue.back) > 0 {
-        &queue = .{ front = list_reverse(queue.back), back = List::Empty };
+@fn list_reverse<T>(items: List<T>) -> List<T> { items.reverse() }
+
+@struct Stack<T> { items: Chain<T> }
+
+impl Stack<T> {
+    @fn new(items: T[]) -> Stack<T> { .{ items = chain_reverse(chain(items)) } }
+
+    @fn push(item: T) {
+        &.items = chain_prepend(chain_snapshot(.items), item);
+    }
+
+    @fn peek() -> Result<T, str> { chain_first(.items) }
+
+    @fn pop() -> Result<T, str> {
+        $item = chain_first(.items);
+        &.items = chain_rest(.items);
+        item
     }
 }
 
-@fn queue_peek<T>(queue: Queue<T>) -> Result<T, str> {
-    queue_refill(queue);
-    list_first(queue.front)
+impl Stack<T>: Sized {
+    @fn len() { chain_len(.items) }
 }
 
-@fn queue_pop<T>(queue: Queue<T>) -> Result<T, str> {
-    queue_refill(queue);
-    $item = list_first(queue.front);
-    &queue = .{ front = list_rest(queue.front), back = queue.back };
-    item
+@fn stack<T>(items: T[]) -> Stack<T> { Stack::new(items) }
+
+@fn stack_len<T>(stack: Stack<T>) -> usize { stack.len() }
+
+@fn stack_push<T>(stack: Stack<T>, item: T) { stack.push(item); }
+
+@fn stack_peek<T>(stack: Stack<T>) -> Result<T, str> { stack.peek() }
+
+@fn stack_pop<T>(stack: Stack<T>) -> Result<T, str> { stack.pop() }
+
+@struct Queue<T> { front: Chain<T>, back: Chain<T> }
+
+impl Queue<T> {
+    @fn new(items: T[]) -> Queue<T> { .{ front = chain(items), back = Chain::Empty } }
+
+    @fn push(item: T) {
+        &.back = chain_prepend(chain_snapshot(.back), item);
+    }
+
+    fn refill() {
+        ? chain_len(.front) == 0 && chain_len(.back) > 0 {
+            &.front = chain_reverse(.back);
+            &.back = Chain::Empty;
+        }
+    }
+
+    @fn peek() -> Result<T, str> {
+        .refill();
+        chain_first(.front)
+    }
+
+    @fn pop() -> Result<T, str> {
+        .refill();
+        $item = chain_first(.front);
+        &.front = chain_rest(.front);
+        item
+    }
 }
+
+impl Queue<T>: Sized {
+    @fn len() { chain_len(.front) + chain_len(.back) }
+}
+
+@fn queue<T>(items: T[]) -> Queue<T> { Queue::new(items) }
+
+@fn queue_len<T>(queue: Queue<T>) -> usize { queue.len() }
+
+@fn queue_push<T>(queue: Queue<T>, item: T) { queue.push(item); }
+
+@fn queue_peek<T>(queue: Queue<T>) -> Result<T, str> { queue.peek() }
+
+@fn queue_pop<T>(queue: Queue<T>) -> Result<T, str> { queue.pop() }
 
 struct Entry<K, V> { key: K, value: V, hash: usize }
-enum Bucket<K, V> { Leaf(List<Entry<K, V>>), Branch(BucketDirectory<K, V>) }
+enum Bucket<K, V> { Leaf(Chain<Entry<K, V>>), Branch(BucketDirectory<K, V>) }
 struct BucketDirectory<K, V> { bitmap: usize, children: Bucket<K, V>[] }
 struct BucketPosition<K, V> { bucket: Bucket<K, V>, depth: usize }
 struct SplitTask<K, V> { bucket: Bucket<K, V>, divisor: usize, depth: usize }
 struct BucketPathStep<K, V> { bucket: Bucket<K, V>, bit: usize, rank: usize }
-struct HashMap<K, V, H> { root: Bucket<K, V>, hash: H, len: usize }
+@struct HashMap<K, V, H> { root: Bucket<K, V>, hash: H, len: usize }
 
-fn empty_map<K, V, H>(entries: List<Entry<K, V>>, hash: H) -> HashMap<K, V, H> {
+fn empty_map<K, V, H>(entries: Chain<Entry<K, V>>, hash: H) -> HashMap<K, V, H> {
     .{ root = Bucket::Leaf(entries), hash = hash, len = 0 }
-}
-
-// The arrays supply the key and value types. The map starts empty.
-// Equal keys must always produce the same hash.
-@fn hash_map<K, V, H>(key_type: K[], value_type: V[], hash: H) -> HashMap<K, V, H> {
-    $entries: List<Entry<K, V>> = List::Empty;
-    empty_map(entries, hash)
 }
 
 // Only the low 16 bits are used. An occupied slot's packed index is
@@ -143,14 +203,11 @@ fn bitmap_rank(prefix: usize) -> usize {
 // The scratch array is local. Ordinary slot writes rebind it to the actual
 // child cells, and the dense slice retains exactly the occupied prefix.
 fn child_scratch<K, V>(seed: Bucket<K, V>) -> Bucket<K, V>[16] {
-    [
-        seed, seed, seed, seed, seed, seed, seed, seed,
-        seed, seed, seed, seed, seed, seed, seed, seed,
-    ]
+    [seed; 16]
 }
 
 fn insert_child<K, V>(bucket: Bucket<K, V>, directory: BucketDirectory<K, V>, bit: usize, rank: usize) -> Bucket<K, V> {
-    $entries: List<Entry<K, V>> = List::Empty;
+    $entries: Chain<Entry<K, V>> = Chain::Empty;
     $child: Bucket<K, V> = Bucket::Leaf(entries);
     $children = directory.children;
     $scratch = child_scratch(child);
@@ -194,15 +251,15 @@ fn hash_bucket<K, V>(bucket: Bucket<K, V>, hash: usize, insert: bool) -> Result<
     }
 }
 
-fn bucket_entries<K, V>(bucket: Bucket<K, V>) -> List<Entry<K, V>> {
-    bucket => { Bucket::Leaf(entries) => entries, Bucket::Branch(_) => List::Empty }
+fn bucket_entries<K, V>(bucket: Bucket<K, V>) -> Chain<Entry<K, V>> {
+    bucket => { Bucket::Leaf(entries) => entries, Bucket::Branch(_) => Chain::Empty }
 }
 
-fn hashes_differ<K, V>(entries: List<Entry<K, V>>, hash: usize) -> bool {
+fn hashes_differ<K, V>(entries: Chain<Entry<K, V>>, hash: usize) -> bool {
     * {
         entries => {
-            List::Empty => { return false; },
-            List::Link(node) => {
+            Chain::Empty => { return false; },
+            Chain::Link(node) => {
                 ? node.item.hash != hash { return true; }
                 entries = node.tail;
             },
@@ -210,19 +267,19 @@ fn hashes_differ<K, V>(entries: List<Entry<K, V>>, hash: usize) -> bool {
     }
 }
 
-fn partition_bucket<K, V>(entries: List<Entry<K, V>>, divisor: usize) -> BucketDirectory<K, V> {
-    $empty: List<Entry<K, V>> = List::Empty;
+fn partition_bucket<K, V>(entries: Chain<Entry<K, V>>, divisor: usize) -> BucketDirectory<K, V> {
+    $empty: Chain<Entry<K, V>> = Chain::Empty;
     $seed: Bucket<K, V> = Bucket::Leaf(empty);
     $scratch = child_scratch(seed);
     $bitmap = 0usize;
     * {
         entries => {
-            List::Empty => { break; },
-            List::Link(node) => {
+            Chain::Empty => { break; },
+            Chain::Link(node) => {
                 $slot = (node.item.hash / divisor) % 16;
                 $child_entries = bucket_entries(scratch[slot]);
-                ? list_len(child_entries) == 0 { bitmap += slot_bit(slot); }
-                scratch[slot] = Bucket::Leaf(list_prepend(child_entries, node.item));
+                ? chain_len(child_entries) == 0 { bitmap += slot_bit(slot); }
+                scratch[slot] = Bucket::Leaf(chain_prepend(child_entries, node.item));
                 entries = node.tail;
             },
         };
@@ -243,13 +300,13 @@ fn partition_bucket<K, V>(entries: List<Entry<K, V>>, divisor: usize) -> BucketD
 }
 
 fn split_bucket<K, V>(bucket: Bucket<K, V>, divisor: usize, depth: usize) {
-    $tasks: List<SplitTask<K, V>> = List::Empty;
+    $tasks: Chain<SplitTask<K, V>> = Chain::Empty;
     $first: SplitTask<K, V> = .{ bucket = bucket, divisor = divisor, depth = depth };
-    tasks = list_prepend(tasks, first);
+    tasks = chain_prepend(tasks, first);
     * {
         tasks => {
-            List::Empty => { return; },
-            List::Link(node) => {
+            Chain::Empty => { return; },
+            Chain::Link(node) => {
                 tasks = node.tail;
                 $task = node.item;
                 $directory = partition_bucket(bucket_entries(task.bucket), task.divisor);
@@ -258,13 +315,13 @@ fn split_bucket<K, V>(bucket: Bucket<K, V>, divisor: usize, depth: usize) {
                     * $child:directory.children {
                         $entries = bucket_entries(child);
                         entries => {
-                            List::Empty => {},
-                            List::Link(head) => {
+                            Chain::Empty => {},
+                            Chain::Link(head) => {
                                 ? head.len > 8 && hashes_differ(entries, head.item.hash) {
                                     $next: SplitTask<K, V> = .{
                                         bucket = child, divisor = task.divisor * 16, depth = task.depth + 1,
                                     };
-                                    tasks = list_prepend(tasks, next);
+                                    tasks = chain_prepend(tasks, next);
                                 }
                             },
                         };
@@ -277,41 +334,20 @@ fn split_bucket<K, V>(bucket: Bucket<K, V>, divisor: usize, depth: usize) {
 
 fn entry_matches<K, V>(entry: Entry<K, V>, key: K) -> bool { entry.key == key }
 
-@fn hash_map_len<K, V, H>(table: HashMap<K, V, H>) -> usize { table.len + 0 }
-
-@fn hash_map_get<K, V, H>(table: HashMap<K, V, H>, key: K) -> Result<V, str> {
-    $hash: usize = table.hash(key);
-    $position = hash_bucket(table.root, hash, false) => {
-        Result::Ok(found) => found,
-        Result::Err(_) => { return Result::Err("missing key"); },
-    };
-    $entries = bucket_entries(position.bucket);
-    * list_len(entries) > 0 {
-        entries => {
-            List::Empty => {},
-            List::Link(node) => {
-                ? entry_matches(node.item, key) { return Result::Ok(node.item.value); }
-                entries = node.tail;
-            },
-        };
-    }
-    Result::Err("missing key")
-}
-
 fn remove_entry<K, V>(bucket: Bucket<K, V>, key: K) -> bool {
     $entries = bucket_entries(bucket);
-    $prefix: List<Entry<K, V>> = List::Empty;
-    * list_len(entries) > 0 {
+    $prefix: Chain<Entry<K, V>> = Chain::Empty;
+    * chain_len(entries) > 0 {
         entries => {
-            List::Empty => {},
-            List::Link(node) => {
+            Chain::Empty => {},
+            Chain::Link(node) => {
                 ? entry_matches(node.item, key) {
                     $tail = node.tail;
-                    * list_len(prefix) > 0 {
+                    * chain_len(prefix) > 0 {
                         prefix => {
-                            List::Empty => {},
-                            List::Link(previous) => {
-                                tail = list_prepend(tail, previous.item);
+                            Chain::Empty => {},
+                            Chain::Link(previous) => {
+                                tail = chain_prepend(tail, previous.item);
                                 prefix = previous.tail;
                             },
                         };
@@ -319,37 +355,12 @@ fn remove_entry<K, V>(bucket: Bucket<K, V>, key: K) -> bool {
                     &bucket = Bucket::Leaf(tail);
                     return true;
                 }
-                prefix = list_prepend(prefix, node.item);
+                prefix = chain_prepend(prefix, node.item);
                 entries = node.tail;
             },
         };
     }
     false
-}
-
-// Returns true when the key was absent and false when its value was replaced.
-@fn hash_map_put<K, V, H>(table: HashMap<K, V, H>, key: K, value: V) -> bool {
-    $hash: usize = table.hash(key) + 0;
-    $position = hash_bucket(table.root, hash, true) => {
-        Result::Ok(found) => found,
-        Result::Err(_) => { return false; },
-    };
-    $bucket = position.bucket;
-    $replaced = remove_entry(bucket, key);
-    $entry: Entry<K, V> = .{ key = mem::clone(key), value = value, hash = hash };
-    $previous = bucket_entries(bucket);
-    $entries = list_prepend(previous, entry);
-    ? !replaced && position.depth < 16 && list_len(previous) >= 8 && hashes_differ(previous, hash) {
-        $depth = position.depth + 0;
-        $divisor = 1usize;
-        * depth > 0 { divisor *= 16; depth -= 1; }
-        &bucket = Bucket::Leaf(entries);
-        split_bucket(bucket, divisor, position.depth);
-    } ! {
-        &bucket = Bucket::Leaf(entries);
-    }
-    ? !replaced { &table.len += 1; }
-    replaced == false
 }
 
 fn prune_child<K, V>(step: BucketPathStep<K, V>) -> bool {
@@ -358,7 +369,7 @@ fn prune_child<K, V>(step: BucketPathStep<K, V>) -> bool {
         Bucket::Branch(directory) => {
             $children = directory.children;
             ? children.len() == 1 {
-                $entries: List<Entry<K, V>> = List::Empty;
+                $entries: Chain<Entry<K, V>> = Chain::Empty;
                 &step.bucket = Bucket::Leaf(entries);
                 return true;
             }
@@ -379,7 +390,7 @@ fn prune_child<K, V>(step: BucketPathStep<K, V>) -> bool {
 }
 
 fn remove_bucket_entry<K, V>(bucket: Bucket<K, V>, hash: usize, key: K) -> bool {
-    $path: List<BucketPathStep<K, V>> = List::Empty;
+    $path: Chain<BucketPathStep<K, V>> = Chain::Empty;
     * {
         bucket => {
             Bucket::Leaf(_) => { break; },
@@ -389,18 +400,18 @@ fn remove_bucket_entry<K, V>(bucket: Bucket<K, V>, hash: usize, key: K) -> bool 
                 ? (bitmap / bit) % 2 == 0 { return false; }
                 $rank = bitmap_rank(bitmap % bit);
                 $step: BucketPathStep<K, V> = .{ bucket = bucket, bit = bit, rank = rank };
-                path = list_prepend(path, step);
+                path = chain_prepend(path, step);
                 bucket = directory.children[rank];
                 hash /= 16;
             },
         };
     }
     ? !remove_entry(bucket, key) { return false; }
-    ? list_len(bucket_entries(bucket)) == 0 {
+    ? chain_len(bucket_entries(bucket)) == 0 {
         * {
             path => {
-                List::Empty => { break; },
-                List::Link(node) => {
+                Chain::Empty => { break; },
+                Chain::Link(node) => {
                     ? !prune_child(node.item) { break; }
                     path = node.tail;
                 },
@@ -410,31 +421,117 @@ fn remove_bucket_entry<K, V>(bucket: Bucket<K, V>, hash: usize, key: K) -> bool 
     true
 }
 
-@fn hash_map_remove<K, V, H>(table: HashMap<K, V, H>, key: K) -> bool {
-    $hash: usize = table.hash(key);
-    ? remove_bucket_entry(table.root, hash, key) {
-        &table.len -= 1;
-        return true;
+impl HashMap<K, V, H> {
+    // The arrays supply the key and value types. The map starts empty.
+    // Equal keys must always produce the same hash.
+    @fn new(key_type: K[], value_type: V[], hash: H) -> HashMap<K, V, H> {
+        $entries: Chain<Entry<K, V>> = Chain::Empty;
+        empty_map(entries, hash)
     }
-    false
+
+    @fn get(key: K) -> Result<V, str> {
+        $hash_key = .hash;
+        $hash: usize = hash_key(key);
+        $position = hash_bucket(.root, hash, false) => {
+            Result::Ok(found) => found,
+            Result::Err(_) => { return Result::Err("missing key"); },
+        };
+        $entries = bucket_entries(position.bucket);
+        * chain_len(entries) > 0 {
+            entries => {
+                Chain::Empty => {},
+                Chain::Link(node) => {
+                    ? entry_matches(node.item, key) { return Result::Ok(node.item.value); }
+                    entries = node.tail;
+                },
+            };
+        }
+        Result::Err("missing key")
+    }
+
+    // Returns true when the key was absent and false when its value was replaced.
+    @fn put(key: K, value: V) -> bool {
+        $hash_key = .hash;
+        $hash: usize = hash_key(key) + 0;
+        $position = hash_bucket(.root, hash, true) => {
+            Result::Ok(found) => found,
+            Result::Err(_) => { return false; },
+        };
+        $bucket = position.bucket;
+        $replaced = remove_entry(bucket, key);
+        $entry: Entry<K, V> = .{ key = mem::clone(key), value = value, hash = hash };
+        $previous = bucket_entries(bucket);
+        $entries = chain_prepend(previous, entry);
+        ? !replaced && position.depth < 16 && chain_len(previous) >= 8 && hashes_differ(previous, hash) {
+            $depth = position.depth + 0;
+            $divisor = 1usize;
+            * depth > 0 { divisor *= 16; depth -= 1; }
+            &bucket = Bucket::Leaf(entries);
+            split_bucket(bucket, divisor, position.depth);
+        } ! {
+            &bucket = Bucket::Leaf(entries);
+        }
+        ? !replaced { &.len += 1; }
+        replaced == false
+    }
+
+    @fn remove(key: K) -> bool {
+        $hash_key = .hash;
+        $hash: usize = hash_key(key);
+        ? remove_bucket_entry(.root, hash, key) {
+            &.len -= 1;
+            return true;
+        }
+        false
+    }
 }
 
-struct Set<K, H> { table: HashMap<K, bool, H> }
-
-// Equal items must always produce the same hash.
-@fn set<K, H>(items: K[], hash: H) -> Set<K, H> {
-    $entries: List<Entry<K, bool>> = List::Empty;
-    $table = empty_map(entries, hash);
-    * $item:items { hash_map_put(table, item, true); }
-    .{ table = table }
+impl HashMap<K, V, H>: Sized {
+    @fn len() { .len + 0 }
 }
 
-@fn set_len<K, H>(set: Set<K, H>) -> usize { hash_map_len(set.table) }
-
-@fn set_contains<K, H>(set: Set<K, H>, item: K) -> bool {
-    hash_map_get(set.table, item) => { Result::Ok(found) => found, Result::Err(_) => false }
+@fn hash_map<K, V, H>(key_type: K[], value_type: V[], hash: H) -> HashMap<K, V, H> {
+    HashMap::new(key_type, value_type, hash)
 }
 
-@fn set_insert<K, H>(set: Set<K, H>, item: K) -> bool { hash_map_put(set.table, item, true) }
+@fn hash_map_len<K, V, H>(table: HashMap<K, V, H>) -> usize { table.len() }
 
-@fn set_remove<K, H>(set: Set<K, H>, item: K) -> bool { hash_map_remove(set.table, item) }
+@fn hash_map_get<K, V, H>(table: HashMap<K, V, H>, key: K) -> Result<V, str> { table.get(key) }
+
+@fn hash_map_put<K, V, H>(table: HashMap<K, V, H>, key: K, value: V) -> bool { table.put(key, value) }
+
+@fn hash_map_remove<K, V, H>(table: HashMap<K, V, H>, key: K) -> bool { table.remove(key) }
+
+@struct Set<K, H> { table: HashMap<K, bool, H> }
+
+impl Set<K, H> {
+    // Equal items must always produce the same hash.
+    @fn new(items: K[], hash: H) -> Set<K, H> {
+        $entries: Chain<Entry<K, bool>> = Chain::Empty;
+        $table = empty_map(entries, hash);
+        * $item:items { table.put(item, true); }
+        .{ table = table }
+    }
+
+    @fn contains(item: K) -> bool {
+        .table.get(item) => { Result::Ok(found) => found, Result::Err(_) => false }
+    }
+
+    @fn insert(item: K) -> bool { .table.put(item, true) }
+
+    @fn remove(item: K) -> bool { .table.remove(item) }
+}
+
+impl Set<K, H>: Sized {
+    @fn len() { .table.len() }
+}
+
+@fn set<K, H>(items: K[], hash: H) -> Set<K, H> { Set::new(items, hash) }
+
+@fn set_len<K, H>(set: Set<K, H>) -> usize { set.len() }
+
+@fn set_contains<K, H>(set: Set<K, H>, item: K) -> bool { set.contains(item) }
+
+@fn set_insert<K, H>(set: Set<K, H>, item: K) -> bool { set.insert(item) }
+
+@fn set_remove<K, H>(set: Set<K, H>, item: K) -> bool { set.remove(item) }

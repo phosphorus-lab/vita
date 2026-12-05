@@ -29,6 +29,7 @@ impl EnumDefinitions {
                 name,
                 generics,
                 variants,
+                ..
             } = item
             else {
                 continue;

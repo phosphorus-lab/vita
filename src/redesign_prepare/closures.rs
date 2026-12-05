@@ -96,6 +96,7 @@ impl Visit for Lift {
                     args: vec![],
                 };
                 self.items.push(Item::Struct {
+                    public: false,
                     name,
                     generics: vec![],
                     fields: vec![],
@@ -237,8 +238,9 @@ pub(super) fn lower(p: &mut Program) -> Result<(), Diagnostic> {
                 ..
             } => {
                 lift.in_impl = true;
-                lift.module = path.first().and_then(|p| super::module_of(p));
+                let target_module = path.first().and_then(|p| super::module_of(p));
                 for f in methods {
+                    lift.module = target_module.or_else(|| super::module_of(&f.name));
                     lift.function(f)?;
                 }
             }
