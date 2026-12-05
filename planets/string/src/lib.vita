@@ -1,0 +1,76 @@
+#stdlib::host;
+#stdlib::process;
+
+fn offset(value: str) -> usize {
+    usize::parse(value) => {
+        Result::Ok(position) => position,
+        Result::Err(_) => {
+            process::error("invalid host text offset");
+            process::exit(1);
+            0
+        },
+    }
+}
+
+@fn before(text: str, sep: str) -> str {
+    $length = sep.byte_len();
+    host::text("before", str::format("{length}\0{sep}{text}"))
+}
+
+@fn after(text: str, sep: str) -> str {
+    $length = sep.byte_len();
+    host::text("after", str::format("{length}\0{sep}{text}"))
+}
+
+@fn starts(text: str, prefix: str) -> bool {
+    $length = prefix.byte_len();
+    host::text("starts", str::format("{length}\0{prefix}{text}")) == "1"
+}
+
+@fn ends(text: str, suffix: str) -> bool {
+    $length = suffix.byte_len();
+    host::text("ends", str::format("{length}\0{suffix}{text}")) == "1"
+}
+
+@fn slice(text: str, from: usize, to: usize) -> str {
+    host::text("slice", str::format("{from}\0{to}\0{text}"))
+}
+
+@fn find_ascii(text: str, from: usize, bytes: str) -> usize {
+    $length = bytes.byte_len();
+    offset(host::text("find_ascii", str::format("{from}\0{length}\0{bytes}{text}")))
+}
+
+@fn find_control(text: str, from: usize) -> usize {
+    offset(host::text("find_ascii_control", str::format("{from}\0{text}")))
+}
+
+@fn ascii_byte(value: usize) -> str {
+    host::text("ascii_byte", str::format("{value}"))
+}
+
+// Remove one matching prefix or return the original text.
+@fn strip_prefix(text: str, prefix: str) -> str {
+    ? !starts(text, prefix) { return text; }
+    slice(text, prefix.byte_len(), text.byte_len())
+}
+
+// Remove one matching suffix or return the original text.
+@fn strip_suffix(text: str, suffix: str) -> str {
+    ? !ends(text, suffix) { return text; }
+    slice(text, 0, text.byte_len() - suffix.byte_len())
+}
+
+// Replace nonoverlapping occurrences. An empty pattern leaves the text unchanged.
+@fn replace(text: str, pattern: str, replacement: str) -> str {
+    ? pattern == "" { return text; }
+
+    $remaining = text;
+    $result = "";
+    * remaining.contains(pattern) {
+        $prefix = before(remaining, pattern);
+        result = str::format("{result}{prefix}{replacement}");
+        remaining = after(remaining, pattern);
+    }
+    str::format("{result}{remaining}")
+}

@@ -1,0 +1,9 @@
+// Euclid's algorithm. The gcd of two zeroes is zero.
+@fn gcd(a: u64, b: u64) -> u64 {
+    * b != 0 {
+        $remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
+}
