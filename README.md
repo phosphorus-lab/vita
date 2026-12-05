@@ -312,7 +312,7 @@ fn fact(n: i32) {
 fact(6)  // 720
 ```
 
-Hosted native calls use the process stack. The interpreter reports a resource-limit diagnostic when it runs low on host stack or fuel. The maximum depth depends on the stack size and the work retained by each caller.
+The redesign compiler checks expression nesting separately in each function and checks the available host stack while lowering calls. Hosted native calls use the process stack. The interpreter reports a resource-limit diagnostic when it runs low on host stack or fuel. The maximum depth depends on the stack size and the work retained by each caller.
 
 ## Proved bounds-check elimination (`loop-bounds/v1`)
 

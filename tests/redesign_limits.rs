@@ -4,6 +4,21 @@ use redesign_support::assert_output;
 use std::fmt::Write;
 
 #[test]
+fn expression_nesting_budget_is_local_to_each_function() {
+    let mut program = String::from("fn level0(x: i32) -> i32 { x }\n");
+    for i in 1..=8 {
+        writeln!(
+            &mut program,
+            "fn level{i}(x: i32) -> i32 {{ 1 + (1 + (1 + level{}(x))) }}",
+            i - 1
+        )
+        .unwrap();
+    }
+    program.push_str("print(level8(0));");
+    assert_output(&program, "24\n");
+}
+
+#[test]
 fn diagnoses_deep_call_chains_even_when_callees_were_already_checked() {
     let declarations = (0..40)
         .rev()

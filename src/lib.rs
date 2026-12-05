@@ -14,6 +14,7 @@ pub mod redesign;
 mod redesign_prepare;
 pub mod scalar_locals;
 pub mod specialize;
+mod stack_budget;
 pub mod successor;
 pub use vita_foundation::compile;
 

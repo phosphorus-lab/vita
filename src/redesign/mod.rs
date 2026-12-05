@@ -133,7 +133,7 @@ fn lower_inner(
         active_calls: Vec::new(),
         return_probe: None,
         workers: Vec::new(),
-        lowering_depth: 0,
+        stack: crate::stack_budget::StackBudget::current(),
         entry,
         locations: SourceLocations::from(source),
         hovers: hovers.map(|collector| (source, collector)),
@@ -211,7 +211,7 @@ struct Compiler<'a> {
     active_calls: Vec<usize>,
     return_probe: Option<returns::Probe>,
     workers: Vec<(usize, Span)>,
-    lowering_depth: usize,
+    stack: crate::stack_budget::StackBudget,
     entry: usize,
     locations: SourceLocations,
     hovers: Option<(&'a str, &'a mut hover::Collector)>,
@@ -420,6 +420,7 @@ enum Tail {
 }
 
 struct Checker<'a, 'b> {
+    lowering_depth: usize,
     compiler: &'a mut Compiler<'b>,
     module: Option<usize>,
     locals: Vec<ir::Local>,
@@ -439,6 +440,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         generics: HashMap<String, Type>,
     ) -> Self {
         Self {
+            lowering_depth: 0,
             compiler,
             module: None,
             locals: Vec::new(),
@@ -584,15 +586,15 @@ impl<'a, 'b> Checker<'a, 'b> {
         span: Span,
         lower: impl FnOnce(&mut Self) -> Result<T, Diagnostic>,
     ) -> Result<T, Diagnostic> {
-        if self.compiler.lowering_depth >= MAX_LOWERING_DEPTH {
+        if self.lowering_depth >= MAX_LOWERING_DEPTH || self.compiler.stack.exhausted() {
             return Err(Diagnostic::new(
                 span,
                 "lowering depth exceeds the compiler limit",
             ));
         }
-        self.compiler.lowering_depth += 1;
+        self.lowering_depth += 1;
         let result = lower(self);
-        self.compiler.lowering_depth -= 1;
+        self.lowering_depth -= 1;
         result
     }
 

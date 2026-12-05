@@ -3,6 +3,7 @@ use crate::ir::{
     Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Program,
     ReceiverCallee, Scalar, Statement, Type,
 };
+use crate::stack_budget::StackBudget;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
@@ -380,37 +381,9 @@ struct Interpreter<'program, 'io> {
     last_span: Span,
 }
 
-// The evaluator uses host frames for expressions as well as Vita function calls.
-// Leave room to report the error and unwind live bindings on the current thread.
-struct StackBudget {
-    origin: usize,
-    available: usize,
-}
-
 impl StackBudget {
-    fn current() -> Self {
-        let marker = 0u8;
-        let origin = std::ptr::from_ref(&marker).addr();
-        let available = 768 * 1024;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-        let available = {
-            unsafe extern "C" {
-                fn vita_stack_base() -> usize;
-            }
-            // The host shim takes no arguments and returns an address or zero.
-            let base = unsafe { vita_stack_base() };
-            if base != 0 && base < origin {
-                (origin - base).saturating_sub(128 * 1024)
-            } else {
-                available
-            }
-        };
-        Self { origin, available }
-    }
-
     fn check(&self, span: Span) -> Result<(), RuntimeError> {
-        let marker = 0u8;
-        if self.origin.abs_diff(std::ptr::from_ref(&marker).addr()) >= self.available {
+        if self.exhausted() {
             return Err(RuntimeError::StackExhausted(span));
         }
         Ok(())
