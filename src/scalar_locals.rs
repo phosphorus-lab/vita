@@ -1,14 +1,16 @@
 //! Verified promotion of nonescaping, unshared redesign scalar bindings.
 //!
-//! Every permitted reference operation preserves the current scalar value. Cell
-//! identity cannot be observed without a shared update or escape, so a binding
-//! and its aliases can independently copy that value and ordinary writes still
-//! change only the selected binding. Checked operations and control flow remain
-//! in their original evaluation order.
-use crate::ir::{Block, Expression, ExpressionKind, Function, Program, Statement, Type};
+//! Promote only cells created from raw values or acquired from other promoted
+//! bindings. Every read of such a binding must consume a raw value, copy it to
+//! another promoted binding, or release it. Identity and shared mutation remain
+//! observable for cells outside this proof.
+use crate::ir::{
+    Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Program, Statement,
+    Type,
+};
 use std::fmt;
 
-pub const RULE: &str = "scalar-locals/v1";
+pub const RULE: &str = "scalar-locals/v2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
@@ -26,20 +28,40 @@ impl fmt::Display for Certificate {
     }
 }
 
-/// Propose all managed scalar locals of the entry function. This makes no
-/// assumptions about the body's uses or effects.
+/// Start with every eligible local and discard candidates that the rewrite
+/// cannot represent by value. Removing a candidate may expose further aliases.
 pub fn propose(program: &Program) -> Option<Certificate> {
     let function = program.functions.get(program.entry)?;
-    let locals: Vec<_> = function
-        .locals
-        .iter()
-        .enumerate()
-        .filter_map(|(index, local)| matches!(local.ty, Type::Cell(_)).then_some(index))
-        .collect();
-    (!locals.is_empty()).then_some(Certificate {
+    if !function.parameters.is_empty()
+        || function.receiver
+        || !matches!(function.result, Type::Unit | Type::Scalar(_))
+    {
+        return None;
+    }
+    let mut certificate = Certificate {
         function: program.entry,
-        locals,
-    })
+        locals: function
+            .locals
+            .iter()
+            .enumerate()
+            .filter_map(|(index, local)| eligible(local).then_some(index))
+            .collect(),
+    };
+    while !certificate.locals.is_empty() {
+        match rewrite(function, &certificate.locals) {
+            Ok(_) => return Some(certificate),
+            Err(Rejected::Local(local)) => {
+                let position = certificate.locals.binary_search(&local).ok()?;
+                certificate.locals.remove(position);
+            }
+            Err(Rejected::Borrowed) => return None,
+        }
+    }
+    None
+}
+
+fn eligible(local: &crate::ir::Local) -> bool {
+    local.drop.is_none() && matches!(local.ty, Type::Cell(scalar) if !scalar.managed_bytes())
 }
 
 /// Replay the checked rewrite against the original program. A profile, the
@@ -61,80 +83,140 @@ pub fn optimize(program: &Program) -> (Program, Vec<Certificate>) {
 }
 
 fn verified_function(program: &Program, certificate: &Certificate) -> Option<Function> {
-    if certificate.function != program.entry || certificate.locals.is_empty() {
+    if certificate.function != program.entry
+        || certificate.locals.is_empty()
+        || !certificate.locals.windows(2).all(|pair| pair[0] < pair[1])
+    {
         return None;
     }
     let function = program.functions.get(certificate.function)?;
     if !function.parameters.is_empty()
         || function.receiver
         || !matches!(function.result, Type::Unit | Type::Scalar(_))
-        || by_value(&function.result).is_none()
+        || certificate
+            .locals
+            .iter()
+            .any(|&local| !function.locals.get(local).is_some_and(eligible))
     {
         return None;
     }
-    let mut claimed = certificate.locals.iter().copied();
-    let mut original = function.clone();
-    for (index, local) in original.locals.iter_mut().enumerate() {
-        if local.drop.is_some() || local.ty == Type::Unit {
-            return None;
-        }
-        if matches!(local.ty, Type::Cell(_)) && claimed.next() != Some(index) {
-            return None;
-        }
-        local.ty = by_value(&local.ty)?;
-    }
-    if claimed.next().is_some() {
-        return None;
-    }
-    Rewriter { function }.block(&mut original.body)?;
-    Some(original)
+    rewrite(function, &certificate.locals).ok()
 }
 
-fn by_value(ty: &Type) -> Option<Type> {
-    match ty {
-        Type::Scalar(scalar) | Type::Cell(scalar) if !scalar.managed_bytes() => {
-            Some(Type::Scalar(*scalar))
+fn rewrite(function: &Function, locals: &[usize]) -> Result<Function, Rejected> {
+    let mut result = function.clone();
+    let mut promoted = vec![false; result.locals.len()];
+    for &local in locals {
+        let Type::Cell(scalar) = result.locals[local].ty else {
+            unreachable!("validated promoted local type");
+        };
+        result.locals[local].ty = Type::Scalar(scalar);
+        promoted[local] = true;
+    }
+    Rewriter { promoted }.block(&mut result.body)?;
+    Ok(result)
+}
+
+enum Rejected {
+    Local(usize),
+    Borrowed,
+}
+
+struct Rewriter {
+    promoted: Vec<bool>,
+}
+
+impl Rewriter {
+    fn is_promoted(&self, local: usize) -> bool {
+        self.promoted[local]
+    }
+
+    fn require_unpromoted(&self, local: usize) -> Result<(), Rejected> {
+        if self.is_promoted(local) {
+            return Err(Rejected::Local(local));
         }
-        Type::Unit => Some(Type::Unit),
-        _ => None,
-    }
-}
-
-struct Rewriter<'a> {
-    function: &'a Function,
-}
-
-impl Rewriter<'_> {
-    fn cell(&self, local: usize) -> bool {
-        self.function
-            .locals
-            .get(local)
-            .is_some_and(|local| matches!(local.ty, Type::Cell(_)))
+        Ok(())
     }
 
-    fn block(&self, block: &mut Block) -> Option<()> {
+    fn block(&self, block: &mut Block) -> Result<(), Rejected> {
         let original = std::mem::take(&mut block.statements);
         block.statements.reserve(original.len());
         for mut statement in original {
             match &mut statement {
-                Statement::ReleaseCell(local) if self.cell(*local) => continue,
+                Statement::ReleaseCell(local) if self.is_promoted(*local) => continue,
+                Statement::ReleaseCell(_) => {}
+                Statement::Drop(local) => self.require_unpromoted(*local)?,
+                Statement::Initialize { local, value } | Statement::Assign { local, value } => {
+                    if self.is_promoted(*local) {
+                        self.value_cell(value).map_err(|error| match error {
+                            Rejected::Borrowed => Rejected::Local(*local),
+                            other => other,
+                        })?;
+                    } else {
+                        self.expression(value)?;
+                    }
+                }
                 Statement::CellUpdate {
                     local,
                     value,
-                    shared: false,
-                } if self.cell(*local) => {
+                    shared,
+                } => {
+                    if *shared {
+                        self.require_unpromoted(*local)?;
+                    }
                     self.expression(value)?;
-                    statement = Statement::Assign {
-                        local: *local,
-                        value: value.clone(),
-                    };
+                    if self.is_promoted(*local) {
+                        statement = Statement::Assign {
+                            local: *local,
+                            value: value.clone(),
+                        };
+                    }
                 }
-                Statement::Initialize { value, .. }
-                | Statement::Assign { value, .. }
-                | Statement::Evaluate(value)
-                | Statement::Print { value, .. } => self.expression(value)?,
-                Statement::Return(value) if !matches!(value.ty, Type::Cell(_)) => {
+                Statement::CellArrayUpdate {
+                    local,
+                    index,
+                    value,
+                    ..
+                } => {
+                    self.require_unpromoted(*local)?;
+                    self.expression(index)?;
                     self.expression(value)?;
+                }
+                Statement::CellPathRebind {
+                    local, path, value, ..
+                }
+                | Statement::CellPathUpdate {
+                    local, path, value, ..
+                } => {
+                    self.require_unpromoted(*local)?;
+                    self.path(path)?;
+                    self.expression(value)?;
+                }
+                Statement::SetField { local, value, .. } => {
+                    self.require_unpromoted(*local)?;
+                    self.expression(value)?;
+                }
+                Statement::Store {
+                    slice,
+                    index,
+                    value,
+                    ..
+                } => {
+                    self.expression(slice)?;
+                    self.expression(index)?;
+                    self.expression(value)?;
+                }
+                Statement::Evaluate(value)
+                | Statement::Print { value, .. }
+                | Statement::Return(value) => self.expression(value)?,
+                Statement::Match { value, arms } => {
+                    self.expression(value)?;
+                    for arm in arms {
+                        for &local in arm.bindings.iter().flatten() {
+                            self.require_unpromoted(local)?;
+                        }
+                        self.block(&mut arm.body)?;
+                    }
                 }
                 Statement::If {
                     condition,
@@ -146,8 +228,13 @@ impl Rewriter<'_> {
                     self.block(else_block)?;
                 }
                 Statement::For {
-                    start, end, body, ..
+                    index,
+                    start,
+                    end,
+                    body,
+                    ..
                 } => {
+                    self.require_unpromoted(*index)?;
                     self.expression(start)?;
                     self.expression(end)?;
                     self.block(body)?;
@@ -160,40 +247,184 @@ impl Rewriter<'_> {
                 }
                 Statement::Loop { body, .. } | Statement::Block(body) => self.block(body)?,
                 Statement::Break | Statement::Continue => {}
-                // Calls, shared updates, memory projections, and all other
-                // unmodeled effects invalidate this scalar-only proof.
-                _ => return None,
             }
             block.statements.push(statement);
         }
-        Some(())
+        Ok(())
     }
 
-    fn expression(&self, expression: &mut Expression) -> Option<()> {
-        let scalar = by_value(&expression.ty)?;
-        match &mut expression.kind {
-            ExpressionKind::Integer(_)
-            | ExpressionKind::Boolean(_)
-            | ExpressionKind::Unit
-            | ExpressionKind::Local(_)
-            | ExpressionKind::IncrementProven(_) => {}
-            ExpressionKind::CheckedNegate(value) | ExpressionKind::Not(value) => {
-                self.expression(value)?;
+    fn path(&self, path: &mut [CellProjection]) -> Result<(), Rejected> {
+        for projection in path {
+            match projection {
+                CellProjection::Field(_) => {}
+                CellProjection::Index(index) => self.expression(index)?,
             }
-            ExpressionKind::CellNew(value)
-            | ExpressionKind::CellRead(value)
-            | ExpressionKind::CellAccess {
-                cell: value,
+        }
+        Ok(())
+    }
+
+    /// Convert a cell-producing expression to a raw value only when its
+    /// result can never alias nonpromoted storage, even across branches.
+    fn value_cell(&self, expression: &mut Expression) -> Result<(), Rejected> {
+        let Type::Cell(scalar) = expression.ty else {
+            return Err(Rejected::Borrowed);
+        };
+        match &mut expression.kind {
+            ExpressionKind::Local(local) if self.is_promoted(*local) => {}
+            ExpressionKind::CellNew(value) => {
+                self.expression(value)?;
+                *expression = (**value).clone();
+                return Ok(());
+            }
+            ExpressionKind::CellAccess {
+                cell,
                 shared: false,
             } => {
-                self.expression(value)?;
+                self.value_cell(cell)?;
+                *expression = (**cell).clone();
+                return Ok(());
             }
-            ExpressionKind::ReleaseCells { value, locals }
-                if locals.iter().all(|&local| self.cell(local)) =>
-            {
-                self.expression(value)?;
+            ExpressionKind::ReleaseCells { value, locals } => {
+                self.value_cell(value)?;
+                locals.retain(|&local| !self.is_promoted(local));
+                if locals.is_empty() {
+                    *expression = (**value).clone();
+                    return Ok(());
+                }
+            }
+            ExpressionKind::BlockValue { block, value } => {
+                self.block(block)?;
+                self.value_cell(value)?;
             }
             ExpressionKind::IfValue {
+                condition,
+                then_block,
+                then_value,
+                else_block,
+                else_value,
+            } => {
+                self.expression(condition)?;
+                self.block(then_block)?;
+                self.value_cell(then_value)?;
+                self.block(else_block)?;
+                self.value_cell(else_value)?;
+            }
+            _ => return Err(Rejected::Borrowed),
+        }
+        expression.ty = Type::Scalar(scalar);
+        Ok(())
+    }
+
+    fn expression(&self, expression: &mut Expression) -> Result<(), Rejected> {
+        use ExpressionKind::*;
+        match &mut expression.kind {
+            Integer(_) | Text(_) | ReadInput { .. } | Boolean(_) | Unit | ThreadCount => {}
+            Local(local)
+            | Move(local)
+            | SharedSlice(local)
+            | MutableSlice(local)
+            | IncrementProven(local) => self.require_unpromoted(*local)?,
+            CellRead(cell) => {
+                if let Type::Scalar(scalar) = expression.ty
+                    && !scalar.managed_bytes()
+                {
+                    let mut raw = (**cell).clone();
+                    if self.value_cell(&mut raw).is_ok() {
+                        *expression = raw;
+                        return Ok(());
+                    }
+                }
+                self.expression(cell)?;
+            }
+            ReleaseCells { value, locals } => {
+                self.expression(value)?;
+                locals.retain(|&local| !self.is_promoted(local));
+                if locals.is_empty() {
+                    *expression = (**value).clone();
+                }
+            }
+            Try(value, locals) => {
+                self.expression(value)?;
+                for &local in locals.iter() {
+                    self.require_unpromoted(local)?;
+                }
+            }
+            CellNew(value)
+            | CellAccess { cell: value, .. }
+            | CTextCall { value, .. }
+            | UnwrapResult(value)
+            | CellArrayLength(value)
+            | Length(value)
+            | CheckedNegate(value)
+            | Not(value)
+            | CellRecordField {
+                receiver: value, ..
+            }
+            | Field { base: value, .. }
+            | CheckArrayLength { array: value, .. } => {
+                self.expression(value)?;
+            }
+            CellArrayNew(values)
+            | CellRecordNew(values)
+            | Array(values)
+            | Construct(values)
+            | Parallel { args: values, .. }
+            | Time { args: values, .. }
+            | Sync { args: values }
+            | Primitive { args: values, .. }
+            | Storage { args: values, .. }
+            | Variant { values, .. }
+            | Call {
+                arguments: values, ..
+            } => {
+                for value in values {
+                    self.expression(value)?;
+                }
+            }
+            CellMethodCall {
+                receiver,
+                arguments,
+                ..
+            } => {
+                match receiver {
+                    CellReceiver::Place { local, path } => {
+                        self.require_unpromoted(*local)?;
+                        self.path(path)?;
+                    }
+                    CellReceiver::Value(value) => self.expression(value)?,
+                }
+                for argument in arguments {
+                    self.expression(argument)?;
+                }
+            }
+            CellArrayIndex {
+                array: left,
+                index: right,
+            }
+            | IndexChecked {
+                slice: left,
+                index: right,
+            }
+            | IndexProven {
+                slice: left,
+                index: right,
+            }
+            | CheckedBinary { left, right, .. }
+            | Compare { left, right, .. }
+            | Logical { left, right, .. } => {
+                self.expression(left)?;
+                self.expression(right)?;
+            }
+            CellArraySlice { array, start, end } => {
+                self.expression(array)?;
+                self.expression(start)?;
+                self.expression(end)?;
+            }
+            BlockValue { block, value } => {
+                self.block(block)?;
+                self.expression(value)?;
+            }
+            IfValue {
                 condition,
                 then_block,
                 then_value,
@@ -206,36 +437,7 @@ impl Rewriter<'_> {
                 self.block(else_block)?;
                 self.expression(else_value)?;
             }
-            ExpressionKind::BlockValue { block, value } => {
-                self.block(block)?;
-                self.expression(value)?;
-            }
-            ExpressionKind::CheckedBinary { left, right, .. }
-            | ExpressionKind::Compare { left, right, .. }
-            | ExpressionKind::Logical { left, right, .. } => {
-                self.expression(left)?;
-                self.expression(right)?;
-            }
-            _ => return None,
         }
-        expression.ty = scalar;
-        if matches!(
-            expression.kind,
-            ExpressionKind::CellNew(_)
-                | ExpressionKind::CellRead(_)
-                | ExpressionKind::CellAccess { .. }
-                | ExpressionKind::ReleaseCells { .. }
-        ) {
-            let wrapper = std::mem::replace(&mut expression.kind, ExpressionKind::Unit);
-            let inner = match wrapper {
-                ExpressionKind::CellNew(value)
-                | ExpressionKind::CellRead(value)
-                | ExpressionKind::CellAccess { cell: value, .. }
-                | ExpressionKind::ReleaseCells { value, .. } => value,
-                _ => unreachable!("checked wrapper"),
-            };
-            *expression = *inner;
-        }
-        Some(())
+        Ok(())
     }
 }

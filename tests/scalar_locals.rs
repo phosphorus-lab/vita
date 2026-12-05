@@ -97,3 +97,56 @@ fn verified_rewrite_keeps_checked_arithmetic_failures() {
         }
     }
 }
+
+#[test]
+fn promotes_counters_in_a_function_with_checked_array_access() {
+    let program = redesign::check(
+        r#"
+        $values: i32[] = [0, 0, 0, 0];
+        $i: usize = 0;
+        $count: i32 = 0;
+        * i < values.len() {
+            values[i] = 1;
+            count += values[i];
+            i += 1;
+        }
+        count
+        "#,
+    )
+    .unwrap();
+    let (optimized, certificates) = scalar_locals::optimize(&program);
+    assert_eq!(certificates[0].locals, [1, 2]);
+    assert!(scalar_locals::verify(&program, &certificates[0]));
+    let native = llvm::emit(&optimized);
+    assert!(native.contains("llvm.uadd.with.overflow.i64"));
+    assert!(!native.contains("call ptr @__vita_cell_update"));
+    assert_program(&program, "4\n");
+    assert_program(&optimized, "4\n");
+}
+
+#[test]
+fn forged_mixed_certificates_cannot_promote_cells_aliased_by_arrays() {
+    let program = redesign::check(
+        r#"
+        $source: i32 = 5;
+        $values: i32[] = [source];
+        $borrowed: i32 = values[0];
+        $independent: i32 = 3;
+        &values[0] += 5;
+        print(source);
+        print(borrowed);
+        independent
+        "#,
+    )
+    .unwrap();
+    let (optimized, certificates) = scalar_locals::optimize(&program);
+    let certificate = &certificates[0];
+    assert_eq!(certificate.locals, [3]);
+    for locals in [vec![0, 3], vec![2, 3], vec![3, 3], vec![3, 4]] {
+        let mut forged = certificate.clone();
+        forged.locals = locals;
+        assert!(!scalar_locals::verify(&program, &forged));
+    }
+    assert_program(&program, "10\n10\n3\n");
+    assert_program(&optimized, "10\n10\n3\n");
+}

@@ -28,7 +28,7 @@ $sum = 0;
 sum
 ```
 
-On x86-64 GNU/Linux, linking the emitted module with wrappers on `malloc` and `free` counted two allocations and two releases for `--no-proofs`. Applying `scalar-locals/v1` yielded zero allocations and zero releases at both `-O0` and `-O2`. These counts cover allocation calls from this module for this input. The scalar proof suite checks the removal of constructors, preservation of checked failure behavior and rejection of forged certificates.
+On x86-64 GNU/Linux, linking the emitted module with wrappers on `malloc` and `free` counted two allocations and two releases for `--no-proofs`. Applying `scalar-locals/v1` yielded zero allocations and zero releases at both `-O0` and `-O2`. These counts cover allocation calls from this module for this input. The scalar proof suite checks the removal of constructors, preservation of checked failure behavior and rejection of forged certificates. The current `scalar-locals/v2` rule also promotes eligible entry-function scalars in mixed bodies such as a loop over an array. Validation tracks each promoted local's uses and preserves cells whose identity can escape or alias unpromoted storage.
 
 The array layout tests check that constant `i32` arrays emit packed data and direct indexed loads, and exercise escaped element references and ordinary and shared writes through overlapping slices against the reference interpreter.
 
