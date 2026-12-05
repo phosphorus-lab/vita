@@ -84,3 +84,18 @@ fn dense_count_rejects_effects_inside_the_loop() {
     assert!(!llvm::emit(&promoted).contains("dense.count.sum"));
     assert_program(&promoted, "0\n1\n");
 }
+
+#[test]
+fn byte_match_totals_fit_the_private_counter_at_its_width_boundary() {
+    for (len, width) in [(300, 16), (65_535, 16), (65_536, 32)] {
+        let data = vec!["0"; len].join(",");
+        let original = program(&data, "0", &len.to_string(), "4294967296");
+        let (optimized, _) = scalar_locals::optimize(&original);
+        let ir = llvm::emit(&optimized);
+        assert!(ir.lines().any(|line| line.contains("%dense.count.sum.")
+            && line.contains(&format!("= add nuw i{width} "))));
+        if len == 300 {
+            assert_program(&optimized, "300\n4294967596\n");
+        }
+    }
+}

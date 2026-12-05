@@ -177,7 +177,16 @@ pub(super) fn emit(
     let index = emitter.value(format!(
         "phi i64 [ {start}, %{preheader} ], [ {next}, %{reduce} ]"
     ));
-    let previous = emitter.value(format!("phi i32 [ 0, %{preheader} ], [ {sum}, %{reduce} ]"));
+    // One match per element bounds the private total. Narrow byte-array
+    // reductions let the vectorizer count more matches per register.
+    let sum_bits = if count.storage_bits == 8 && u16::try_from(count.length).is_ok() {
+        16
+    } else {
+        32
+    };
+    let previous = emitter.value(format!(
+        "phi i{sum_bits} [ 0, %{preheader} ], [ {sum}, %{reduce} ]"
+    ));
     let storage_bits = count.storage_bits;
     let bits = count.element_bits;
     let address = emitter.value(format!(
@@ -194,14 +203,16 @@ pub(super) fn emit(
         "icmp {} i{bits} {element}, {}",
         count.predicate, count.needle
     ));
-    let match_count = emitter.value(format!("zext i1 {matches} to i32"));
-    emitter.line(format!("{sum} = add nuw i32 {previous}, {match_count}"));
+    let match_count = emitter.value(format!("zext i1 {matches} to i{sum_bits}"));
+    emitter.line(format!(
+        "{sum} = add nuw i{sum_bits} {previous}, {match_count}"
+    ));
     emitter.line(format!("{next} = add nuw i64 {index}, 1"));
     let again = emitter.value(format!("icmp ult i64 {next}, {end}"));
     emitter.conditional(&again, &reduce, &commit);
 
     emitter.label(&commit);
-    let matches = emitter.value(format!("zext i32 {sum} to i64"));
+    let matches = emitter.value(format!("zext i{sum_bits} {sum} to i64"));
     let total = emitter.value(format!("add nuw i64 {initial}, {matches}"));
     emitter.line(format!("store i64 {total}, ptr %slot.{}", count.counter));
     emitter.line(format!("store i64 {end}, ptr %slot.{}", count.index));
