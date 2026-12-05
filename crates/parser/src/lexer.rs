@@ -30,6 +30,10 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<(Token, Span)>, ParseError> {
                     .map_or(source.len(), |len| offset + len);
                 continue;
             }
+            '/' if source[offset..].starts_with('*') => {
+                offset = block_comment_end(source, start)?;
+                continue;
+            }
             '$' => Token::Bind,
             c if c.is_ascii_alphabetic() || c == '_' => {
                 offset += ascii_prefix(&source[offset..], |b| {
@@ -83,6 +87,35 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<(Token, Span)>, ParseError> {
         tokens.push((token, Span { start, end: offset }));
     }
     Ok(tokens)
+}
+
+fn block_comment_end(source: &str, start: usize) -> Result<usize, ParseError> {
+    let bytes = source.as_bytes();
+    let mut offset = start + 2;
+    let mut depth = 1;
+    while offset + 1 < bytes.len() {
+        match (bytes[offset], bytes[offset + 1]) {
+            (b'/', b'*') => depth += 1,
+            (b'*', b'/') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(offset + 2);
+                }
+            }
+            _ => {
+                offset += 1;
+                continue;
+            }
+        }
+        offset += 2;
+    }
+    Err(ParseError::new(
+        Span {
+            start,
+            end: start + 2,
+        },
+        "unterminated block comment",
+    ))
 }
 
 fn ascii_prefix(text: &str, allowed: impl Fn(u8) -> bool) -> usize {

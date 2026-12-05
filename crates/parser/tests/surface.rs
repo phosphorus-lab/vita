@@ -144,6 +144,21 @@ fn lexer_keeps_binding_tokens_and_separates_ranges_from_floats() {
 }
 
 #[test]
+fn nested_block_comments_separate_tokens_and_preserve_offsets() {
+    use vita_parser::lex;
+
+    let source = "12/* ไทย\n /* ignored */ } */ / 3/**//2";
+    assert_eq!(lex(source).unwrap(), lex("12 / 3 / 2").unwrap());
+    assert!(parse(r#"fn/**/f() { "/* text */" /* " */ } // /*"#).is_ok());
+
+    let source = "// 🌙\n/* unfinished /* inner */";
+    let error = parse(source).unwrap_err();
+    assert_eq!(error.message, "unterminated block comment");
+    assert_eq!(error.span.start, source.find("/*").unwrap());
+    assert_eq!(&source[error.span.start..error.span.end], "/*");
+}
+
+#[test]
 fn deeply_nested_and_flat_chains_have_diagnostics() {
     let parentheses = format!("{}true{}", "(".repeat(500), ")".repeat(500));
     let unary = format!("{}true", "!".repeat(500));

@@ -27,6 +27,8 @@ syntax match vitaEscape /\\[nrt0\\'"]/ contained
 syntax region vitaString start=+"+ skip=+\\.+ end=+"+ oneline contains=vitaEscape
 syntax region vitaCharacter start=+'+ skip=+\\.+ end=+'+ oneline contains=vitaEscape
 syntax match vitaComment +//.*+
+syntax region vitaBlockComment start=+/\*+ end=+\*/+ contains=vitaBlockComment
+syntax sync fromstart
 
 highlight default link vitaDeclaration Keyword
 highlight default link vitaStatement Statement
@@ -45,5 +47,6 @@ highlight default link vitaEscape SpecialChar
 highlight default link vitaString String
 highlight default link vitaCharacter Character
 highlight default link vitaComment Comment
+highlight default link vitaBlockComment Comment
 
 let b:current_syntax = 'vita'

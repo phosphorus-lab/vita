@@ -28,6 +28,8 @@ The analysis currently handles unit-step `usize` ranges, scalar expressions and 
 
 ## Language
 
+Use `//` for a line comment and `/* ... */` for a block comment. Block comments can span lines and nest inside each other.
+
 ```vita
 #stdlib::io;
 
