@@ -10,48 +10,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+type BundledObject = (&'static str, &'static [u8], &'static [u8]);
+const BUNDLED_OBJECTS: &[BundledObject] = include!(concat!(env!("OUT_DIR"), "/planet_objects.rs"));
+
+pub(crate) fn has_bundled_objects() -> bool {
+    !BUNDLED_OBJECTS.is_empty()
+}
+
 const CACHE_VERSION: &str = "vita-native-cache-v1";
 
-pub(crate) fn build(
-    fingerprint: &[u8],
-    output: &Path,
-    cache_dir: &Path,
-    optimization: &str,
-    native_source: Option<&Path>,
-    c_library: Option<&Path>,
-    generate: impl FnOnce() -> Result<BTreeMap<String, String>, String>,
-) -> Result<(), String> {
-    build_artifact(
-        fingerprint,
-        output,
-        cache_dir,
-        optimization,
-        BuildKind::Executable {
-            native_source,
-            c_library,
-        },
-        generate,
-    )
-}
-
-pub(crate) fn build_object(
-    fingerprint: &[u8],
-    output: &Path,
-    cache_dir: &Path,
-    optimization: &str,
-    generate: impl FnOnce() -> Result<BTreeMap<String, String>, String>,
-) -> Result<(), String> {
-    build_artifact(
-        fingerprint,
-        output,
-        cache_dir,
-        optimization,
-        BuildKind::Object,
-        generate,
-    )
-}
-
-enum BuildKind<'a> {
+pub(crate) enum BuildKind<'a> {
     Executable {
         native_source: Option<&'a Path>,
         c_library: Option<&'a Path>,
@@ -59,12 +27,30 @@ enum BuildKind<'a> {
     Object,
 }
 
-fn build_artifact(
+#[derive(Clone, Copy)]
+pub(crate) struct BuildLog<'a> {
+    pub label: &'a str,
+    pub color: bool,
+}
+
+impl BuildLog<'_> {
+    fn status(self, word: &str, style: &str, target: &str) {
+        if self.color {
+            let padding = 12usize.saturating_sub(word.len());
+            eprintln!("{:padding$}\x1b[{style}m{word}\x1b[0m {target}", "");
+        } else {
+            eprintln!("{word:>12} {target}");
+        }
+    }
+}
+
+pub(crate) fn build_artifact(
     fingerprint: &[u8],
     output: &Path,
     cache_dir: &Path,
     optimization: &str,
     kind: BuildKind<'_>,
+    build_log: Option<BuildLog<'_>>,
     generate: impl FnOnce() -> Result<BTreeMap<String, String>, String>,
 ) -> Result<(), String> {
     fs::create_dir_all(cache_dir).map_err(|error| file_error(cache_dir, error))?;
@@ -125,13 +111,43 @@ fn build_artifact(
         &clang.identity,
     ]
     .concat();
+    let target_name = if is_object {
+        output.file_stem()
+    } else {
+        output.file_name()
+    };
+    let target_name = target_name.unwrap_or_default().to_string_lossy();
+    let target_name = match build_log.map(|log| log.label) {
+        Some(label) if !label.is_empty() => label.replace(char::is_control, "�").into(),
+        _ => target_name,
+    };
+    let mut compiled = false;
     let (mut objects, refreshed_manifest) = match cache.reuse(&manifest, &manifest_key) {
         Some(objects) => (objects, None),
         None => {
             let mut objects = Vec::new();
             for (name, ir) in generate()? {
                 let stem = unit_stem(&name);
-                objects.push(cache.compile(&stem, "ir", ir.as_bytes())?);
+                let bundled = (!is_object && name.starts_with("stdlib/"))
+                    .then(|| {
+                        BUNDLED_OBJECTS
+                            .iter()
+                            .filter(|(_, source, _)| *source == ir.as_bytes())
+                            .max_by_key(|(opt, _, _)| *opt == optimization)
+                            .map(|(_, _, object)| *object)
+                    })
+                    .flatten();
+                let (object, built) = cache.compile(&stem, "ir", ir.as_bytes(), bundled)?;
+                if built && let Some(log) = build_log {
+                    let unit = Path::new(&name)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    let label = if is_object { &target_name } else { &unit };
+                    log.status("Built", "1;92", label);
+                }
+                compiled |= built;
+                objects.push(object);
             }
             let mut updated = manifest_key;
             let mut entries = format!("{}\n", objects.len());
@@ -152,6 +168,24 @@ fn build_artifact(
     if is_object && objects.len() != 1 {
         return Err("standalone object build requires exactly one unit".into());
     }
+    if is_object {
+        // Keep a receipt for Cargo beside each published library. The checksum binds
+        // it to the object even if a publisher stops between the two atomic renames.
+        let object = &objects[0];
+        let input_path = cache.dir.join(format!("{}.input", object.stem));
+        let input = fs::read(&input_path).map_err(|e| file_error(&input_path, e))?;
+        let ir = input
+            .strip_prefix(clang.identity.as_slice())
+            .and_then(|v| v.strip_prefix(b"ir\0"))
+            .ok_or("invalid library compilation receipt")?;
+        let mut receipt =
+            format!("vita-object-v1 {optimization} {:016x}\n", object.bytes).into_bytes();
+        receipt.extend_from_slice(ir);
+        let receipt_path = output.with_added_extension("vita-ir");
+        if fs::read(&receipt_path).ok().as_ref() != Some(&receipt) {
+            atomic_write(&receipt_path, &receipt)?;
+        }
+    }
     if let Some((source, compiler)) = native_source.zip(native.as_ref()) {
         // Compile the same preprocessed bytes used for lookup so included header
         // changes cannot leave the cached object associated with stale inputs.
@@ -160,7 +194,17 @@ fn build_artifact(
             compiler,
             dir: &cache_dir,
         };
-        objects.push(native_cache.compile("native", "cpp-output", &preprocessed.stdout)?);
+        let (object, built) =
+            native_cache.compile("native", "cpp-output", &preprocessed.stdout, None)?;
+        if built && let Some(log) = build_log {
+            log.status(
+                "Built",
+                "1;92",
+                &source.file_name().unwrap_or_default().to_string_lossy(),
+            );
+        }
+        compiled |= built;
+        objects.push(object);
     }
 
     let library_key = c_library
@@ -187,6 +231,9 @@ fn build_artifact(
     {
         if let Some(contents) = refreshed_manifest {
             atomic_write(&manifest, &contents)?;
+        }
+        if !compiled && let Some(log) = build_log {
+            log.status("Steady", "1;96", &target_name);
         }
         return Ok(());
     }
@@ -217,6 +264,13 @@ fn build_artifact(
     // The old output remains intact until compilation and linking have succeeded.
     // An interrupted publication leaves a mismatched stamp and triggers recovery.
     fs::rename(&artifact, &output).map_err(|error| file_error(&output, error))?;
+    if let Some(log) = build_log {
+        if !is_object {
+            log.status("Linked", "1;95", &target_name);
+        } else if !compiled {
+            log.status("Reused", "1;93", &target_name);
+        }
+    }
     Ok(())
 }
 
@@ -278,11 +332,21 @@ impl ObjectCache<'_> {
         (objects.len() == count).then_some(objects)
     }
 
-    fn compile(&self, stem: &str, language: &str, source: &[u8]) -> Result<Object, String> {
+    fn compile(
+        &self,
+        stem: &str,
+        language: &str,
+        source: &[u8],
+        bundled: Option<&[u8]>,
+    ) -> Result<(Object, bool), String> {
         let mut expected = self.compiler.identity.clone();
         expected.extend_from_slice(language.as_bytes());
         expected.push(0);
         expected.extend_from_slice(source);
+        if let Some(bytes) = bundled {
+            expected.extend_from_slice(b"\0prebuilt");
+            expected.extend_from_slice(&signature(&bytes).to_le_bytes());
+        }
         let input_key = signature(&expected);
         let stem = format!("{stem}-{input_key:016x}");
         let path = self.dir.join(format!("{stem}.o"));
@@ -292,48 +356,58 @@ impl ObjectCache<'_> {
             && let Some(bytes) = file_signature(&path)
             && stamp_matches(&stamp, input_key, bytes)
         {
-            return Ok(Object {
-                stem,
-                path,
-                input: input_key,
-                bytes,
-            });
+            return Ok((
+                Object {
+                    stem,
+                    path,
+                    input: input_key,
+                    bytes,
+                },
+                false,
+            ));
         }
 
         let temporary = TempDir::new(self.dir)?;
         let object = temporary.0.join("unit.o");
-        let mut child = self
-            .compiler
-            .command()
-            .args(["-x", language, "-c", "-", "-o"])
-            .arg(&object)
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot start native compiler: {error}"))?;
-        let sent = child
-            .stdin
-            .take()
-            .expect("native compiler has piped input")
-            .write_all(source);
-        let status = child
-            .wait()
-            .map_err(|error| format!("cannot wait for native compiler: {error}"))?;
-        if !status.success() {
-            return Err(format!(
-                "native compiler failed with {status} compiling {stem}"
-            ));
+        if let Some(bytes) = bundled {
+            fs::write(&object, bytes).map_err(|e| file_error(&object, e))?;
+        } else {
+            let mut child = self
+                .compiler
+                .command()
+                .args(["-x", language, "-c", "-", "-o"])
+                .arg(&object)
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(|error| format!("cannot start native compiler: {error}"))?;
+            let sent = child
+                .stdin
+                .take()
+                .expect("native compiler has piped input")
+                .write_all(source);
+            let status = child
+                .wait()
+                .map_err(|error| format!("cannot wait for native compiler: {error}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "native compiler failed with {status} compiling {stem}"
+                ));
+            }
+            sent.map_err(|error| format!("cannot send source to native compiler: {error}"))?;
         }
-        sent.map_err(|error| format!("cannot send source to native compiler: {error}"))?;
         let bytes = file_signature(&object).ok_or("cannot read compiled object")?;
         fs::rename(object, &path).map_err(|error| file_error(&path, error))?;
         atomic_write(&input, &expected)?;
         write_stamp(&stamp, input_key, bytes)?;
-        Ok(Object {
-            stem,
-            path,
-            input: input_key,
-            bytes,
-        })
+        Ok((
+            Object {
+                stem,
+                path,
+                input: input_key,
+                bytes,
+            },
+            bundled.is_none(),
+        ))
     }
 }
 
@@ -512,10 +586,10 @@ fn file_error(path: &Path, error: io::Error) -> String {
     format!("{}: {error}", path.display())
 }
 
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new(parent: &Path) -> Result<Self, String> {
+    pub(crate) fn new(parent: &Path) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -538,6 +612,47 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build(
+        fingerprint: &[u8],
+        output: &Path,
+        cache_dir: &Path,
+        optimization: &str,
+        native_source: Option<&Path>,
+        c_library: Option<&Path>,
+        generate: impl FnOnce() -> Result<BTreeMap<String, String>, String>,
+    ) -> Result<(), String> {
+        build_artifact(
+            fingerprint,
+            output,
+            cache_dir,
+            optimization,
+            BuildKind::Executable {
+                native_source,
+                c_library,
+            },
+            None,
+            generate,
+        )
+    }
+
+    fn build_object(
+        fingerprint: &[u8],
+        output: &Path,
+        cache_dir: &Path,
+        optimization: &str,
+        generate: impl FnOnce() -> Result<BTreeMap<String, String>, String>,
+    ) -> Result<(), String> {
+        build_artifact(
+            fingerprint,
+            output,
+            cache_dir,
+            optimization,
+            BuildKind::Object,
+            None,
+            generate,
+        )
+    }
 
     const TRIPLE: &str = "target triple = \"x86_64-unknown-linux-gnu\"\n";
 

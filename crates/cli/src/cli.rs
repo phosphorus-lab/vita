@@ -14,6 +14,8 @@ Options:
   -O0, -O1, -O2, -O3, -Os
                   Set the native optimization level (default: -O2).
   --incremental <dir>  Cache and link one object per planet in the build directory.
+  --build-log[=<label>]  Report completed units and cache hits, optionally naming the target.
+  --color=auto|always|never  Color build-log status words (default: auto).
   --native-source <file>  Include a C companion in an incremental build.
   --no-proofs     Disable verified Vita optimizations.
   --c-lib <path>  Link a trusted C buffer shared library into an executable.

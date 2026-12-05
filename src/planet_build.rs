@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 pub(crate) struct Options<'a> {
     pub output: &'a Path,
     pub cache: Option<&'a Path>,
+    pub build_log: Option<incremental::BuildLog<'a>>,
     pub optimization: &'a str,
     pub proofs: bool,
     pub library: bool,
@@ -57,19 +58,23 @@ impl Options<'_> {
             })
         };
         if let Some(cache) = self.cache {
-            if self.library {
-                incremental::build_object(&key, self.output, cache, self.optimization, generate)
+            let kind = if self.library {
+                incremental::BuildKind::Object
             } else {
-                incremental::build(
-                    &key,
-                    self.output,
-                    cache,
-                    self.optimization,
-                    self.native_source,
-                    self.c_library,
-                    generate,
-                )
-            }
+                incremental::BuildKind::Executable {
+                    native_source: self.native_source,
+                    c_library: self.c_library,
+                }
+            };
+            incremental::build_artifact(
+                &key,
+                self.output,
+                cache,
+                self.optimization,
+                kind,
+                self.build_log,
+                generate,
+            )
         } else {
             let units = generate()?;
             let ir = units.values().next().expect("one standalone library unit");

@@ -1,5 +1,5 @@
 use crate::interpreter::{self, RuntimeError};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -58,6 +58,8 @@ fn execute_inner(
     let mut profile_path: Option<&str> = None;
     let mut c_library_path = None;
     let mut cache_dir = None;
+    let mut build_log = None;
+    let mut color = None;
     let mut native_source = None;
     let mut freestanding = false;
     let mut guest_args = &[][..];
@@ -113,6 +115,27 @@ fn execute_inner(
                         .ok_or_else(|| problem("missing shared-library path after --c-lib"))?,
                 );
             }
+            option
+                if command == "build"
+                    && frontend == Frontend::Redesign
+                    && option.starts_with("--color=") =>
+            {
+                color = match option {
+                    "--color=auto" => None,
+                    "--color=always" => Some(true),
+                    "--color=never" => Some(false),
+                    _ => return Err(problem("expected --color=auto, always or never")),
+                };
+            }
+            "--build-log" if command == "build" && frontend == Frontend::Redesign => {
+                build_log = Some("");
+            }
+            arg if command == "build"
+                && frontend == Frontend::Redesign
+                && arg.starts_with("--build-log=") =>
+            {
+                build_log = arg.strip_prefix("--build-log=");
+            }
             option @ ("--incremental" | "--native-source")
                 if command == "build" && frontend == Frontend::Redesign =>
             {
@@ -167,6 +190,9 @@ fn execute_inner(
     if cache_dir.is_some() && stage.is_some() && !library {
         return Err(problem("--incremental requires an executable build"));
     }
+    if build_log.is_some() && cache_dir.is_none() {
+        return Err(problem("--build-log requires --incremental"));
+    }
     if native_source.is_some() && cache_dir.is_none() {
         return Err(problem("--native-source requires --incremental"));
     }
@@ -220,6 +246,19 @@ fn execute_inner(
     }
     let source = std::fs::read_to_string(source_path)
         .map_err(|error| problem(format!("{source_path}: {error}")))?;
+    #[cfg(target_os = "linux")]
+    let temporary_cache;
+    #[cfg(target_os = "linux")]
+    if cache_dir.is_none()
+        && command == "build"
+        && frontend == Frontend::Redesign
+        && stage.is_none()
+        && crate::incremental::has_bundled_objects()
+    {
+        temporary_cache =
+            crate::incremental::TempDir::new(&std::env::temp_dir()).map_err(problem)?;
+        cache_dir = Some(&temporary_cache.0);
+    }
     if cache_dir.is_some() || (command == "build" && library) {
         #[cfg(not(target_os = "linux"))]
         return Err(problem("planet object builds require a Linux host"));
@@ -227,6 +266,12 @@ fn execute_inner(
         return crate::planet_build::Options {
             output: Path::new(output.expect("native build has an output path")),
             cache: cache_dir,
+            build_log: build_log.map(|label| crate::incremental::BuildLog {
+                label,
+                color: color.unwrap_or_else(|| std::io::stderr().is_terminal())
+                    && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+                    && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb")),
+            }),
             optimization,
             proofs,
             library,
