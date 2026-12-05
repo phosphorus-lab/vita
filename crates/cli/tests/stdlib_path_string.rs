@@ -1,0 +1,201 @@
+use std::process::{Command, Output};
+
+#[path = "../../../tests/redesign_support/mod.rs"]
+mod redesign_support;
+use redesign_support::Scratch;
+
+fn output(result: Output) -> Vec<u8> {
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    result.stdout
+}
+
+fn run_modes(source: &str) -> Vec<Output> {
+    let scratch = Scratch::new();
+    std::fs::write(scratch.0.join("test.vita"), source).unwrap();
+    let vitac = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .args(args)
+            .current_dir(&scratch.0)
+            .output()
+            .unwrap()
+    };
+    let mut results = vec![vitac(&["run", "test.vita"])];
+    output(vitac(&["emit-llvm", "test.vita", "-o", "test.ll"]));
+    output(
+        Command::new("opt")
+            .args(["-passes=verify", "-disable-output", "test.ll"])
+            .current_dir(&scratch.0)
+            .output()
+            .unwrap(),
+    );
+    for mode in ["-O0", "-O2"] {
+        output(vitac(&[mode, "test.vita", "-o", "test-program"]));
+        let run = Command::new(scratch.0.join("test-program"))
+            .output()
+            .unwrap();
+        results.push(run);
+    }
+    results
+}
+
+fn assert_output(source: &str, expected: &str) {
+    for run in run_modes(source) {
+        assert_eq!(output(run), expected.as_bytes());
+    }
+}
+
+#[test]
+fn text_search_and_slices_use_utf8_byte_offsets() {
+    assert_output(
+        r#"
+        #stdlib::string;
+        print(string::before("é::世界::z", "::"));
+        print(string::before("abc", "x"));
+        print(string::after("é::世界::z", "::"));
+        print(string::after("abc", "x"));
+        print(string::starts("éé", "é"));
+        print(string::ends("abé", "é"));
+        print(string::ends("é", "abé"));
+        print(string::slice("aé世界", 1, 6));
+        print(string::find_ascii("éz!", 1, "!z"));
+        print(string::find_ascii("ézz", 0, "é"));
+        print(string::find_control("é\0z", 1));
+        print(string::find_control("éz", 0));
+        print(string::ascii_byte(65));
+        print(string::before("a\0b", "\0"));
+        print(string::after("a\0b", "\0"));
+        print(string::starts("\0é", "\0"));
+        print(string::ends("é\0", "\0"));
+        print(string::find_ascii("é\0!", 0, "\0"));
+        print(string::ascii_byte(0) == "\0");
+        print(string::before("abc", "") == "");
+        print(string::after("abc", "") == "abc");
+        print(string::strip_prefix("éabc", "é"));
+        print(string::strip_suffix("abcé", "é"));
+        print(string::strip_prefix("abc", "x"));
+        print(string::replace("é::é::", "::", "/"));
+        print(string::replace("aaaaa", "aa", "b"));
+        print(string::replace("abc", "", "x"));
+        "#,
+        "é\nabc\n世界::z\n\ntrue\ntrue\nfalse\né世\n2\n4\n2\n3\nA\na\nb\ntrue\ntrue\n2\ntrue\ntrue\ntrue\nabc\nabc\nabc\né/é/\nbba\nabc\n",
+    );
+}
+
+#[test]
+fn path_helpers_respect_component_boundaries_and_root() {
+    assert_output(
+        r#"
+        #stdlib::path;
+        print(path::parent("file"));
+        print(path::parent("/α///β/"));
+        print(path::parent("/"));
+        print(path::basename(""));
+        print(path::basename("/α///β/"));
+        print(path::basename("///"));
+        print(path::relative("/usr/bin", "/usr/bins/work"));
+        print(path::relative("/α/β", "/α"));
+        print(path::relative("/a/b", "/"));
+        print(path::relative("/", "/α"));
+        print(path::relative("/α", "/α"));
+        print(path::join("/α/", "β"));
+        print(path::join("/α", "/β"));
+        print(path::join("", "β"));
+        print(path::is_absolute("/α"));
+        print(path::is_absolute("α"));
+        print(path::extension("/α/archive.tar.gz"));
+        print(path::stem("/α/archive.tar.gz"));
+        print(path::extension("/α/.profile"));
+        print(path::stem("/α/.profile"));
+        print(path::stem("file."));
+        print(path::stem(".."));
+        "#,
+        ".\n/α\n/\n.\nβ\n/\n../bins/work\n..\n../..\nα\n.\n/α/β\n/β\nβ\ntrue\nfalse\ngz\narchive.tar\n\n.profile\nfile\n..\n",
+    );
+}
+
+#[test]
+fn invalid_text_arguments_fail_in_every_execution_mode() {
+    for (expression, expected) in [
+        (r#"string::slice("é", 1, 2)"#, "invalid UTF-8 slice bounds"),
+        (
+            r#"string::find_ascii("x", 2, "x")"#,
+            "invalid search offset",
+        ),
+        ("string::ascii_byte(128)", "invalid ASCII byte"),
+    ] {
+        for run in run_modes(&format!("#stdlib::string; print({expression});")) {
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "{expression} unexpectedly succeeded");
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn gcd_handles_zero_and_the_full_unsigned_range() {
+    assert_output(
+        r#"
+        #stdlib::math;
+        print(math::gcd(0, 0));
+        print(math::gcd(0, 12));
+        print(math::gcd(12, 0));
+        print(math::gcd(48, 18));
+        print(math::gcd(13, 7));
+        print(math::gcd(18446744073709551615, 4294967295));
+        "#,
+        "0\n12\n12\n6\n1\n4294967295\n",
+    );
+}
+
+#[test]
+fn incremental_build_discovers_and_reloads_planet_source() {
+    let work = Scratch::new();
+    let root = work.0.join("stdlib");
+    let dir = root.join("extra/src");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        root.join("extra/venus.toml"),
+        "[project]\nname = \"extra\"\n[lib]\nsource_dir = \"src\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("lib.vita"),
+        "#value; @fn get() -> i32 { value::get() }",
+    )
+    .unwrap();
+    std::fs::write(
+        work.0.join("main.vita"),
+        "#stdlib::extra; print(extra::get());",
+    )
+    .unwrap();
+    for n in [21, 42] {
+        std::fs::write(
+            dir.join("value.vita"),
+            format!("@fn get() -> i32 {{ {n} }}"),
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            output(
+                Command::new(env!("CARGO_BIN_EXE_vitac"))
+                    .current_dir(&work.0)
+                    .env("VITA_STDLIB", &root)
+                    .args(args)
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let expected = run(&["run", "main.vita"]);
+        assert_eq!(expected, format!("{n}\n").as_bytes());
+        for (opt, cache) in [("-O0", "debug-cache"), ("-O2", "release-cache")] {
+            run(&["main.vita", opt, "--incremental", cache, "-o", "app"]);
+            assert_eq!(
+                output(Command::new(work.0.join("app")).output().unwrap()),
+                expected
+            );
+        }
+    }
+}
