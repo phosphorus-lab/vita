@@ -43,6 +43,16 @@ fn cell_map(storage: CellMapStorage) -> CellMap {
     Rc::new(RefCell::new(Rc::new(storage)))
 }
 
+fn empty_array_storage(layout: &Type) -> CellMapStorage {
+    CellMapStorage::EmptyArray {
+        inner_lengths: layout
+            .array_dimensions()
+            .skip(1)
+            .map(Option::unwrap_or_default)
+            .collect(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum CellMapStorage {
     Entries(Vec<Value>),
@@ -860,6 +870,43 @@ impl Interpreter<'_, '_> {
         result
     }
 
+    fn array_repeat(
+        &mut self,
+        expression: &Expression,
+        count: &Expression,
+        seed: &Expression,
+        locals: &mut [Option<Value>],
+    ) -> Result<Value, EvalExit> {
+        let length = self.expression(count, locals)?.integer() as usize;
+        let allocation_failure = || RuntimeError::Failure {
+            kind: FailureKind::Allocation,
+            span: expression.span,
+        };
+        if length > (isize::MAX as usize) / 16 {
+            return Err(allocation_failure().into());
+        }
+        let storage = if length == 0 {
+            empty_array_storage(&expression.ty)
+        } else {
+            let mut cells = Vec::new();
+            cells
+                .try_reserve_exact(length)
+                .map_err(|_| allocation_failure())?;
+            let depth = seed.ty.dynamic_shape_depth();
+            for _ in 0..length {
+                let value = self.expression(seed, locals)?.with_grant(false);
+                if depth != 0
+                    && let Some(first) = cells.first()
+                {
+                    check_array_shape(first, &value, depth, seed.span)?;
+                }
+                cells.push(value);
+            }
+            CellMapStorage::Entries(cells)
+        };
+        Ok(Value::CellMap(cell_map(storage), false))
+    }
+
     fn expression(
         &mut self,
         expression: &Expression,
@@ -934,6 +981,10 @@ impl Interpreter<'_, '_> {
                 };
                 result_value(result)
             }
+            ExpressionKind::Primitive {
+                op: crate::ir::PrimitiveOp::ArrayRepeat,
+                args,
+            } => self.array_repeat(expression, &args[0], &args[1], locals)?,
             ExpressionKind::Primitive { op, args } => {
                 let mut values = args
                     .iter()
@@ -997,14 +1048,7 @@ impl Interpreter<'_, '_> {
                     cells.push(value);
                 }
                 let storage = if cells.is_empty() && matches!(expression.ty, Type::CellArray(..)) {
-                    CellMapStorage::EmptyArray {
-                        inner_lengths: expression
-                            .ty
-                            .array_dimensions()
-                            .skip(1)
-                            .map(Option::unwrap_or_default)
-                            .collect(),
-                    }
+                    empty_array_storage(&expression.ty)
                 } else {
                     CellMapStorage::Entries(cells)
                 };

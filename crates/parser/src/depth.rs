@@ -109,6 +109,10 @@ pub(super) fn validate(program: &Program) -> Result<(), ParseError> {
                 ExprKind::Array(elements) => elements
                     .iter()
                     .for_each(|element| push(Node::Expression(element))),
+                ExprKind::ArrayRepeat { value, count } => {
+                    push(Node::Expression(value));
+                    push(Node::Expression(count));
+                }
                 ExprKind::Block(block) => push(Node::Block(block)),
                 ExprKind::Share(value) | ExprKind::Unary { value, .. } => {
                     push(Node::Expression(value))

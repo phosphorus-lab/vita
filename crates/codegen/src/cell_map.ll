@@ -36,18 +36,27 @@ entry:
   ret ptr %node
 }
 
-define internal ptr @__vita_node_new(i64 %length) {
+define internal ptr @__vita_node_new(i64 %length, i1 %zeroed) {
 entry:
   %leaf = icmp ule i64 %length, 32
   br i1 %leaf, label %dense, label %branch
 dense:
   %chunk = call ptr @__vita_node_leaf(i64 %length)
+  br i1 %zeroed, label %clear, label %done
+clear:
+  %index = phi i64 [ 0, %dense ], [ %next, %clear ]
+  %slot = call ptr @__vita_chunk_at(ptr %chunk, i64 %index)
+  store { ptr, i1 } zeroinitializer, ptr %slot
+  %next = add i64 %index, 1
+  %complete = icmp eq i64 %next, %length
+  br i1 %complete, label %done, label %clear
+done:
   ret ptr %chunk
 branch:
   %mid = lshr i64 %length, 1
   %rest = sub i64 %length, %mid
-  %left = call ptr @__vita_node_new(i64 %mid)
-  %right = call ptr @__vita_node_new(i64 %rest)
+  %left = call ptr @__vita_node_new(i64 %mid, i1 %zeroed)
+  %right = call ptr @__vita_node_new(i64 %rest, i1 %zeroed)
   %node = call ptr @__vita_node_create(i64 %length, ptr %left, ptr %right, i64 0)
   ret ptr %node
 }
@@ -70,7 +79,16 @@ make.empty:
   %empty.map = call ptr @__vita_empty_array_new(i64 0)
   ret ptr %empty.map
 create:
-  %root = call ptr @__vita_node_new(i64 %length)
+  %root = call ptr @__vita_node_new(i64 %length, i1 false)
+  %map = call ptr @__vita_map_wrap(i64 %length, ptr %root)
+  ret ptr %map
+}
+
+; Repeat initialization can exit early. Null entries make every slot safe
+; for normal array destruction as soon as the map has been allocated.
+define internal ptr @__vita_array_zeroed(i64 %length) {
+entry:
+  %root = call ptr @__vita_node_new(i64 %length, i1 true)
   %map = call ptr @__vita_map_wrap(i64 %length, ptr %root)
   ret ptr %map
 }

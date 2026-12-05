@@ -15,7 +15,7 @@ entry:
   ret ptr %leaf
 }
 
-define internal ptr @__vita_packed_node_new(ptr %data, i64 %length) {
+define internal ptr @__vita_packed_node_new(ptr %data, i64 %length, i1 %repeat) {
 entry:
   %small = icmp ule i64 %length, 32
   br i1 %small, label %leaf, label %branch
@@ -30,16 +30,32 @@ leaf:
 branch:
   %mid = lshr i64 %length, 1
   %rest = sub i64 %length, %mid
-  %right.data = getelementptr inbounds i32, ptr %data, i64 %mid
-  %left = call ptr @__vita_packed_node_new(ptr %data, i64 %mid)
-  %right = call ptr @__vita_packed_node_new(ptr %right.data, i64 %rest)
+  %offset = select i1 %repeat, i64 0, i64 %mid
+  %right.data = getelementptr inbounds i32, ptr %data, i64 %offset
+  %left = call ptr @__vita_packed_node_new(ptr %data, i64 %mid, i1 %repeat)
+  %right = call ptr @__vita_packed_node_new(ptr %right.data, i64 %rest, i1 %repeat)
   %node = call ptr @__vita_node_create(i64 %length, ptr %left, ptr %right, i64 0)
   ret ptr %node
 }
 
 define internal ptr @__vita_packed_array_new(ptr %data, i64 %length) {
 entry:
-  %node = call ptr @__vita_packed_node_new(ptr %data, i64 %length)
+  %node = call ptr @__vita_packed_node_new(ptr %data, i64 %length, i1 false)
+  %array = call ptr @__vita_map_wrap(i64 %length, ptr %node)
+  ret ptr %array
+}
+
+; All leaves read the same fixed-size chunk, but each owns a separate backing
+; so materialized cells and detached slots stay independent across leaves.
+define internal ptr @__vita_packed_array_repeat(ptr %data, i64 %length) {
+entry:
+  %empty = icmp eq i64 %length, 0
+  br i1 %empty, label %make.empty, label %packed
+make.empty:
+  %empty.map = call ptr @__vita_empty_array_new(i64 0)
+  ret ptr %empty.map
+packed:
+  %node = call ptr @__vita_packed_node_new(ptr %data, i64 %length, i1 true)
   %array = call ptr @__vita_map_wrap(i64 %length, ptr %node)
   ret ptr %array
 }

@@ -124,6 +124,10 @@ pub(crate) fn walk_expr(v: &mut (impl Visit + ?Sized), e: &mut Expr) -> Result<(
                 v.expr(x)?;
             }
         }
+        ExprKind::ArrayRepeat { value, count } => {
+            v.expr(value)?;
+            v.expr(count)?;
+        }
         ExprKind::Block(b) => v.block(b)?,
         ExprKind::Share(x) | ExprKind::Unary { value: x, .. } => v.expr(x)?,
         ExprKind::Binary { left, right, .. } => {

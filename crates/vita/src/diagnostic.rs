@@ -36,6 +36,7 @@ impl std::error::Error for Diagnostic {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {
     Overflow,
+    Allocation,
     DivisionByZero,
     Bounds,
     ArrayLength,
@@ -63,6 +64,7 @@ impl FailureKind {
             Self::InvalidSearchOffset => "invalid search offset",
             Self::InvalidCText => "invalid text returned by C",
             Self::Overflow => "integer overflow",
+            Self::Allocation => "allocation failure",
             Self::DivisionByZero => "division by zero",
             Self::ArrayLength => "array length mismatch",
             Self::Bounds => "index out of bounds",

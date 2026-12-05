@@ -1043,3 +1043,135 @@ fn unwrap_err_stops_at_the_call_site() {
         "1\n",
     );
 }
+
+#[test]
+fn repeat_expressions_create_fresh_values_and_preserve_explicit_aliases() {
+    assert_output(
+        r#"
+        struct Pair { shared: i32, fresh: i32 }
+        enum Flag { On, Off }
+        $x = 3;
+        $zeros: [i32; 3] = [0; 3];
+        &zeros[0] = 7;
+        print(zeros[0]); print(zeros[1]);
+        $shared = [x; 3];
+        &shared[1] = 6;
+        print(x); print(shared[0]);
+        shared[0] = 9;
+        print(x);
+        $pairs: [Pair; 2] = [.{ shared = x, fresh = 0 }; 2];
+        &pairs[0].fresh = 4;
+        &pairs[1].shared = 8;
+        print(pairs[1].fresh); print(pairs[0].shared); print(x);
+        $matrix: [[i32; 2]; 3] = [[x, 1]; 3];
+        &matrix[0][1] = 5;
+        print(matrix[1][1]);
+        $flags = [Flag::Off; 2];
+        &flags[0] = Flag::On;
+        flags[1] => { Flag::On => print(1), Flag::Off => print(0) };
+        "#,
+        "7\n0\n6\n6\n6\n0\n8\n8\n1\n0\n",
+    );
+}
+
+#[test]
+fn repeat_count_is_evaluated_once_and_initializer_runs_in_order() {
+    assert_output(
+        r#"
+        fn count(n: usize) -> usize { print(90); n }
+        fn next(x: i32) -> i32 { &x += 1; print(x); x + 0 }
+        $x = 0;
+        $items = [next(x); count(3)];
+        print(items[0]); print(items[2]);
+        $empty = [next(x); count(0)];
+        print(empty.len()); print(x);
+        fn f(n: usize) -> i32 {
+            $xs: i32[] = [{ return 42; }; n];
+            99
+        }
+        print(f(0)); print(f(1));
+        "#,
+        "90\n1\n2\n3\n1\n3\n90\n0\n3\n99\n42\n",
+    );
+}
+
+#[test]
+fn repeat_checks_counts_and_runtime_row_shapes() {
+    for source in [
+        "$a: [i32; 3] = [0; 2];",
+        "$a = [0; -1];",
+        "$a = [0; true];",
+        "$a = [0; 1.5];",
+    ] {
+        redesign_support::assert_error(source);
+    }
+    assert_failure(
+        "fn fill(n: usize) -> [i32; 3] { [1; n] } fill(2).len()",
+        FailureKind::ArrayLength,
+    );
+    assert_failure(
+        "fn row(xs: i32[], n: usize) -> i32[] { &n += 1; xs[0..n] }
+         $n = 0usize; $xs = [1, 2, 3]; $rows = [row(xs,n); 2]; rows.len()",
+        FailureKind::ArrayLength,
+    );
+}
+
+#[test]
+fn repeat_can_return_after_initializing_part_of_an_array() {
+    assert_output(
+        r#"
+        struct Record { message: str }
+        fn build(count: usize, saved: str) -> i32 {
+            $calls = 0;
+            $values = [{
+                calls += 1;
+                ? calls == 3 { return calls; }
+                Record { message = saved }
+            }; count];
+            print(values.len());
+            calls
+        }
+        $saved = "held";
+        print(build(0, saved));
+        print(build(2, saved));
+        print(build(128, saved));
+        print(saved);
+        "#,
+        "0\n0\n2\n2\n3\nheld\n",
+    );
+}
+
+#[test]
+fn repeat_rejects_oversized_allocation_before_evaluating_the_initializer() {
+    assert_failure_after_output(
+        r#"
+        fn count() -> usize { print(1); 18446744073709551615usize }
+        fn seed() -> i32 { print(2); 0 }
+        $items = [seed(); count()];
+        print(items.len());
+        "#,
+        FailureKind::Allocation,
+        "1\n",
+    );
+}
+
+#[test]
+fn repeat_checks_constant_allocation_before_a_returning_initializer() {
+    assert_failure_after_output(
+        r#"
+        fn build() -> i32 {
+            $items: i32[] = [{ print(1); return 42; }; 18446744073709551615usize];
+        }
+        print(build());
+        "#,
+        FailureKind::Allocation,
+        "",
+    );
+    assert_output(
+        r#"
+        fn build() -> i32 { [{ return 42; }; 2] }
+        print(build());
+        "#,
+        "42\n",
+    );
+}

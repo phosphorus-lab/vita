@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::sync::OnceLock;
 
-use vita_core::ir::{OctetOp, PrimitiveOp};
+use vita_core::ir::{ExpressionKind, OctetOp, PrimitiveOp, Type};
 
 use super::{Emitter, Expression, FailureKind, Scalar, Span, scalars};
 
@@ -55,6 +55,9 @@ impl Emitter<'_, '_> {
         args: &[Expression],
         expression: &Expression,
     ) -> Option<String> {
+        if op == PrimitiveOp::ArrayRepeat {
+            return self.array_repeat(&args[0], &args[1], expression.span);
+        }
         let depth = self.temporaries.len();
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
@@ -71,6 +74,7 @@ impl Emitter<'_, '_> {
             PrimitiveOp::Octets(op) => self.octet_operation(op, &values, expression.span),
             PrimitiveOp::Format => self.primitive_format(args, &values),
             PrimitiveOp::Parse(scalar) => self.primitive_parse(&values[0], scalar),
+            PrimitiveOp::ArrayRepeat => unreachable!("array repeat operands are not eager"),
             PrimitiveOp::Abs => {
                 let scalar = args[0].ty.scalar().unwrap();
                 self.primitive_abs(&values[0], scalar, expression.span)
@@ -223,6 +227,91 @@ impl Emitter<'_, '_> {
         self.release_temporaries(depth);
         self.temporaries.truncate(depth);
         Some(result)
+    }
+
+    fn array_repeat(
+        &mut self,
+        count: &Expression,
+        seed: &Expression,
+        span: Span,
+    ) -> Option<String> {
+        let length = self.expression(count)?;
+        self.globals.cell_arrays = true;
+        let valid = self.value(format!("icmp ule i64 {length}, {}", i64::MAX / 16));
+        self.guard(&valid, FailureKind::Allocation, span);
+
+        if let ExpressionKind::CellNew(value) = &seed.kind
+            && value.ty == Type::Scalar(super::PACKED_I32)
+            && let ExpressionKind::Integer(integer) = value.kind
+            && let Ok(integer) = i32::try_from(integer)
+        {
+            // The runtime splits the array into leaves of at most 32 slots.
+            // Each leaf has its own identities but reads the same literal data.
+            let literal = self.packed_i32_constant(vec![integer; 32]);
+            let array = self.value(format!(
+                "call ptr @__vita_packed_array_repeat(ptr @.vita.packed.{literal}, i64 {length})"
+            ));
+            return Some(self.wrap_cell(&array));
+        }
+
+        let empty = self.fresh_label();
+        let create = self.fresh_label();
+        let body = self.fresh_label();
+        let done = self.fresh_label();
+        let is_empty = self.value(format!("icmp eq i64 {length}, 0"));
+        self.conditional(&is_empty, &empty, &create);
+
+        self.label(&empty);
+        let empty_array = self.empty_array(&seed.ty);
+        self.branch(&done);
+
+        self.label(&create);
+        let array = self.value(format!("call ptr @__vita_array_zeroed(i64 {length})"));
+        let index_slot = self.primitive_slot("i64".to_owned());
+        self.line(format!("store i64 0, ptr {index_slot}"));
+        self.branch(&body);
+
+        self.label(&body);
+        let index = self.value(format!("load i64, ptr {index_slot}"));
+        let temporary_depth = self.temporaries.len();
+        self.track_map(&array);
+        let element = self.expression(seed);
+        self.temporaries.truncate(temporary_depth);
+        let seed_terminates = element.is_none();
+        let mut incoming = format!("[ {empty_array}, %{empty} ]");
+        if let Some(element) = element {
+            let pointer = self.cell_pointer(&element);
+            let slot = self.value(format!(
+                "call ptr @__vita_array_at(ptr {array}, i64 {index})"
+            ));
+            let tag = super::is_cell_map(&seed.ty);
+            let reference = self.wrap_cell(&pointer);
+            let entry = self.value(format!(
+                "insertvalue {{ ptr, i1 }} {reference}, i1 {tag}, 1"
+            ));
+            self.line(format!("store {{ ptr, i1 }} {entry}, ptr {slot}"));
+
+            // The first element is now initialized even on the first iteration.
+            let depth = seed.ty.dynamic_shape_depth();
+            if depth != 0 {
+                let first = self.map_field_cell(&array, 0);
+                self.check_array_shape(&first, &pointer, depth, seed.span);
+            }
+            let next = self.value(format!("add nuw i64 {index}, 1"));
+            self.line(format!("store i64 {next}, ptr {index_slot}"));
+            let complete = self.value(format!("icmp eq i64 {next}, {length}"));
+            write!(incoming, ", [ {array}, %{} ]", self.current_label).unwrap();
+            self.conditional(&complete, &done, &body);
+        }
+
+        self.label(&done);
+        if matches!(count.kind, ExpressionKind::Integer(count) if count > 0) && seed_terminates {
+            self.line("unreachable");
+            self.terminated = true;
+            return None;
+        }
+        let array = self.value(format!("phi ptr {incoming}"));
+        Some(self.wrap_cell(&array))
     }
 
     fn use_primitive_runtime(&mut self) {

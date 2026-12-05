@@ -55,3 +55,26 @@ fn packed_updates_keep_evaluation_order_when_rhs_writes_shared_cells() {
         "12\n15\n80\n23\n",
     );
 }
+
+#[test]
+fn repeated_i32_literals_use_one_packed_chunk_and_distinct_cells() {
+    let source = r#"
+        fn dynamic(n: usize) -> i32[] { [5; n] }
+        $fixed: i32[65] = [5; 65];
+        &fixed[0] = 7;
+        &fixed[32] = 9;
+        $tail = fixed[32..65];
+        &tail[32] = 11;
+        print(fixed[0]); print(fixed[1]); print(fixed[32]);
+        print(fixed[33]); print(fixed[63]); print(fixed[64]);
+        print(dynamic(0).len());
+        $other = dynamic(65);
+        print(other[0]); print(other[32]); print(other[64]);
+    "#;
+    let program = vita::redesign::check(source).unwrap();
+    let ir = vita::llvm::emit(&program);
+    assert!(ir.contains("@.vita.packed.0 = private unnamed_addr constant [32 x i32]"));
+    assert!(!ir.contains("@.vita.packed.1 ="));
+    assert!(ir.contains("call ptr @__vita_packed_array_repeat(ptr @.vita.packed.0, i64 65)"));
+    redesign_support::assert_program(&program, "7\n5\n9\n5\n5\n11\n0\n5\n5\n5\n");
+}

@@ -518,6 +518,8 @@ pub enum PrimitiveOp {
     CharFromAscii,
     CharFromScalar,
     NormalizeHex,
+    /// Evaluate the count once, then evaluate the element once per array slot.
+    ArrayRepeat,
     Octets(OctetOp),
     TextSlice,
     TextCheckOffset,

@@ -1286,8 +1286,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 }
             })
             .collect::<Option<Vec<_>>>()?;
-        let literal = self
-            .globals
+        let literal = self.packed_i32_constant(values);
+        let array = self.value(format!(
+            "call ptr @__vita_packed_array_new(ptr @.vita.packed.{literal}, i64 {})",
+            elements.len()
+        ));
+        Some(self.wrap_cell(&array))
+    }
+
+    fn packed_i32_constant(&mut self, values: Vec<i32>) -> usize {
+        self.globals
             .packed_i32
             .iter()
             .position(|previous| previous == &values)
@@ -1295,12 +1303,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let index = self.globals.packed_i32.len();
                 self.globals.packed_i32.push(values);
                 index
-            });
-        let array = self.value(format!(
-            "call ptr @__vita_packed_array_new(ptr @.vita.packed.{literal}, i64 {})",
-            elements.len()
-        ));
-        Some(self.wrap_cell(&array))
+            })
     }
 
     // The outer option reports whether evaluation can continue. The inner
@@ -1365,6 +1368,18 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         self.line(format!(
             "call void @__vita_map_replace_contents(ptr {old}, ptr {new})"
         ));
+    }
+
+    fn empty_array(&mut self, element: &Type) -> String {
+        let rank = element.array_dimensions().count();
+        let empty = self.value(format!("call ptr @__vita_empty_array_new(i64 {rank})"));
+        for (axis, extent) in element.array_dimensions().enumerate() {
+            let slot = self.value(format!(
+                "call ptr @__vita_empty_extent_at(ptr {empty}, i64 {axis})"
+            ));
+            self.line(format!("store i64 {}, ptr {slot}", extent.unwrap_or(0)));
+        }
+        empty
     }
 
     fn check_array_shape(&mut self, left: &str, right: &str, depth: usize, span: Span) {
@@ -2516,16 +2531,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     && let Type::CellArray(element, _) = &expression.ty
                     && matches!(element.as_ref(), Type::CellArray(..))
                 {
-                    let extents = element.array_dimensions();
-                    let rank = element.array_dimensions().count();
-                    let empty = self.value(format!("call ptr @__vita_empty_array_new(i64 {rank})"));
-                    for (axis, extent) in extents.enumerate() {
-                        let slot = self.value(format!(
-                            "call ptr @__vita_empty_extent_at(ptr {empty}, i64 {axis})"
-                        ));
-                        self.line(format!("store i64 {}, ptr {slot}", extent.unwrap_or(0)));
-                    }
-                    empty
+                    self.empty_array(element)
                 } else {
                     self.value(format!(
                         "call ptr @__vita_array_new(i64 {})",

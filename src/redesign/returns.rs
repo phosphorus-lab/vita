@@ -76,6 +76,7 @@ enum ProbeGoal {
 fn find_operand<T>(value: &Expr, mut visit: impl FnMut(&Expr) -> Option<T>) -> Option<T> {
     match &value.kind {
         ExprKind::Array(values) => values.iter().find_map(visit),
+        ExprKind::ArrayRepeat { value, count } => visit(count).or_else(|| visit(value)),
         ExprKind::Record { fields, .. } => fields.iter().find_map(|(_, value)| visit(value)),
         ExprKind::Call { callee, args } => visit(callee).or_else(|| args.iter().find_map(visit)),
         ExprKind::Binary { left, right, .. } => visit(left).or_else(|| visit(right)),

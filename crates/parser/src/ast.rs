@@ -143,6 +143,10 @@ pub enum ExprKind {
     Literal(Literal),
     Name(Vec<String>),
     Array(Vec<Expr>),
+    ArrayRepeat {
+        value: Box<Expr>,
+        count: Box<Expr>,
+    },
     Block(Block),
     Share(Box<Expr>),
     Unary {

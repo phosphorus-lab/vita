@@ -2,8 +2,8 @@
 
 use super::{empty_block, expression, unit};
 use crate::ir::{
-    Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Scalar,
-    Statement, Type,
+    Binary, Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, PrimitiveOp,
+    Scalar, Statement, Type,
 };
 use std::collections::BTreeSet;
 
@@ -392,6 +392,31 @@ impl Pass<'_> {
                 self.edge(then_block, &either, &yes);
                 self.edge(else_block, &either, &no);
                 self.expr(condition, either, jumps)
+            }
+            ExpressionKind::Primitive {
+                op: PrimitiveOp::ArrayRepeat,
+                args,
+            } => {
+                let [count, seed] = args.as_mut_slice() else {
+                    unreachable!("checked array repeat operands");
+                };
+                let analysis = Self {
+                    rewrite: false,
+                    ..self
+                };
+                let mut head = live.clone();
+                loop {
+                    let before_seed = analysis.expr(seed, head.clone(), jumps);
+                    let next = &before_seed | &live;
+                    if next == head {
+                        break;
+                    }
+                    head = next;
+                }
+                self.expr(seed, head.clone(), jumps);
+                let before = self.expr(count, head.clone(), jumps);
+                self.release_after(value, &head - &live);
+                before
             }
             ExpressionKind::CellArrayNew(elements)
             | ExpressionKind::CellRecordNew(elements)

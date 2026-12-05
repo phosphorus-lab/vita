@@ -734,7 +734,7 @@ impl Parser<'_> {
                 return Ok(expression);
             }
         } else if self.eat("[") {
-            ExprKind::Array(self.list("]", Self::enclosed_expr)?)
+            self.array()?
         } else if self.eat(".") {
             if self.eat("{") {
                 self.record_literal(None)?
@@ -879,6 +879,27 @@ impl Parser<'_> {
             }
             _ => Err(ParseError::new(span, "expected an identifier")),
         }
+    }
+
+    fn array(&mut self) -> Parsed<ExprKind> {
+        if self.eat("]") {
+            return Ok(ExprKind::Array(Vec::new()));
+        }
+        let first = self.enclosed_expr()?;
+        if self.eat(";") {
+            let count = self.enclosed_expr()?;
+            self.expect("]")?;
+            return Ok(ExprKind::ArrayRepeat {
+                value: Box::new(first),
+                count: Box::new(count),
+            });
+        }
+        let mut elements = vec![first];
+        if !self.eat("]") {
+            self.expect(",")?;
+            elements.extend(self.list("]", Self::enclosed_expr)?);
+        }
+        Ok(ExprKind::Array(elements))
     }
 
     fn list<T>(

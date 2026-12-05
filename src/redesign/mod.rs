@@ -1094,6 +1094,9 @@ impl<'a, 'b> Checker<'a, 'b> {
                 }
             },
             ExprKind::Array(values) => self.array(values, expected, span)?,
+            ExprKind::ArrayRepeat { value, count } => {
+                self.array_repeat(value, count, expected, span)?
+            }
             ExprKind::Index { base, index } => {
                 let array = self.array_expression(base)?;
                 if expression_terminates(&array) {
@@ -1469,6 +1472,45 @@ impl<'a, 'b> Checker<'a, 'b> {
             return Err(Diagnostic::new(value.span, "expected an array or slice"));
         }
         Ok(value)
+    }
+
+    fn array_repeat(
+        &mut self,
+        value: &Expr,
+        count: &Expr,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let mut length = self.scalar(count, Some(Scalar::Usize))?;
+        if expression_terminates(&length) {
+            return Ok(length);
+        }
+        let fixed_length = constant_array_length(count);
+        if let Some(count) = fixed_length {
+            length = integer(count as i128, Scalar::Usize, length.span);
+        }
+        let element = match expected {
+            Some(Type::CellArray(element, _)) => Some(source_type(element)),
+            _ => None,
+        };
+        let mut seed = self.expr(value, element.as_ref())?;
+        if seed.ty == Type::Unit
+            && fixed_length.is_some_and(|count| count > 0)
+            && expression_terminates(&seed)
+        {
+            // The initializer cannot yield an element. The array is still
+            // allocated and checked before execution reaches the initializer.
+            seed.ty = Type::Cell(I32);
+        }
+        let ty = array_type(seed.ty.clone(), fixed_length, span)?;
+        Ok(expression(
+            ty,
+            IrExpr::Primitive {
+                op: ir::PrimitiveOp::ArrayRepeat,
+                args: vec![length, cell(seed, false)],
+            },
+            span,
+        ))
     }
 
     fn array(
@@ -2343,6 +2385,14 @@ fn expression_terminates(value: &Expression) -> bool {
         }
         | IrExpr::CheckedNegate(value)
         | IrExpr::Not(value) => expression_terminates(value),
+        IrExpr::Primitive {
+            op: ir::PrimitiveOp::ArrayRepeat,
+            args,
+        } => {
+            expression_terminates(&args[0])
+                || matches!(args[0].kind, IrExpr::Integer(count) if count > 0)
+                    && expression_terminates(&args[1])
+        }
         IrExpr::CellArrayNew(values)
         | IrExpr::CellRecordNew(values)
         | IrExpr::Parallel { args: values, .. }
@@ -2692,6 +2742,35 @@ fn binary(
         )
     };
     expression(Type::Scalar(ty), kind, span)
+}
+
+fn constant_array_length(count: &Expr) -> Option<usize> {
+    match &count.kind {
+        ExprKind::Literal(Literal::Integer(raw)) => {
+            let literal = number(raw, false, Some(Scalar::Usize), origin()).ok()?;
+            match literal {
+                Expression {
+                    ty: Type::Scalar(Scalar::Usize),
+                    kind: IrExpr::Integer(value),
+                    ..
+                } => usize::try_from(value).ok(),
+                _ => None,
+            }
+        }
+        ExprKind::Binary { left, op, right } => {
+            let left = constant_array_length(left)?;
+            let right = constant_array_length(right)?;
+            match op {
+                BinaryOp::Add => left.checked_add(right),
+                BinaryOp::Sub => left.checked_sub(right),
+                BinaryOp::Mul => left.checked_mul(right),
+                BinaryOp::Div => left.checked_div(right),
+                BinaryOp::Rem => left.checked_rem(right),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn array_type(element: Type, len: Option<usize>, span: Span) -> Result<Type, Diagnostic> {
