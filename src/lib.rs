@@ -1,4 +1,3 @@
-mod check;
 mod editor;
 #[cfg(target_os = "linux")]
 mod incremental;
@@ -16,15 +15,11 @@ mod redesign_prepare;
 pub mod scalar_locals;
 pub mod specialize;
 pub mod successor;
-mod syntax;
+pub use vita_foundation::compile;
 
 pub use diagnostic::Diagnostic;
 pub use editor::{EditorAnalysis, EditorDiagnostic, EditorHover, analyze_redesign_buffer};
 pub use ir::Program;
-
-pub fn compile(source: &str) -> Result<Program, Diagnostic> {
-    check::check(syntax::parse(source)?)
-}
 
 /// Check a redesign program and resolve imports relative to its source file.
 pub fn compile_redesign_file(path: &std::path::Path) -> Result<Program, Diagnostic> {

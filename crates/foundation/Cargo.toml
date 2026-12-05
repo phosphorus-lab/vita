@@ -1,0 +1,9 @@
+[package]
+name = "vita-foundation"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+vita-core = { path = "../vita" }
+vita-parser = { path = "../parser" }

@@ -577,6 +577,9 @@ impl Checker<'_> {
             | ExpressionKind::IncrementProven(_)
             | ExpressionKind::Move(_) => {}
             ExpressionKind::Parallel { .. }
+            | ExpressionKind::Time { .. }
+            | ExpressionKind::Sync { .. }
+            | ExpressionKind::ThreadCount
             | ExpressionKind::Primitive { .. }
             | ExpressionKind::Storage { .. }
             | ExpressionKind::CTextCall { .. }

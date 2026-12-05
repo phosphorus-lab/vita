@@ -302,6 +302,7 @@ version = "0.0.1"
 dependencies = [
  "vita-codegen",
  "vita-core",
+ "vita-foundation",
  "vita-parser",
 ]
 
@@ -318,11 +319,20 @@ name = "vita-codegen"
 version = "0.0.1"
 dependencies = [
  "vita-core",
+ "vita-foundation",
 ]
 
 [[package]]
 name = "vita-core"
 version = "0.0.1"
+
+[[package]]
+name = "vita-foundation"
+version = "0.0.1"
+dependencies = [
+ "vita-core",
+ "vita-parser",
+]
 
 [[package]]
 name = "vita-lsp"
