@@ -54,14 +54,24 @@ pub(super) fn emit(
     let [CellProjection::Index(at)] = path.as_slice() else {
         return None;
     };
-    if body.returns
-        || !body.locals.is_empty()
-        || *local != index
-        || bound == index
-        || word_local(at)? != index
-    {
+    if body.returns || !body.locals.is_empty() || *local != index || bound == index {
         return None;
     }
+    let origin = match &at.kind {
+        _ if word_local(at) == Some(index) => None,
+        ExpressionKind::CheckedBinary {
+            operation: Binary::Subtract,
+            left,
+            right,
+        } if word_local(left) == Some(index) => {
+            let base = word_local(right)?;
+            if base == index {
+                return None;
+            }
+            Some(base)
+        }
+        _ => return None,
+    };
     let ExpressionKind::Integer(fill) = dense_array::fresh_element(value)?.kind else {
         return None;
     };
@@ -116,7 +126,25 @@ pub(super) fn emit(
     let nonempty = emitter.value(format!("icmp ult i64 {start}, {end}"));
     emitter.conditional(&nonempty, &validate, &joined);
     emitter.label(&validate);
-    let range = emitter.value(format!("icmp ule i64 {end}, {length}"));
+    // A segmented buffer can be addressed by an absolute loop index minus
+    // its fixed origin. Do the subtraction once. A wrapped result is never
+    // used as an address unless the lower bound and the full window pass.
+    let origin = origin.map(|slot| emitter.value(format!("load i64, ptr %slot.{slot}")));
+    let (start, end, range) = if let Some(base) = &origin {
+        let lower = emitter.value(format!("icmp uge i64 {start}, {base}"));
+        let first = emitter.value(format!("sub i64 {start}, {base}"));
+        let limit = emitter.value(format!("sub i64 {end}, {base}"));
+        let upper = emitter.value(format!("icmp ule i64 {limit}, {length}"));
+        let window = emitter.value(format!("and i1 {lower}, {upper}"));
+        // The final source-level increment may overshoot end. The fast path
+        // allows steps up to length, so reserve that much room at the top.
+        let headroom = emitter.value(format!("icmp ule i64 {end}, {}", u64::MAX - length as u64));
+        let safe = emitter.value(format!("and i1 {window}, {headroom}"));
+        (first, limit, safe)
+    } else {
+        let range = emitter.value(format!("icmp ule i64 {end}, {length}"));
+        (start, end, range)
+    };
     let stride = match step {
         Step::Local(local) => emitter.value(format!("load i64, ptr %slot.{local}")),
         Step::Table {
@@ -186,7 +214,11 @@ pub(super) fn emit(
     emitter.line(format!("{next} = add nuw i64 {at}, {stride}"));
     emitter.branch(&tail);
     emitter.label(&done);
-    emitter.line(format!("store i64 {at}, ptr %slot.{index}"));
+    let final_index = match origin {
+        Some(base) => emitter.value(format!("add nuw i64 {at}, {base}")),
+        None => at,
+    };
+    emitter.line(format!("store i64 {final_index}, ptr %slot.{index}"));
     emitter.branch(&joined);
     emitter.label(&checked);
     Some(joined)

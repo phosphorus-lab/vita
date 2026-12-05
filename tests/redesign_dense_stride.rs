@@ -75,3 +75,48 @@ fn stride_depending_on_the_changing_index_stays_checked() {
     assert!(!llvm::emit(&program).contains("dense.stride.group"));
     assert_program(&program, "0\n");
 }
+
+fn window(start: u64, end: u64, base: u64, step: u64) -> Program {
+    let source = format!(
+        r#"
+        $a = [0,0,0,0,0,0,0,0,0,0];
+        $base:usize={base}; $i:usize={start}; $end:usize={end}; $step:usize={step};
+        * i < end {{ a[i-base]=7; i+=step; }}
+        print(i);
+        $j:usize=0;
+        * j < 10 {{ print(a[j]); j+=1; }}
+    "#
+    );
+    let (program, _) = scalar_locals::optimize(&redesign::check(&source).unwrap());
+    assert!(llvm::emit(&program).contains("dense.stride.group"));
+    program
+}
+
+#[test]
+fn relative_stride_keeps_the_absolute_index_and_exact_error() {
+    assert_program(
+        &window(101, 110, 100, 2),
+        "111\n0\n7\n0\n7\n0\n7\n0\n7\n0\n7\n",
+    );
+    assert_program(
+        &window(95, 94, 100, 3),
+        "95\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n",
+    );
+    assert_program(
+        &window(u64::MAX - 2, u64::MAX, u64::MAX - 2, 1),
+        "18446744073709551615\n7\n7\n0\n0\n0\n0\n0\n0\n0\n0\n",
+    );
+    for (start, end, base, step, kind) in [
+        (99, 110, 100, 2, FailureKind::Overflow),
+        (109, 112, 100, 2, FailureKind::Bounds),
+        (
+            u64::MAX - 2,
+            u64::MAX,
+            u64::MAX - 2,
+            3,
+            FailureKind::Overflow,
+        ),
+    ] {
+        assert_native_failure(&window(start, end, base, step), kind);
+    }
+}
