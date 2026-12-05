@@ -1,0 +1,64 @@
+#stdlib::c;
+
+// Each call owns one range of odd-candidate indices [low, stop).
+fn main() {
+    $params: usize[] = [0, 0, 0];
+    c::write_buffer("range", &params);
+    $limit = params[0] + 0;
+    $low = params[1] + 0;
+    $stop = params[2] + 0;
+    $root: usize = 0;
+    * (root + 1) * (root + 1) <= limit { root += 1; }
+    $base: i32[] = [0 /* sieve-odd base */];
+    $primes: usize[] = [0 /* sieve-odd primes */];
+    $next: usize[] = [0 /* sieve-odd next */];
+    $prime_count: usize = 0;
+    $p: usize = 3;
+    * p <= root {
+        ? base[(p - 3) / 2] == 0 {
+            // Record the candidate’s numeric value for subsequent segments.
+            primes[prime_count] = p + 0;
+            $first = (p * p - 3) / 2;
+            ? first < low { first += ((low - first + p - 1) / p) * p; }
+            next[prime_count] = first + 0;
+            prime_count += 1;
+            $multiple = p * p;
+            * multiple <= root {
+                base[(multiple - 3) / 2] = 1;
+                multiple += 2 * p;
+            }
+        }
+        p += 2;
+    }
+    $count: usize = 0;
+    $active: usize = 0;
+    $flags: i32[] = [0 /* sieve-odd flags */];
+    * low < stop {
+        $length = (stop - low).min(6144);
+        $high = low + length;
+        * active < prime_count && (primes[active] * primes[active] - 3) / 2 < high { active += 1; }
+        $i: usize = 0;
+        * i < length {
+            flags[i] = 0;
+            i += 1;
+        }
+        p = 0;
+        * p < active {
+            i = next[p] - low;
+            * i < length {
+                flags[i] = 1;
+                i += primes[p];
+            }
+            next[p] = low + i;
+            p += 1;
+        }
+        i = 0;
+        * i < length {
+            ? flags[i] == 0 { count += 1; }
+            i += 1;
+        }
+        low = high;
+    }
+    $answer = [count];
+    c::read_buffer("total", answer);
+}
