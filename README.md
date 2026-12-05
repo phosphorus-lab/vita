@@ -292,6 +292,10 @@ ln -s "$PWD/editors/nvim/syntax/vita.vim" "$nvim_config/syntax/vita.vim"
 
 New Vita buffers use the active color scheme. In an open Vita buffer, run `:setlocal syntax=vita` to load the highlighter immediately.
 
+## Benchmarks
+
+The [native benchmark suite](benchmarks/native/README.md) compares Vita, C, and Rust executables on eight workloads and records checksums, wall time, peak RSS, and CPU counters.
+
 ## Development
 
 ```sh

@@ -1,0 +1,20 @@
+#stdlib::io;
+#stdlib::process;
+
+fn input() -> i32 {
+    process::argc() != 2 ? { process::exit(2); }! {};
+    $size = i32::parse(process::arg(1)) => {
+        Result::Ok(value) => value,
+        Result::Err(_) => { process::exit(2); 0 },
+    };
+    size < 0 || size > 46 ? { process::exit(2); }! {};
+    size
+}
+
+fn fib(n: i32) -> i32 {
+    n < 2 ? { n }! { fib(n - 1) + fib(n - 2) }
+}
+
+fn main() {
+    io::writeln(fib(input()));
+}

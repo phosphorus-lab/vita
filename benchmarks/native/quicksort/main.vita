@@ -1,0 +1,63 @@
+#stdlib::{io, process};
+
+fn block() -> usize[256] { [0 /* block */] }
+
+fn sort(data: usize[][256], start: usize, end: usize) {
+    // Shared writes update the caller's blocks. The pivot and swapped value are copies.
+    $lo = start;
+    $hi = end;
+    * hi - lo > 1 {
+        $pivot_index = lo + (hi - lo) / 2;
+        $last = hi - 1;
+        $pivot = data[pivot_index / 256][pivot_index % 256] + 0;
+        &data[pivot_index / 256][pivot_index % 256] = data[last / 256][last % 256];
+        $at = lo;
+        $i = lo;
+        * i < last {
+            $value = data[i / 256][i % 256] + 0;
+            ? value < pivot {
+                &data[i / 256][i % 256] = data[at / 256][at % 256];
+                &data[at / 256][at % 256] = value;
+                at += 1;
+            }
+            i += 1;
+        }
+        &data[last / 256][last % 256] = data[at / 256][at % 256];
+        &data[at / 256][at % 256] = pivot;
+
+        // Recurse on the smaller partition to bound stack depth.
+        ? at - lo < hi - at - 1 {
+            sort(data, lo, at);
+            lo = at + 1;
+        }! {
+            sort(data, at + 1, hi);
+            hi = at;
+        }
+    }
+}
+
+fn main() {
+    $size = usize::parse(process::arg(1)).unwrap();
+    ? size == 0 || size > 10000000 { process::exit(1); }
+    $data: usize[][256] = [block() /* blocks */];
+
+    ? size > data.len() * 256 { process::exit(1); }
+
+    $state: usize = 1;
+    $i: usize = 0;
+    * i < size {
+        state = (state * 48271) % 2147483647;
+        data[i / 256][i % 256] = state;
+        i += 1;
+    }
+
+    sort(data, 0, size);
+    $checksum: usize = 0;
+    i = 0;
+    * i < size {
+        $value = data[i / 256][i % 256];
+        checksum = (checksum + (i + 1) * value) % 1000000007;
+        i += 1;
+    }
+    io::writeln(checksum);
+}

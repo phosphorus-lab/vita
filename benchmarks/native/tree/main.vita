@@ -1,0 +1,45 @@
+#stdlib::io;
+#stdlib::process;
+
+fn input() -> i32 {
+    process::argc() != 2 ? { process::exit(2); }! {};
+    $size = i32::parse(process::arg(1)) => {
+        Result::Ok(value) => value,
+        Result::Err(_) => { process::exit(2); 0 },
+    };
+    size < 0 || size > 19 ? { process::exit(2); }! {};
+    size
+}
+
+enum Tree { Empty, Branch(Node) }
+
+struct Node {
+    value: i64,
+    left: Tree,
+    right: Tree,
+}
+
+fn build(depth: i32, value: i64) -> Tree {
+    depth < 0 ? {
+        Tree::Empty
+    }! {
+        $node: Node = .{
+            value = value,
+            left = build(depth - 1, value * 2),
+            right = build(depth - 1, value * 2 + 1),
+        };
+        Tree::Branch(node)
+    }
+}
+
+fn sum(tree: Tree) -> i64 {
+    tree => {
+        Tree::Empty => 0,
+        Tree::Branch(node) => node.value + sum(node.left) + sum(node.right),
+    }
+}
+
+fn main() {
+    $tree = build(input(), 1);
+    io::writeln(sum(tree));
+}

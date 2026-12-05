@@ -1,0 +1,19 @@
+#stdlib::process;
+
+fn main() {
+    $limit = i32::parse(process::arg(1)).unwrap();
+    $checksum: usize = 0;
+    $iteration = 0;
+    * iteration < limit {
+        $value = iteration % 100000;
+        $record = str::format("reading={value};status=ok");
+        $payload = str::slice(record, 8, record.byte_len());
+        $index: usize = 0;
+        * index < payload.byte_len() {
+            checksum = (checksum * 33 + payload.byte_at(index)) % 1000003;
+            index += 1;
+        }
+        iteration += 1;
+    }
+    print(checksum);
+}

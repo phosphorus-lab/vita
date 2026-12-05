@@ -1,0 +1,58 @@
+#stdlib::{io, process};
+
+fn main() {
+    $limit = usize::parse(process::arg(1)).unwrap();
+    ? limit == 0 || limit > 100000000 { process::exit(1); }
+
+    $base: i32[] = [0 /* base */];
+    $segment: i32[] = [0 /* segment */];
+    $root: usize = 0;
+    * (root + 1) * (root + 1) <= limit { root += 1; }
+
+    $prime: usize = 2;
+    * prime * prime <= root {
+        ? base[prime] == 0 {
+            $multiple = prime * prime;
+            * multiple <= root {
+                base[multiple] = 1;
+                multiple += prime;
+            }
+        }
+        prime += 1;
+    }
+
+    $count: usize = 0;
+    $low: usize = 2;
+    * low <= limit {
+        $remaining = limit - low + 1;
+        $length = remaining < 4096 ? { remaining }! { 4096 };
+        $high = low + length;
+        $i: usize = 0;
+        * i < length {
+            segment[i] = 0;
+            i += 1;
+        }
+
+        prime = 2;
+        * prime <= root && prime * prime < high {
+            ? base[prime] == 0 {
+                $first = ((low + prime - 1) / prime) * prime;
+                $square = prime * prime;
+                $multiple = first < square ? { square }! { first };
+                * multiple < high {
+                    segment[multiple - low] = 1;
+                    multiple += prime;
+                }
+            }
+            prime += 1;
+        }
+
+        i = 0;
+        * i < length {
+            ? segment[i] == 0 { count += 1; }
+            i += 1;
+        }
+        low = high;
+    }
+    io::writeln(count);
+}

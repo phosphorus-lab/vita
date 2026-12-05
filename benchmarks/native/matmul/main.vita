@@ -1,0 +1,67 @@
+#stdlib::{io, process};
+
+fn row() -> f64[] { [0.0 /* row */] }
+
+fn matrix() -> f64[][] { [row() /* rows */] }
+
+fn main() {
+    $size = usize::parse(process::arg(1)).unwrap();
+    ? size == 0 || size > 1024 { process::exit(1); }
+
+    $a = matrix();
+    $bt = matrix();
+    ? a.len() != size { process::exit(1); }
+
+    $left: f64 = 1.0;
+    $right: f64 = 1.0;
+    $i: usize = 0;
+    * i < size {
+        $j: usize = 0;
+        * j < size {
+            a[i][j] = left;
+            bt[i][j] = right;
+            left += 1.0;
+            right += 1.0;
+            ? left == 14.0 { left = 1.0; }
+            ? right == 18.0 { right = 1.0; }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    $checksum: f64 = 0.0;
+    $weight: f64 = 1.0;
+    i = 0;
+    * i < size {
+        $arow = a[i];
+        $j: usize = 0;
+        * j < size {
+            $brow = bt[j];
+            $sum: f64 = 0.0;
+            $k: usize = 0;
+            * k < size {
+                sum += arow[k] * brow[k];
+                k += 1;
+            }
+            checksum += weight * sum;
+            weight += 1.0;
+            ? weight == 8.0 { weight = 1.0; }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    // The checksum is an exact integer below 2^53. Extract its bits for decimal output.
+    $value: u64 = 0;
+    $bit: u64 = 4503599627370496;
+    $magnitude: f64 = 4503599627370496.0;
+    * bit > 0 {
+        ? checksum >= magnitude {
+            value += bit;
+            checksum -= magnitude;
+        }
+        bit /= 2;
+        magnitude /= 2.0;
+    }
+    io::writeln(value);
+}
