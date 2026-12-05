@@ -1,13 +1,17 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <langinfo.h>
 #include <limits.h>
+#include <locale.h>
+#include <poll.h>
 #include <spawn.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,7 +26,7 @@ typedef struct {
 int __vita_host_argc;
 char **__vita_host_argv;
 /* Vita copies each result before releasing this scratch allocation. */
-static char *retained;
+static _Thread_local char *retained;
 
 void __vita_host_release(void) {
     if (retained) {
@@ -307,7 +311,117 @@ BINDING(replace) {
     return literal("", out);
 }
 
-BINDING(command) {
+static int terminal_columns(int fd) {
+    if (!isatty(fd)) return 0;
+    struct winsize size;
+    return ioctl(fd, TIOCGWINSZ, &size) == 0 && size.ws_col ? size.ws_col : 80;
+}
+
+BINDING(terminal_width) {
+    long fd = integer((Text){input, length});
+    return integer_result(fd >= 0 && fd <= 2 ? terminal_columns((int)fd) : 0, out);
+}
+
+static bool status_supports_utf8(void) {
+    locale_t locale = newlocale(LC_CTYPE_MASK, "", (locale_t)0);
+    if (!locale) return false;
+    bool supported = strcmp(nl_langinfo_l(CODESET, locale), "UTF-8") == 0;
+    freelocale(locale);
+    return supported;
+}
+
+typedef struct {
+    Text label;
+    int done;
+    int total;
+} CommandStatus;
+
+static int status_label_bytes(Text label, int columns) {
+    size_t bytes = label.length < (size_t)columns ? label.length : (size_t)columns;
+    while (bytes && bytes < label.length && ((unsigned char)label.data[bytes] & 0xc0) == 0x80) --bytes;
+    return (int)bytes;
+}
+
+static void status_frame(CommandStatus status, unsigned frame, bool color, bool unicode) {
+    static const char eclipse[][5] = {"🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"};
+    static const char ascii[][2] = {"|", "/", "-", "\\"};
+    const char *icon = unicode ? eclipse[frame % 8] : ascii[frame % 4];
+    int width = terminal_columns(STDERR_FILENO) - 1; // Leave the last column free to avoid autowrap.
+    int icon_width = unicode ? 2 : 1;
+    const char *tint = color ? "\033[36m" : "";
+    const char *reset = color ? "\033[0m" : "";
+    // Overwrite in place, then erase only the unused tail of the old line.
+    if (status.total > 0) {
+        char count[32];
+        int count_width = snprintf(count, sizeof count, "%d/%d", status.done, status.total);
+        int room = width - count_width - icon_width - 4;
+        if (room > 0) {
+            int cells = room / 2;
+            if (cells > 16) cells = 16;
+            if (cells < 4) cells = 0;
+            int filled = (long long)status.done * cells / status.total;
+            char track[16 * 3 + 4 + 1]; // Up to 16 UTF-8 strokes and a moon.
+            char *end = track;
+            for (int i = 0; i <= cells; ++i) {
+                const char *part = i < filled ? (unicode ? "━" : "=") :
+                                   i == filled ? icon : (unicode ? "┄" : "-");
+                end = stpcpy(end, part);
+            }
+            fprintf(stderr, "\r%s%.*s  %s  %s%s\033[K", tint,
+                    status_label_bytes(status.label, room - cells), status.label.data, track, count, reset);
+        } else {
+            fprintf(stderr, "\r%s%s%s\033[K", tint, width >= count_width ? count : "", reset);
+        }
+    } else if (width > icon_width) {
+        fprintf(stderr, "\r%s%s %.*s%s\033[K", tint, icon,
+                status_label_bytes(status.label, width - icon_width - 1), status.label.data, reset);
+    } else {
+        fputs("\r\033[K", stderr);
+    }
+    fflush(stderr);
+}
+
+// Keep complete child output lines above the status. Never paint over an
+// unfinished line, even when it arrives in multiple pipe reads.
+static void relay_with_status(int fd, CommandStatus display) {
+    struct pollfd watch = {.fd = fd, .events = POLLIN};
+    unsigned frame = 0;
+    bool visible = true;
+    bool line_start = true;
+    const char *no_color = getenv("NO_COLOR");
+    bool color = !no_color || !*no_color;
+    bool unicode = status_supports_utf8();
+    status_frame(display, frame++, color, unicode);
+    while (true) {
+        int ready = poll(&watch, 1, line_start ? 100 : -1);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) fail("cannot monitor process output");
+        if (!ready) {
+            status_frame(display, frame++, color, unicode);
+            visible = true;
+            continue;
+        }
+        char data[4096];
+        ssize_t n = read(fd, data, sizeof data);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) fail("cannot read process output");
+        if (visible) {
+            fputs("\r\033[2K", stderr);
+            visible = false;
+        }
+        if (!n) break;
+        fwrite(data, 1, (size_t)n, stderr);
+        line_start = data[n - 1] == '\n';
+        // A final log line can arrive together with EOF; leave that line as-is.
+        if (line_start && !(watch.revents & POLLHUP)) {
+            status_frame(display, frame++, color, unicode);
+            visible = true;
+        }
+    }
+    close(fd);
+}
+
+static const char *command(const char *input, size_t length, size_t *out, CommandStatus display) {
     if (!length || !*input) fail("empty process command");
     size_t count = 1;
     for (size_t i = 0; i < length; ++i) {
@@ -326,7 +440,28 @@ BINDING(command) {
 
     if (fflush(NULL) == EOF) system_error("cannot flush output before starting", argv[0], errno);
     pid_t pid;
-    int error = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+    int pipefd[2];
+    posix_spawn_file_actions_t actions;
+    const char *term = getenv("TERM");
+    bool show = display.label.length && terminal_columns(STDERR_FILENO) > 0 && !(term && strcmp(term, "dumb") == 0);
+    if (show) {
+        if (pipe2(pipefd, O_CLOEXEC) < 0) fail("cannot create process output pipe");
+        struct stat stdout_stat, stderr_stat;
+        bool same_terminal = isatty(STDOUT_FILENO) && fstat(STDOUT_FILENO, &stdout_stat) == 0 &&
+                             fstat(STDERR_FILENO, &stderr_stat) == 0 &&
+                             stdout_stat.st_rdev == stderr_stat.st_rdev;
+        if (posix_spawn_file_actions_init(&actions) ||
+            posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO) ||
+            (same_terminal && posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO)))
+            fail("cannot redirect process output");
+    }
+    int error = posix_spawnp(&pid, argv[0], show ? &actions : NULL, NULL, argv, environ);
+    if (show) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(pipefd[1]);
+        if (error) close(pipefd[0]);
+        else relay_with_status(pipefd[0], display);
+    }
     if (error) {
         fprintf(stderr, "vita: cannot start '%s': %s\n", argv[0], strerror(error));
         free(argv);
@@ -340,6 +475,25 @@ BINDING(command) {
     free(argv);
     free(buffer);
     return integer_result(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), out);
+}
+
+BINDING(command) {
+    return command(input, length, out, (CommandStatus){0});
+}
+
+BINDING(command_status) {
+    Text args;
+    Text label = split(input, length, &args);
+    return command(args.data, args.length, out, (CommandStatus){.label = label});
+}
+
+BINDING(command_progress) {
+    Text rest, args;
+    long done = integer(split(input, length, &rest));
+    long total = integer(split(rest.data, rest.length, &rest));
+    Text label = split(rest.data, rest.length, &args);
+    if (total < 1 || total > INT_MAX || done < 0 || done > total) fail("invalid progress counts");
+    return command(args.data, args.length, out, (CommandStatus){label, (int)done, (int)total});
 }
 
 BINDING(exit) {
@@ -544,3 +698,11 @@ BINDING(publish_dir) {
     free(to);
     return literal(error ? "0" : "1", out);
 }
+
+#include "bytes.inc"
+
+#include "services.inc"
+
+#include "net.inc"
+#include "sync.inc"
+#include "thread.inc"

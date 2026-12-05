@@ -18,6 +18,8 @@ clang --target=x86_64-unknown-linux-gnu -std=gnu11 -O1 -fno-builtin -S -emit-llv
         s/ #[0-9]+//g
         s/^(define dso_local )/define internal /
         s/^(@__vita_host_arg[cv] = )dso_local /\1internal /
+        s/^(@(__vita_net_sockets|__vita_sync_registry) = )dso_local /\1internal /
+        s/@retained\b/@__vita_host_retained/g
         s/@\.str/@.vita.host.str/g
         s/%struct\./%vita.host.struct./g
     ' "$tmp"
