@@ -1,2 +1,4 @@
 /target/
 /build/
+/stdlib/build/
+/planets/*/build/

@@ -1,0 +1,21 @@
+[build]
+target_dir = "target/venus"
+
+[workspace.members]
+file = "planets/file"
+math = "planets/math"
+path = "planets/path"
+process = "planets/process"
+string = "planets/string"
+bytes = "planets/bytes"
+collections = "planets/collections"
+encoding = "planets/encoding"
+env = "planets/env"
+iter = "planets/iter"
+net = "planets/net"
+random = "planets/random"
+time = "planets/time"
+mem = "planets/mem"
+sync = "planets/sync"
+thread = "planets/thread"
+ffi = "planets/ffi"
