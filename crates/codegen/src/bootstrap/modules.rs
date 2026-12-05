@@ -226,6 +226,10 @@ pub(crate) static NETWORK: Module = Module {
             Type::Scalar(I64),
         ),
         ("net_recv", &[I64, WORD, WORD, WORD], Type::Scalar(I64)),
+        ("net_poll_setup", &[WORD, WORD, I64, WORD], Type::Unit),
+        ("net_poll_descriptor", &[WORD, WORD], Type::Scalar(I64)),
+        ("net_poll_events", &[WORD, WORD], Type::Scalar(WORD)),
+        ("net_poll_wait", &[WORD, WORD, I64], Type::Scalar(I64)),
         ("net_close_fd", &[I64], Type::Scalar(I64)),
     ],
 };

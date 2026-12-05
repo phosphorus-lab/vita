@@ -171,6 +171,7 @@ fn open(input: usize, size: usize, kind: usize, out: usize) -> usize {
     * entry != 0 {
         $family = net_load_int(entry + 4);
         $flags = net_load_int(entry + 8) + 524288; // SOCK_CLOEXEC
+        ? kind == 1 { flags = flags + 2048; } // SOCK_NONBLOCK on TCP listeners
         $protocol = net_load_int(entry + 12);
         fd = net_socket(family, flags, protocol);
         ? fd >= 0 {
@@ -196,14 +197,36 @@ fn tcp_connect(input: usize, size: usize, out: usize) -> usize { open(input, siz
 fn tcp_listen(input: usize, size: usize, out: usize) -> usize { open(input, size, 1, out) }
 fn udp_bind(input: usize, size: usize, out: usize) -> usize { open(input, size, 2, out) }
 
-fn tcp_accept(input: usize, size: usize, out: usize) -> usize {
+fn accept_connection(input: usize, size: usize, nonblocking: bool, out: usize) -> usize {
     $entry = lookup(parse(input, size), 1);
     ? entry == 0 { return literal(cstr("0invalid TCP listener handle"), out); }
     $listener = net_signed(load_word(entry + 16));
-    $fd = net_accept(listener, 524288);
-    * fd < 0 && net_errno() == 4 { fd = net_accept(listener, 524288); }
-    ? fd < 0 { return literal(cstr("0cannot accept TCP connection"), out); }
-    register(fd, 0, out)
+    * true {
+        $fd = net_accept(listener, 524288); // SOCK_CLOEXEC on the accepted stream
+        ? fd >= 0 { return register(fd, 0, out); }
+        $error = net_errno();
+        ? error == 4 { continue; } // EINTR
+        ? error != 11 { break; } // EAGAIN / EWOULDBLOCK
+        ? nonblocking { return literal(cstr("2"), out); }
+
+        // Preserve blocking accept on the nonblocking listener. A successful
+        // poll can race with a connection disappearing, so retry accept.
+        $pollfd = allocate(8);
+        net_poll_setup(pollfd, 0, listener, 1);
+        $status = net_poll_wait(pollfd, 1, -1);
+        * status < 0 && net_errno() == 4 { status = net_poll_wait(pollfd, 1, -1); }
+        deallocate(pollfd);
+        ? status < 0 { break; }
+    }
+    literal(cstr("0cannot accept TCP connection"), out)
+}
+
+fn tcp_accept(input: usize, size: usize, out: usize) -> usize {
+    accept_connection(input, size, false, out)
+}
+
+fn tcp_try_accept(input: usize, size: usize, out: usize) -> usize {
+    accept_connection(input, size, true, out)
 }
 
 fn local_port(input: usize, size: usize, out: usize) -> usize {
@@ -262,7 +285,7 @@ fn hex_reply(bytes: usize, size: usize, out: usize) -> usize {
     owned(buffer, length, out)
 }
 
-fn tcp_send(input: usize, size: usize, out: usize) -> usize {
+fn send_tcp(input: usize, size: usize, nonblocking: bool, out: usize) -> usize {
     $prefix = find_nul(input, size);
     $entry = lookup(parse(input, prefix), 0);
     ? entry == 0 || prefix == size { return literal(cstr("0invalid TCP stream handle"), out); }
@@ -275,12 +298,19 @@ fn tcp_send(input: usize, size: usize, out: usize) -> usize {
         return literal(cstr("0invalid or oversized hex payload"), out);
     }
     $fd = net_signed(load_word(entry + 16));
-    $sent = net_send(fd, buffer, count, 16384); // MSG_NOSIGNAL
-    * sent < 0 && net_errno() == 4 { sent = net_send(fd, buffer, count, 16384); }
+    $flags: usize = 16384; // MSG_NOSIGNAL
+    ? nonblocking { flags = flags + 64; } // MSG_DONTWAIT
+    $sent = net_send(fd, buffer, count, flags);
+    * sent < 0 && net_errno() == 4 { sent = net_send(fd, buffer, count, flags); }
+    $blocked = nonblocking && sent < 0 && net_errno() == 11;
     deallocate(buffer);
+    ? blocked { return literal(cstr("2"), out); }
     ? sent < 0 { return literal(cstr("0cannot send TCP data"), out); }
     number(net_unsigned(sent), out)
 }
+
+fn tcp_send(input: usize, size: usize, out: usize) -> usize { send_tcp(input, size, false, out) }
+fn tcp_try_send(input: usize, size: usize, out: usize) -> usize { send_tcp(input, size, true, out) }
 
 fn udp_send(input: usize, size: usize, out: usize) -> usize {
     $prefix = find_nul(input, size);
@@ -329,7 +359,7 @@ fn udp_send(input: usize, size: usize, out: usize) -> usize {
     number(net_unsigned(sent), out)
 }
 
-fn receive(input: usize, size: usize, kind: usize, out: usize) -> usize {
+fn receive(input: usize, size: usize, kind: usize, nonblocking: bool, out: usize) -> usize {
     $prefix = find_nul(input, size);
     $entry = lookup(parse(input, prefix), kind);
     ? entry == 0 || prefix == size { return literal(cstr("0invalid receive socket handle"), out); }
@@ -337,12 +367,15 @@ fn receive(input: usize, size: usize, kind: usize, out: usize) -> usize {
     ? limit == 0 || limit > 1048576 { return literal(cstr("0receive size is out of range"), out); }
     $flags: usize = 0;
     ? kind == 2 { flags = 32; } // MSG_TRUNC
+    ? nonblocking { flags = flags + 64; } // MSG_DONTWAIT
     $buffer = allocate(limit);
     $fd = net_signed(load_word(entry + 16));
     $count = net_recv(fd, buffer, limit, flags);
     * count < 0 && net_errno() == 4 { count = net_recv(fd, buffer, limit, flags); }
     ? count < 0 {
+        $blocked = nonblocking && net_errno() == 11;
         deallocate(buffer);
+        ? blocked { return literal(cstr("2"), out); }
         return literal(cstr("0cannot receive socket data"), out);
     }
     ? net_unsigned(count) > limit {
@@ -354,8 +387,78 @@ fn receive(input: usize, size: usize, kind: usize, out: usize) -> usize {
     reply
 }
 
-fn tcp_recv(input: usize, size: usize, out: usize) -> usize { receive(input, size, 0, out) }
-fn udp_recv(input: usize, size: usize, out: usize) -> usize { receive(input, size, 2, out) }
+fn tcp_recv(input: usize, size: usize, out: usize) -> usize { receive(input, size, 0, false, out) }
+fn tcp_try_recv(input: usize, size: usize, out: usize) -> usize { receive(input, size, 0, true, out) }
+fn udp_recv(input: usize, size: usize, out: usize) -> usize { receive(input, size, 2, false, out) }
+
+// Returns a packed pair (index + 1, flags) or zero if no socket is ready.
+fn poll_many(input: usize, size: usize, out: usize) -> usize {
+    $timeout_end = find_nul(input, size);
+    ? timeout_end == size { return literal(cstr("0invalid socket poll arguments"), out); }
+    $timeout = parse(input, timeout_end);
+    ? timeout > 2147483647 { return literal(cstr("0invalid socket poll timeout"), out); }
+
+    $offset = timeout_end + 1;
+    $count_end = find_nul(input + offset, size - offset);
+    ? count_end == size - offset { return literal(cstr("0invalid socket poll arguments"), out); }
+    $count = parse(input + offset, count_end);
+    ? count == 0 || count > 1024 { return literal(cstr("0invalid socket poll count"), out); }
+    offset = offset + count_end + 1;
+
+    // A Linux x86-64 pollfd has an i32 and two i16 fields.
+    $array = allocate(count * 8);
+    $index: usize = 0;
+    * index < count {
+        $handle_end = find_nul(input + offset, size - offset);
+        ? handle_end == size - offset {
+            deallocate(array);
+            return literal(cstr("0invalid socket poll arguments"), out);
+        }
+        $handle = parse(input + offset, handle_end);
+        offset = offset + handle_end + 1;
+        $interest_end = find_nul(input + offset, size - offset);
+        ? interest_end == size - offset {
+            deallocate(array);
+            return literal(cstr("0invalid socket poll arguments"), out);
+        }
+        $interest = parse(input + offset, interest_end);
+        ? interest != 1 && interest != 4 && interest != 5 {
+            deallocate(array);
+            return literal(cstr("0socket poll interest must be 1, 4, or 5"), out);
+        }
+        offset = offset + interest_end + 1;
+        $entry = load_word(find(handle));
+        $descriptor: i64 = -1;
+        ? entry != 0 { descriptor = net_signed(load_word(entry + 16)); }
+        ? entry == 0 { timeout = 0; }
+        net_poll_setup(array, index, descriptor, interest);
+        index = index + 1;
+    }
+
+    ? offset != size {
+        deallocate(array);
+        return literal(cstr("0invalid socket poll arguments"), out);
+    }
+    $status = net_poll_wait(array, count, net_signed(timeout));
+    ? status < 0 {
+        $error = net_errno();
+        deallocate(array);
+        ? error == 4 { return literal(cstr("0socket poll interrupted"), out); }
+        return literal(cstr("0cannot poll sockets"), out);
+    }
+    index = 0;
+    * index < count {
+        $events = net_poll_events(array, index);
+        ? net_poll_descriptor(array, index) < 0 { events = 32; }
+        ? events != 0 {
+            deallocate(array);
+            return number((index + 1) * 64 + events, out);
+        }
+        index = index + 1;
+    }
+    deallocate(array);
+    number(0, out)
+}
 
 fn close(input: usize, size: usize, out: usize) -> usize {
     $position = find(parse(input, size));

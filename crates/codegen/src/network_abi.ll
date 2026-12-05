@@ -15,6 +15,7 @@ declare i64 @send(i32, ptr, i64, i32)
 declare i64 @sendto(i32, ptr, i64, i32, ptr, i32)
 declare i64 @recv(i32, ptr, i64, i32)
 declare i32 @close(i32)
+declare i32 @poll(ptr, i64, i32)
 
 @__vita_net_sockets = hidden global ptr null
 
@@ -165,6 +166,44 @@ define internal i1 @__vita_raw_net_getsockname(i64 %descriptor, i64 %output) {
   %status = call i32 @getsockname(i32 %fd, ptr %address, ptr %length)
   %ok = icmp eq i32 %status, 0
   ret i1 %ok
+}
+
+define internal void @__vita_raw_net_poll_setup(i64 %array, i64 %index, i64 %descriptor, i64 %interest) {
+  %base = inttoptr i64 %array to ptr
+  %slot = getelementptr { i32, i16, i16 }, ptr %base, i64 %index
+  %fd = trunc i64 %descriptor to i32
+  store i32 %fd, ptr %slot, align 4
+  %requested = getelementptr { i32, i16, i16 }, ptr %slot, i32 0, i32 1
+  %events = trunc i64 %interest to i16
+  store i16 %events, ptr %requested, align 2
+  %returned = getelementptr { i32, i16, i16 }, ptr %slot, i32 0, i32 2
+  store i16 0, ptr %returned, align 2
+  ret void
+}
+
+define internal i64 @__vita_raw_net_poll_descriptor(i64 %array, i64 %index) {
+  %base = inttoptr i64 %array to ptr
+  %slot = getelementptr { i32, i16, i16 }, ptr %base, i64 %index
+  %fd = load i32, ptr %slot, align 4
+  %value = sext i32 %fd to i64
+  ret i64 %value
+}
+
+define internal i64 @__vita_raw_net_poll_events(i64 %array, i64 %index) {
+  %base = inttoptr i64 %array to ptr
+  %slot = getelementptr { i32, i16, i16 }, ptr %base, i64 %index
+  %returned = getelementptr { i32, i16, i16 }, ptr %slot, i32 0, i32 2
+  %flags = load i16, ptr %returned, align 2
+  %value = zext i16 %flags to i64
+  ret i64 %value
+}
+
+define internal i64 @__vita_raw_net_poll_wait(i64 %array, i64 %count, i64 %timeout_ms) {
+  %base = inttoptr i64 %array to ptr
+  %timeout = trunc i64 %timeout_ms to i32
+  %status = call i32 @poll(ptr %base, i64 %count, i32 %timeout)
+  %result = sext i32 %status to i64
+  ret i64 %result
 }
 
 define internal i64 @__vita_raw_net_close_fd(i64 %descriptor) {

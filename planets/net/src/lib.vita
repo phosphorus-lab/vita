@@ -3,6 +3,22 @@
 #stdlib::host;
 #stdlib::string;
 
+enum TcpAttempt<T> { Ready(T), WouldBlock }
+
+@fn tcp_would_block<T>(attempt: TcpAttempt<T>) -> bool {
+    attempt => {
+        TcpAttempt::Ready(_) => false,
+        TcpAttempt::WouldBlock => true,
+    }
+}
+
+@fn tcp_ready<T>(attempt: TcpAttempt<T>) -> Result<T, str> {
+    attempt => {
+        TcpAttempt::Ready(value) => Result::Ok(value),
+        TcpAttempt::WouldBlock => Result::Err("TCP operation would block"),
+    }
+}
+
 fn text(reply: str) -> Result<str, str> {
     $value = string::slice(reply, 1, reply.byte_len());
     ? string::starts(reply, "1") { return Result::Ok(value); }
@@ -32,6 +48,33 @@ fn number(reply: str) -> Result<i64, str> {
     number(host::text("net_tcp_accept", str::format("{listener}")))
 }
 
+fn try_number(reply: str) -> Result<TcpAttempt<i64>, str> {
+    ? reply == "2" { return Result::Ok(TcpAttempt::WouldBlock); }
+    number(reply) => {
+        Result::Ok(value) => Result::Ok(TcpAttempt::Ready(value)),
+        Result::Err(message) => Result::Err(message),
+    }
+}
+
+@fn tcp_try_accept(listener: i64) -> Result<TcpAttempt<i64>, str> {
+    try_number(host::text("net_tcp_try_accept", str::format("{listener}")))
+}
+
+@fn tcp_try_send_hex(stream: i64, hex: str) -> Result<TcpAttempt<i64>, str> {
+    try_number(host::text("net_tcp_try_send", str::format("{stream}\0{hex}")))
+}
+
+// A ready empty string indicates EOF. WouldBlock means no data was available.
+@fn tcp_try_recv_hex(stream: i64, limit: usize) -> Result<TcpAttempt<str>, str> {
+    ? limit == 0 || limit > 1048576 { return Result::Err("receive size is out of range"); }
+    $reply = host::text("net_tcp_try_recv", str::format("{stream}\0{limit}"));
+    ? reply == "2" { return Result::Ok(TcpAttempt::WouldBlock); }
+    text(reply) => {
+        Result::Ok(value) => Result::Ok(TcpAttempt::Ready(value)),
+        Result::Err(message) => Result::Err(message),
+    }
+}
+
 // The returned byte count may be smaller than the requested payload.
 @fn tcp_send_hex(stream: i64, hex: str) -> Result<i64, str> {
     net::tcp_send_hex(stream, hex)
@@ -57,6 +100,48 @@ fn number(reply: str) -> Result<i64, str> {
 
 @fn local_port(socket: i64) -> Result<i64, str> {
     number(host::text("net_local_port", str::format("{socket}")))
+}
+
+// Interests: readable (1), writable (4), or both (5).
+// Returns zero on timeout or readiness flags: readable (1), writable (4),
+// error (8), and hangup (16). A zero timeout checks without waiting.
+@fn poll(socket: i64, interest: i64, timeout_ms: i64) -> Result<i64, str> {
+    poll_set(str::format("{socket}\0{interest}\0"), 1, timeout_ms) => {
+        Result::Ok(ready) => {
+            ? ready[1] / 32 % 2 != 0 { return Result::Err("invalid socket handle"); }
+            Result::Ok(ready[1])
+        },
+        Result::Err(message) => Result::Err(message),
+    }
+}
+
+// Returns [index, readiness mask] for the first ready entry or [-1, 0]
+// on timeout. An invalid socket is reported at its index with mask 32.
+@fn poll_many(sockets: i64[], interests: i64[], timeout_ms: i64) -> Result<i64[2], str> {
+    $count = sockets.len();
+    ? count == 0 || count > 1024 || count != interests.len() {
+        return Result::Err("invalid socket poll count");
+    }
+    $entries = "";
+    $index: usize = 0;
+    * index < count {
+        $socket = sockets[index];
+        $interest = interests[index];
+        entries = str::format("{entries}{socket}\0{interest}\0");
+        index += 1;
+    }
+    poll_set(entries, count, timeout_ms)
+}
+
+// Like poll_many, with registrations encoded as repeated socket NUL interest
+// NUL fields. The count must match the encoded registrations.
+@fn poll_set(entries: str, count: usize, timeout_ms: i64) -> Result<i64[2], str> {
+    ? count == 0 || count > 1024 { return Result::Err("invalid socket poll count"); }
+    $input = str::format("{timeout_ms}\0{count}\0{entries}");
+    number(host::text("net_poll_many", input)) => {
+        Result::Ok(value) => Result::Ok([value / 64 - 1, value % 64]),
+        Result::Err(message) => Result::Err(message),
+    }
 }
 
 @fn close(socket: i64) -> bool { host::text("net_close", str::format("{socket}")) == "1" }

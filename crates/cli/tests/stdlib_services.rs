@@ -82,8 +82,57 @@ fn hosted_services_agree_in_all_modes() {
         $localhost = text(net::resolve("localhost"));
         require(localhost == "127.0.0.1" || localhost == "::1");
         $listener = number(net::tcp_listen("127.0.0.1", 0));
+        require(number(net::poll(listener, 1, 0)) == 0);
+        $poll_start = time::monotonic_ns();
+        require(number(net::poll(listener, 1, 5)) == 0);
+        require(time::monotonic_ns() - poll_start >= time::milliseconds(5));
+        net::tcp_try_accept(listener) => {
+            Result::Ok(attempt) => require(net::tcp_would_block(attempt)),
+            Result::Err(_) => process::exit(25),
+        };
         $client = number(net::tcp_connect("127.0.0.1", number(net::local_port(listener))));
+        require(number(net::poll(listener, 1, 1000)) % 2 == 1);
         $server = number(net::tcp_accept(listener));
+        require(number(net::poll(client, 5, 0)) == 4);
+        require(number(net::poll(server, 1, 0)) == 0);
+        net::tcp_try_recv_hex(server, 4) => {
+            Result::Ok(attempt) => require(net::tcp_would_block(attempt)),
+            Result::Err(_) => process::exit(26),
+        };
+        net::tcp_try_send_hex(client, "ab") => {
+            Result::Ok(attempt) => require(number(net::tcp_ready(attempt)) == 1),
+            Result::Err(_) => process::exit(27),
+        };
+        require(number(net::poll(server, 1, 1000)) % 2 == 1);
+        net::tcp_try_recv_hex(server, 4) => {
+            Result::Ok(attempt) => require(text(net::tcp_ready(attempt)) == "ab"),
+            Result::Err(_) => process::exit(28),
+        };
+        net::tcp_try_send_hex(client, "") => {
+            Result::Ok(attempt) => require(number(net::tcp_ready(attempt)) == 0),
+            Result::Err(_) => process::exit(29),
+        };
+        net::tcp_try_recv_hex(server, 4) => {
+            Result::Ok(attempt) => require(net::tcp_would_block(attempt)),
+            Result::Err(_) => process::exit(30),
+        };
+
+        net::poll(client, 8, 0) => {
+            Result::Ok(_) => process::exit(14),
+            Result::Err(reason) => require(reason == "socket poll interest must be 1, 4, or 5"),
+        };
+        net::poll(client, 1, -1) => {
+            Result::Ok(_) => process::exit(15),
+            Result::Err(reason) => require(reason == "invalid socket poll timeout"),
+        };
+        net::poll(client, 1, 2147483648) => {
+            Result::Ok(_) => process::exit(16),
+            Result::Err(reason) => require(reason == "invalid socket poll timeout"),
+        };
+        net::poll(0, 1, 0) => {
+            Result::Ok(_) => process::exit(17),
+            Result::Err(reason) => require(reason == "invalid socket handle"),
+        };
         net::tcp_send_hex(0, "zzz") => {
             Result::Ok(_) => process::exit(12),
             Result::Err(reason) => require(reason == "invalid TCP stream handle"),
@@ -93,6 +142,31 @@ fn hosted_services_agree_in_all_modes() {
             Result::Err(reason) => require(reason == "invalid or oversized hex payload"),
         };
         require(number(net::tcp_send_hex(client, "00FFaBcD")) == 4);
+        net::poll_many([listener, server], [1i64, 1i64], 1000) => {
+            Result::Ok(ready) => require(ready[0] == 1 && ready[1] % 2 == 1),
+            Result::Err(_) => process::exit(19),
+        };
+        net::poll_many([client, server], [4i64, 1i64], 0) => {
+            Result::Ok(ready) => require(ready[0] == 0 && ready[1] / 4 % 2 == 1),
+            Result::Err(_) => process::exit(20),
+        };
+        net::poll_many([listener, -1i64], [1i64, 1i64], 1000) => {
+            Result::Ok(ready) => require(ready[0] == 1 && ready[1] == 32),
+            Result::Err(_) => process::exit(21),
+        };
+        net::poll_many([listener], [1i64], 0) => {
+            Result::Ok(ready) => require(ready[0] == -1 && ready[1] == 0),
+            Result::Err(_) => process::exit(22),
+        };
+        net::poll_set(str::format("{client}\04\0"), 1, 0) => {
+            Result::Ok(ready) => require(ready[0] == 0 && ready[1] / 4 % 2 == 1),
+            Result::Err(_) => process::exit(23),
+        };
+        net::poll_set(str::format("{client}\04\0extra"), 1, 0) => {
+            Result::Ok(_) => process::exit(24),
+            Result::Err(reason) => require(reason == "invalid socket poll arguments"),
+        };
+        require(number(net::poll(server, 1, 1000)) % 2 == 1);
         $received = text(net::tcp_recv_hex(server, 4));
         * received.byte_len() < 8 {
             $remaining = 8usize - received.byte_len();
@@ -102,17 +176,40 @@ fn hosted_services_agree_in_all_modes() {
         }
         require(received == "00ffabcd");
         require(net::close(client));
+        net::poll(client, 1, 0) => {
+            Result::Ok(_) => process::exit(18),
+            Result::Err(reason) => require(reason == "invalid socket handle"),
+        };
+        $eof_events = number(net::poll(server, 1, 1000));
+        require(eof_events % 2 == 1 || eof_events / 16 % 2 == 1);
         require(!net::close(client));
         require(!net::close(1));
         net::tcp_accept(server) => { Result::Ok(_) => process::exit(6), Result::Err(_) => {} };
+        net::tcp_try_recv_hex(server, 4) => {
+            Result::Ok(attempt) => require(text(net::tcp_ready(attempt)) == ""),
+            Result::Err(_) => process::exit(31),
+        };
+        net::tcp_try_send_hex(client, "00") => {
+            Result::Ok(_) => process::exit(32),
+            Result::Err(reason) => require(reason == "invalid TCP stream handle"),
+        };
         require(text(net::tcp_recv_hex(server, 4)) == "");
         require(net::close(server));
+        $second_client = number(net::tcp_connect("127.0.0.1", number(net::local_port(listener))));
+        require(number(net::poll(listener, 1, 1000)) % 2 == 1);
+        net::tcp_try_accept(listener) => {
+            Result::Ok(attempt) => require(net::close(number(net::tcp_ready(attempt)))),
+            Result::Err(_) => process::exit(33),
+        };
+        require(net::close(second_client));
         require(net::close(listener));
 
         $udp = number(net::udp_bind("127.0.0.1", 0));
         $sender = number(net::udp_bind("127.0.0.1", 0));
         $port = number(net::local_port(udp));
+        require(number(net::poll(udp, 1, 0)) == 0);
         require(number(net::udp_send_hex(sender, "127.0.0.1", port, "0011ff")) == 3);
+        require(number(net::poll(udp, 1, 1000)) % 2 == 1);
         net::udp_recv(udp, 10) => {
             Result::Ok(data) => require(bytes::to_hex(data) == "0011ff"),
             Result::Err(_) => process::exit(7),

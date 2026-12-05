@@ -40,11 +40,15 @@ pub(super) fn native_bridge() -> &'static str {
             "tcp_listen",
             "udp_bind",
             "tcp_accept",
+            "tcp_try_accept",
             "local_port",
             "tcp_send",
+            "tcp_try_send",
             "udp_send",
             "tcp_recv",
+            "tcp_try_recv",
             "udp_recv",
+            "poll_many",
             "close",
         ] {
             writeln!(

@@ -218,11 +218,15 @@ mod platform {
         __vita_std_net_tcp_listen,
         __vita_std_net_udp_bind,
         __vita_std_net_tcp_accept,
+        __vita_std_net_tcp_try_accept,
         __vita_std_net_local_port,
         __vita_std_net_tcp_send,
+        __vita_std_net_tcp_try_send,
         __vita_std_net_udp_send,
         __vita_std_net_tcp_recv,
+        __vita_std_net_tcp_try_recv,
         __vita_std_net_udp_recv,
+        __vita_std_net_poll_many,
         __vita_std_net_close,
     );
 
