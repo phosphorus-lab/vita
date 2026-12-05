@@ -1,0 +1,25 @@
+#stdlib::bytes;
+#stdlib::host;
+#stdlib::string;
+
+// Park–Miller generator. Carry the returned value to the next call.
+@fn next(state: u64) -> u64 {
+    $seed = state % 2147483647;
+    ? seed == 0 { seed = 1; }
+    (seed * 48271) % 2147483647
+}
+
+@fn secure_hex(count: usize) -> Result<str, str> {
+    ? count > 1048576 { return Result::Err("random byte count is out of range"); }
+    $reply = host::text("random_secure", str::format("{count}"));
+    $value = string::slice(reply, 1, reply.byte_len());
+    ? string::starts(reply, "1") { return Result::Ok(value); }
+    Result::Err(value)
+}
+
+@fn secure(count: usize) {
+    secure_hex(count) => {
+        Result::Ok(hex) => bytes::from_hex(hex),
+        Result::Err(message) => bytes::error(message),
+    }
+}
