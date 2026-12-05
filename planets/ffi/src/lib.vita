@@ -1,0 +1,15 @@
+#stdlib::string;
+
+// Check the ASCII identifier used to name a C callback.
+@fn valid_symbol(name: str) -> bool {
+    $length = name.byte_len();
+    $initial = "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    ? length == 0 || string::find_ascii(name, 0, initial) != 0 { return false; }
+    $continuation = "0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    $offset: usize = 1;
+    * offset < length {
+        ? string::find_ascii(name, offset, continuation) != offset { return false; }
+        offset = offset + 1;
+    }
+    true
+}

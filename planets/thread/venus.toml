@@ -1,0 +1,7 @@
+[project]
+namespace = "stdlib"
+name = "thread"
+version = "0.0.1"
+
+[lib]
+source_dir = "src"
