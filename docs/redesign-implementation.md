@@ -1,6 +1,6 @@
 # Implementing the Vita redesign
 
-The [language draft](superpowers/specs/2026-12-03-vita-shared-bindings-design.md) defines the observable behavior. The redesign parser lives in `crates/parser`, its checker in `src/redesign`, and its command-line entry point in `crates/cli`. The `crates/vita` library defines Checked IR and diagnostics. The `crates/codegen` library emits LLVM IR. Its execution path goes through the same Checked IR, reference interpreter and LLVM emitter as the foundation frontend.
+The [language draft](../LANGUAGE.md) defines the observable behavior. The redesign parser lives in `crates/parser`, its checker in `src/redesign`, and its command-line entry point in `crates/cli`. The `crates/vita` library defines Checked IR and diagnostics. The `crates/codegen` library emits LLVM IR. The reference interpreter executes Checked IR directly.
 
 | Order | Work | Acceptance example |
 | --- | --- | --- |

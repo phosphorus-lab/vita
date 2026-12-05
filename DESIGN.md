@@ -1,10 +1,10 @@
 # Vita: Proof-Directed Ahead-of-Time Compilation
 
-**Status** Both source frontends target Checked IR. The interpreter, LLVM emitter, proof checkers and foundation observation runtime are implemented. See the [README](README.md) for supported commands and the [redesign implementation plan](docs/redesign-implementation.md) for the newer frontend.
+**Status** The `vitac` frontend targets Checked IR. The interpreter, LLVM emitter and proof checkers operate on that IR. See the [README](README.md) for supported commands and the [implementation plan](docs/redesign-implementation.md) for the compiler layout.
 
 **Date:** 2026-11-10.
 
-**Language baseline:** [Vita Language Semantics v0.0.1](LANGUAGE.md). The architecture extends beyond this initial language foundation; later milestones are not claims of implemented support.
+**Language baseline:** [Vita language design](LANGUAGE.md). The architecture extends beyond the initial compiler; later milestones are not claims of implemented support.
 
 **Context:** Vita is a systems language intended for applications and eventual SolitaOS kernel development. All language and compiler design and implementation belong in `vita/`; `solitaos/` is for OS-specific work. A small semantic Checked IR precedes LLVM IR, which remains the selected optimization and code-generation IR. Syntax, commands, and component names below remain proposals.
 
@@ -16,7 +16,7 @@ Build a **proof-directed ahead-of-time compiler with an optional analysis runtim
 
 The runtime does not replace the compiler, infer the meaning of the program, or enumerate every possible execution. It records evidence that helps an offline analyzer propose transformations. The compiler accepts those transformations only when it can establish their correctness, either unconditionally or behind a verified guard with an ordinary compiled fallback.
 
-The v0.0.1 foundation is a baseline compiler and reference interpreter. The first proof milestone follows with one redundant bounds-check rule; specialization and analysis-driven discovery come later. The eventual synthesis scope is **specializations and redundant-check elimination**, not arbitrary replacement algorithms. Ownership, lifetimes, and resource cleanup come from the language and compiler, never from frequency statistics.
+The v0.0.1 baseline consists of a compiler and reference interpreter. The first proof milestone follows with one redundant bounds-check rule; specialization and analysis-driven discovery come later. The eventual synthesis scope is **specializations and redundant-check elimination**, not arbitrary replacement algorithms. Ownership, lifetimes, and resource cleanup come from the language and compiler, never from frequency statistics.
 
 | Decision | Consequence |
 |---|---|
@@ -72,7 +72,7 @@ The modes above describe the target architecture. The first v0.0.1 implementatio
 
 ## 3. Language safety baseline
 
-The concrete proposed core rules, including recoverable errors and destruction order, are specified in [LANGUAGE.md](LANGUAGE.md). The list below includes longer-term requirements such as unsafe and kernel effect boundaries; those are not all part of the v0.0.1 core.
+See the [language draft](LANGUAGE.md) for the current shared-binding semantics and recoverable errors. The list below includes longer-term requirements such as unsafe and kernel effect boundaries; those are not all part of the v0.0.1 core.
 
 The language needs the following rules before profiling is useful:
 
@@ -197,7 +197,7 @@ The initial verifier supports local sequential regions and treats unknown effect
 
 ### Proof mechanisms
 
-Start with only the canonical loop bounds-check rule defined in [LANGUAGE.md](LANGUAGE.md). Replay its exact dominance, value identity, slice validity, and borrow conditions, and accept only the prescribed removal of one redundant check. Do not begin with an arbitrary Original/Replacement equivalence prover.
+Start with the canonical loop bounds-check rule implemented in [the proof checker](src/prove.rs). Replay its exact dominance, value identity, slice validity, and borrow conditions, and accept only the prescribed removal of one redundant check. Do not begin with an arbitrary Original/Replacement equivalence prover.
 
 Later rules may add intervals, affine loop induction, and selected bitvector-aware rewrites. Loop invariants require initialization, preservation, and use-site proofs; successful iterations alone establish none of these universally.
 
@@ -364,9 +364,9 @@ Logical components:
 | LLVM optimizer and native backend | Preserve explicitly lowered semantics; remain part of the trusted computing base. |
 | Reporting and artifact validation | Explain decisions and audit release dependencies. |
 
-### Milestone 1 — v0.0.1 foundation: semantics before learning
+### Milestone 1 — v0.0.1 compiler and interpreter
 
-Use [LANGUAGE.md](LANGUAGE.md) as the proposed semantic contract. Implement a small sequential hosted subset, semantic Checked IR, its reference interpreter, and baseline native compilation through LLVM. Expand ownership, cleanup, and restricted generics incrementally with explicit unsupported-feature diagnostics. Require zero-profile tests before adding instrumentation; no analysis runtime or general synthesis engine is needed for this foundation.
+Use [LANGUAGE.md](LANGUAGE.md) as the proposed semantic contract. Implement a small sequential hosted subset, semantic Checked IR, its reference interpreter, and baseline native compilation through LLVM. Expand ownership, cleanup, and restricted generics incrementally with explicit unsupported-feature diagnostics. Require zero-profile tests before adding instrumentation; no analysis runtime or general synthesis engine is needed for the baseline compiler.
 
 ### Milestone 2 — One end-to-end proved optimization
 
@@ -388,7 +388,7 @@ Choose one ISA and ABI; audit failure hooks, support symbols, stack policy, atom
 
 Consider proof-producing SMT, cross-function contracts, resource-lifetime optimizations, and constrained algorithm substitutions. Each new transformation family gets its own semantics, proof rules, counterexamples, and validation suite.
 
-The v0.0.1 foundation is milestone 1. Milestone 2 establishes the first proof-directed optimization; milestones 3–4 extend that baseline into an analysis-guided demonstration. These later capabilities must not be prerequisites for a safe baseline compiler.
+Milestone 1 establishes the v0.0.1 baseline. Milestone 2 establishes the first proof-directed optimization; milestones 3–4 extend that baseline into an analysis-guided demonstration. These later capabilities must not be prerequisites for a safe baseline compiler.
 
 ## 12. Validation and acceptance criteria
 
@@ -425,6 +425,6 @@ For kernel stages, include adversarial scheduling and device simulation, then ta
 - **Formal claims:** Checkable optimization proofs are the initial goal; whole-compiler verification and complete kernel correctness are not implied.
 - **Project boundary:** Vita language/compiler work belongs in `vita/`; SolitaOS-specific integration belongs in `solitaos/`. The experimental subset and current CLI are documented in [README.md](README.md); future workflow examples do not imply broader implemented support.
 
-Before implementation, confirm the first hosted target and failure-reporting interface, and review the proposed v0.0.1 rules in [LANGUAGE.md](LANGUAGE.md). That draft selects checked arithmetic, explicit recoverable results, deterministic ordinary cleanup, and non-unwinding fatal failures. Kernel targets, unsafe/FFI interfaces, and their failure policies remain later decisions; no profile-driven lifetime or synchronization changes are permitted.
+Before implementation, confirm the first hosted target and failure-reporting interface, and review the [language draft](LANGUAGE.md) and the [implemented subset](README.md) for checked arithmetic, explicit results, and automatic cleanup. Kernel targets, unsafe/FFI interfaces, and their failure policies remain later decisions; no profile-driven lifetime or synchronization changes are permitted.
 
 **Bottom line:** The debug runtime is a discovery instrument. The compiler remains the authority on semantics. Release code contains only the transformations that can be justified, along with whatever checks are still necessary.

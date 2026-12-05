@@ -296,6 +296,5 @@ cargo clippy --offline --workspace --all-targets -- -D warnings
 
 The native conformance tests verify LLVM IR with `opt`, compile with Clang at `-O0` and `-O2`, and compare native execution with the interpreter.
 
-- [Shared-binding language design](docs/superpowers/specs/2026-12-03-vita-shared-bindings-design.md) and [implementation milestones](docs/redesign-implementation.md)
-- [Compiler architecture](DESIGN.md) and [draft language specification](LANGUAGE.md)
-- [Foundation frontend](docs/foundation.md), including its syntax, proof rules, profiling and freestanding target
+- [Vita language design](LANGUAGE.md) and [implementation milestones](docs/redesign-implementation.md)
+- [Compiler architecture](DESIGN.md)

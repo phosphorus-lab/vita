@@ -2,7 +2,7 @@
 
 - Keep all language/compiler work in `vita/`; `solitaos/` is a separate OS project.
 - Read `README.md` for the implemented subset, `LANGUAGE.md` for proposed semantics, and `DESIGN.md` for longer-term architecture. Do not equate draft features with implemented support.
-- Use Rust/Cargo. The foundation currently has no external crates; prefer offline builds and tests.
+- Use Rust/Cargo. The compiler workspace has no external crates; prefer offline builds and tests.
 - Maintain the semantic Checked IR → LLVM IR → native pipeline. The reference interpreter executes Checked IR.
 - Keep language-required checks in all build modes. Observations never justify unchecked assumptions.
 - Explicitly reject unsupported language features. Do not silently introduce partial ownership, error-cleanup, or concurrency semantics.

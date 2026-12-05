@@ -1,271 +1,410 @@
-# Vita Language Semantics v0.0.1
+# Vita language design
 
-**Status:** Draft target specification. A smaller executable compiler/interpreter slice now exists; see [README.md](README.md) for implemented features and limits. Full conformance is not claimed.
+This draft describes the shared-binding language. The [README](README.md) documents the syntax and features implemented by `vitac`.
 
-The redesigned source language accepted by `vitac` is specified in the [shared bindings draft](docs/superpowers/specs/2026-12-03-vita-shared-bindings-design.md). The foundation syntax described here remains available through the `vita` binary.
+## Intent
 
-**Date:** 2026-11-10.
+For effortless efficiency, bindings can reuse an existing value. The programmer chooses whether a value update affects one binding or every binding that currently shares the value. The examples here cover local bindings in a single thread.
 
-**Scope:** Proposed semantics for a small, sequential systems-language core. This version identifies the specification, not a released toolchain. Syntax examples are illustrative; a complete grammar and ABI specification are separate work.
+## Approaches
 
-**Companion:** [Compiler architecture](DESIGN.md). This document defines the proposed source-language contract; the architecture document describes how to preserve and optimize it.
+- **Independent values at declaration.** Each name has independent value semantics. Shared mutation would need a separate alias declaration. Small scalar copies are cheap.
+- **Ordinary shared writes.** A declaration from a name shares its storage and a plain write changes every alias. A reader needs to account for aliases even at ordinary writes.
+- **Share on binding and choose at the update.** The redesign adopts this approach. An ordinary update affects one binding. The `&` marker makes a shared update visible at the point where it can occur.
 
-## 1. Core scope and priorities
+## Fundamental primitive types
 
-The first implementation must execute small programs through both a reference interpreter and LLVM without profiles or an analysis runtime. It must reject unsupported constructs explicitly rather than silently weaken their semantics.
+The first version of the redesign has this primitive type set.
 
-The proposed core includes integers, booleans, unit, functions, structured control flow, fixed-size arrays, tuples, structs, enums, shared/exclusive references, borrowed slices, explicit results, deterministic destruction, and a restricted form of generics. Implement these incrementally; an early compiler may support a clearly documented subset, but must not claim full conformance to this draft until that subset is complete.
+| Group | Names |
+| --- | --- |
+| Signed integers | `i32`, `i64`, `i128` |
+| Unsigned integers | `usize`, `u32`, `u64` |
+| Floating-point numbers | `f32`, `f64`, `f128` |
+| Boolean values | `bool` |
+| Text | `char`, `str` |
 
-The core excludes concurrency, atomics, MMIO, DMA, raw-pointer operations, user FFI/assembly, async functions, closures, trait objects, general operator overloading, implicit allocation, garbage collection, exception unwinding, and general algorithm synthesis. Kernel interfaces and a user-facing heap allocator require later specifications. General recursion is deferred until the target stack/resource policy is specified.
+### String storage
 
-Fundamental safety must come from language rules, static checks, and explicit runtime checks. A successful debug run is never a premise of the type system or ownership checker.
+The compiler chooses the backing storage for the text bytes of a `str`. A string literal uses stack storage when the compiler can establish that its bytes stay unchanged through all aliases and that the chosen stack frame covers the last use of every reference. Other strings use heap storage.
 
-## 2. Values, evaluation, and control flow
+A string returned by reference needs backing storage that covers the caller's uses. The rule uses heap storage when the compiler cannot establish a suitable stack frame. At last use, the stack space becomes reusable or the heap allocation is freed.
 
-### Value model
+## Local declarations
 
-- Integer types have explicit widths and signedness: `i8` through `i64`, `u8` through `u64`, and target-width `isize`/`usize`. Wider integers can be added later.
-- Integer literals must fit their contextual type; unconstrained literals are a type error rather than an implicit target-dependent conversion.
-- Array lengths are nonnegative compile-time constants representable as `usize`. No implicit array growth or allocation occurs.
-- Structs and enums are nominal types. Only the active enum variant owns initialized payload fields.
-- References are non-null, aligned, initialized, and valid for their statically established lifetime. Reference identity is not exposed as an integer in the core.
-- A slice is a borrowed, valid contiguous region plus a length. Empty slices are legal but do not permit element access. Constructing arbitrary descriptors from raw addresses is outside the core.
-- All values are initialized before use. A representation-level bit pattern that is invalid for a type cannot be created by safe core operations.
+In `$name = expression;`, the compiler infers the binding's type from the initializer and the available type context.
 
-### Evaluation order
+When the context leaves the numeric type open, an ordinary integer literal defaults to `i32`, a floating-point literal to `f32`, and an unsigned integer literal to `u32`. For example, `$n = 10;` infers `i32`, while `$n: i64 = 10;` uses the declared `i64`.
 
-Except for the assignment rule below, operands, tuple/array elements, constructor fields, and call arguments evaluate left to right. Constructor expressions list fields in declaration order. Boolean `&&` and `||` short-circuit. An `if` evaluates only its selected branch; matches are exhaustive and select exactly one arm.
-
-Each completed argument or constructor field is temporarily owned until transferred into the call or completed aggregate. If a later expression propagates a recoverable error, already initialized temporaries are cleaned up in reverse construction order. A fatal failure instead follows the abort policy in section 7.
-
-An assignment first evaluates its right-hand expression into an owned temporary, then evaluates the target place, including any index check. On success it drops the old value if that place is still initialized, then installs the new value. If target evaluation propagates a recoverable error, the temporary is cleaned up. A move during right-hand evaluation updates initialization state; assignment must not drop a value that has already moved. Borrowing rules apply throughout evaluation, with no implicit two-phase borrowing in this version.
-
-Returning evaluates and transfers the return value before cleaning up remaining callee-owned locals. A returned reference must not refer to storage destroyed by that cleanup. Function arguments become callee-owned on entry; parameters not moved out are cleaned up after body locals, in reverse parameter order.
-
-Loop ranges are half-open. `for index in 0..length` evaluates and captures `length` once, visits increasing `usize` indices, and performs no iterations when the bound is zero. Ordinary block exit, `break`, and `continue` clean up the scopes they leave.
-
-## 3. Arithmetic, checks, and observable behavior
-
-Checked integer arithmetic is the default in every build mode. Debug and release must agree on defined results and failures.
-
-| Operation | Proposed semantics |
-|---|---|
-| Integer addition, subtraction, multiplication, negation | Fail if the mathematical result is outside the destination type. |
-| Signed division | Truncate toward zero; fail on zero divisor or minimum signed value divided by minus one. |
-| Signed remainder | Follow truncating division and the dividend sign; fail on the same exceptional operands as signed division. |
-| Unsigned division/remainder | Fail on zero divisor. |
-| Bitwise operations | Operate on the specified fixed-width representation. |
-| Shifts | Fail for a negative count or a count at least the width; left shift is checked multiplication by a power of two; signed right shift sign-extends. |
-| Integer conversion | Widen only when value-preserving; narrowing or sign-changing conversions require an explicit range-checked operation. No implicit truncation. |
-| Slice/array indexing | Require a `usize` index strictly below length, plus valid storage and borrowing. |
-
-Explicit wrapping and saturating arithmetic can be supplied as distinct intrinsics; neither is the default. A fallible arithmetic API may return `Result` instead of aborting, but that is a distinct operation with distinct failure behavior.
-
-A runtime check that fails terminates through a defined, non-returning failure handler. It does not become undefined behavior and is not automatically converted into a recoverable `Err`.
-
-An optimization must preserve returned values, relevant memory effects, calls, resource transitions, and the order of defined failures relative to earlier observable effects. Removing a redundant check does not authorize removing another check, moving a destructor, or changing an error into an abort. Timing, binary size, and allocation addresses are not equivalence guarantees; timing/security policies require separate specifications.
-
-## 4. Ownership and inference
-
-### Moves and copies
-
-Values are moved by default when passed by value, returned, or assigned into another owning place. A move transfers responsibility for destruction and leaves the source place unavailable until reinitialized. There is no implicit cloning, reference counting, or allocation.
-
-The built-in `Copy` constraint permits duplication without ownership transfer. Integers, booleans, unit, and shared references are `Copy`; exclusive references are not. Arrays and tuples are `Copy` when their elements are. A user-defined aggregate may opt in only if every field is `Copy` and it has no custom destructor.
-
-A mutable binding permits replacement and exclusive borrowing; immutability does not prevent moving ownership out of the binding. Mutation through an exclusive reference requires a valid exclusive loan, not mutable access to unrelated aliases.
-
-### What is inferred
-
-The compiler infers local value types where constraints determine them, move/copy decisions from those types, and borrow extents from control-flow uses. It does not infer ownership from runtime history or from how frequently a path executes.
-
-Function parameter and return types declare the boundary contract:
-
-- `value: Resource` consumes a non-`Copy` value.
-- `value: &Resource` borrows shared access.
-- `value: &mut Resource` borrows exclusive access.
-
-At control-flow joins, a use is allowed only if the place is definitely initialized and available on every incoming path. Cleanup may use compiler-generated drop flags for values initialized or moved on only some paths. Loop analysis must reach a conservative static fixed point; profile evidence cannot resolve an ambiguous ownership state.
-
-### Restricted aggregate moves
-
-The core permits whole-value moves. Copying a `Copy` field is also allowed. Moving a non-`Copy` field out of an existing aggregate or indexed place is rejected in this initial model, avoiding general user-visible partially moved aggregates.
-
-A consuming match may destructure a whole value without a custom destructor and transfer its active payloads to new owners. Values with custom destructors cannot be destructured by moving out their fields. Constructor temporaries and conditional local initialization still require precise internal cleanup state.
-
-Disjoint-field borrow inference and more flexible partial moves are later extensions, not assumptions that the first checker needs to make.
-
-## 5. Borrowing across function boundaries
-
-### Borrow rules
-
-- A shared borrow permits reads and compatible shared borrows, but prohibits mutation or invalidation of its referent. Interior mutability is outside this core.
-- An exclusive borrow permits reads and writes and excludes conflicting access through the owner or other references.
-- Reborrowing an exclusive reference suspends the conflicting permissions of its parent reference until the child loan ends. A shared reborrow can temporarily restrict an exclusive reference to shared access.
-- Borrow duration follows possible uses, including uses through stored references, return values, and destructors. It is not merely the last direct expression naming the reference.
-- An owner cannot move, be replaced, or be destroyed while doing so would invalidate a live borrow.
-- The first implementation may conservatively treat projections of one aggregate as overlapping rather than accept unproved disjoint access.
-
-Borrowing checks are static and have no required production tracking runtime. The interpreter may assert their invariants for implementation testing, but those assertions do not replace compile-time checks.
-
-### Function signatures
-
-Lifetime relationships are explicit when a function returns or stores borrowed access. Input-only reference lifetimes may be implicit fresh parameters; a returned borrow must identify the input lifetime it depends on. Named lifetime parameters do not extend the life of an owner and are erased before native code generation.
-
-Illustrative syntax:
+A local declaration starts with `$` followed by the binding name. An optional type follows a colon. `$count: i32 = 10;` declares `count` as a signed 32-bit integer initialized to `10`.
 
 ```text
-enum AccessError {
-    Empty
+$a: i32 = 5;
+$b: i32 = a;
+b += 1; // a = 5, b = 6
+```
+
+A typed declaration uses the same sharing rules as the other binding examples. Here `b` starts by sharing the cell of `a` and detaches when written.
+
+## Conditionals
+
+A conditional expression places `?` after the condition. The selected block supplies the value of the expression.
+
+```text
+$grade = score >= 50 ? {
+    "pass"
+}! {
+    "fail"
+};
+```
+
+A conditional statement places `?` before the first condition. Each `!?` introduces another condition. Conditions are tested in order until one is true. The final `!` introduces the fallback block.
+
+```text
+? score >= 50 {
+    passed.add(1);
+}!? score >= 40 {
+    review.add(1);
+}! {
+    failed.add(1);
+}
+```
+
+## Match
+
+`value => { ... }` evaluates the value once and selects the first matching case in source order. Only that case runs. The wildcard `_` matches any remaining value.
+
+```text
+$score = grade => {
+    'A' => 90,
+    'B' => 80,
+    _   => 0,
+};
+```
+
+As an expression, the match yields the selected case's value and must cover every possible input. Cases for both `true` and `false` cover a `bool`. A standalone match runs the selected case for its effects.
+
+### Enum variants and payloads
+
+An enum variant can carry a value. In a match pattern such as `Reading::Ready(n)`, the name `n` binds the payload for the duration of that case. Matching both variants of `Reading` covers every possible value.
+
+```text
+enum Reading {
+    Ready(i32),
+    Pending,
 }
 
-fn first<'data, Element>(data: &'data [Element]) -> Result<&'data Element, AccessError> {
-    if data.len() == 0 {
-        return Err(AccessError.Empty)
+$value = reading => {
+    Reading::Ready(n) => n,
+    Reading::Pending   => 0,
+};
+```
+
+### Recursive aggregates
+
+Records and enums can refer to themselves or each other through fields and payloads. A recursive type must admit a finite value. An enum with a terminating variant can represent a list, and a record with an array of children that can be empty can represent a tree. A cycle of mandatory fields or payloads with no finite base is rejected. Generic recursion must reach a finite set of concrete type instances. Fields and payloads use the ordinary sharing and update rules.
+
+### Result
+
+`Result<D, E>` carries either a successful value of type `D` or an error of type `E`. Match patterns use the qualified `Enum::Variant` form even when the matched value's type is known.
+
+```text
+enum Result<D, E> {
+    Ok(D),
+    Err(E),
+}
+
+parse_int(input) => {
+    Result::Ok(n)    => counter.add(n),
+    Result::Err(err) => report_error(err),
+}
+```
+
+Vita has no `try` keyword. A function can pass an error to its caller by returning the value of a match expression.
+
+An explicit `return` inside a block, conditional expression or match arm exits the current function, method or closure. Its operand must match that function's result type. Only arms that reach the end of the expression must agree on the expression's type. For example, in `$n = ready ? { 4 }! { return "unavailable"; };` the binding receives an integer on the first path, and the function returns a string immediately on the second. Already evaluated effects are preserved and pending operands and assignments are skipped.
+
+```text
+fn parse_double(input: str) {
+    parse_int(input) => {
+        Result::Ok(n)    => Result::Ok(n * 2),
+        Result::Err(err) => Result::Err(err),
     }
-    return Ok(&data[0])
 }
 ```
 
-The result cannot outlive the borrow of `data`. Returning a reference to a local array is rejected. A function selecting between references to two inputs must declare a result lifetime compatible with both inputs; callers may supply shorter borrows of longer-lived owners.
+## Loops
 
-A non-`Copy` element cannot be moved through a shared or exclusive slice reference merely by indexing. Use a borrowed element, or an explicitly specified replacement operation that leaves the storage initialized.
+All three loop forms start with `*`. The header determines how the loop runs.
 
-Generic type parameters are invariant in this initial model. Checked lifetime shortening through reborrowing is supported; automatic variance inference, higher-ranked lifetime abstractions, and escaping closures are deferred. Structs or enums containing references must name and carry the associated lifetime requirements.
+| Form | Behavior |
+| --- | --- |
+| `* { ... }` | Repeat the block unconditionally. |
+| `* expression { ... }` | Evaluate the condition before each iteration. Run the block while the condition is true. |
+| `* statement { ... }` | The header specifies a `for` loop, as in the iteration binding below. |
 
-## 6. Restricted generics
+For example, `* n < 3 { n += 1; }` increments `n` while it is below three. The array example defines the behavior of the `$n:items` header. Which other statements may serve as loop headers is open.
 
-Generic functions and aggregates are checked against their declared constraints, then instantiated ahead of time for concrete types. No runtime type lookup, dictionary passing, or dynamic dispatch is implied.
+`* $n:items { ... }` visits the elements of an array in index order. Each iteration binds `n` to the current element and executes the block.
 
 ```text
-fn identity<Value>(value: Value) -> Value {
-    return value
-}
-
-fn duplicate<Value: Copy>(value: Value) -> (Value, Value) {
-    return (value, value)
+$sum = 0;
+* $n:[10, 20, 30] {
+    sum += n;
 }
 ```
 
-`identity` works for movable values without duplicating them. `duplicate` requires `Copy`; removing that constraint makes its body invalid for arbitrary `Value`.
+After the loop, `sum` is `60`.
 
-The initial constraint vocabulary is deliberately small: built-in `Copy` plus the lifetime relationships needed for references. `Drop` is a reserved destruction protocol, not a general user-defined trait system. An unconstrained generic cannot perform integer arithmetic or invoke unknown methods. General traits, specialization, generic numeric operators, and user-defined operator overloading are deferred.
+## Binding and update rules
 
-All reachable type instantiations must be finite. Polymorphic recursion and unbounded type-instantiation chains are rejected rather than handed to a runtime. Lifetimes are compile-time information and do not produce distinct runtime representations by themselves.
+1. `$a = 5;` initializes a new binding. `$b = a;` joins `b` to the same logical cell as `a`. A later declaration from either name joins the cell that name refers to at that point.
+2. `b = c;` rebinds `b` to the logical cell that `c` currently refers to. The assignment reuses that cell and changes only the reference held by `b`.
+3. `b += 1;` updates only `b`. If the cell is shared, `b` leaves that cell and receives its own value. This applies symmetrically to every binding in the group.
+4. `&b += 1;` updates the cell that `b` currently refers to. Every binding to that cell sees the new value.
+5. Passing `&b` to a function, as in `increment(&b)`, gives its parameter shared-write access to the cell of `b`.
+6. `&b = value;` replaces the contents of the cell captured from `b` before evaluating `value`. Whole arrays retain their shape on every axis, including runtime-sized axes. Whole structs and enums require the same nominal type. Every alias observes the replacement, while references to previous members keep their original cells.
 
-Each concrete instantiation lowers to Checked IR with its resolved types, effects, and layout dependencies. Later deduplication or inlining must preserve the same semantics; profiles never decide whether a generic body is well typed.
+An arithmetic update computes the checked result before changing a cell or moving a binding to another cell. Two independently declared values can be equal and still belong to different cells. In the shared-write examples, `&` grants access to a logical cell. The compiler chooses its physical representation.
 
-## 7. Recoverable errors and deterministic destruction
+## Examples
 
-### Explicit errors
+Each row starts with `$a = 5;` followed by `$b = a;`.
 
-`Result<Value, ErrorType>` is an ordinary owning enum with `Ok(Value)` and `Err(ErrorType)` variants. It is not an exception channel. Pattern matching consumes or borrows the result according to ordinary ownership rules.
+| Further operations | `a` | `b` |
+| --- | ---: | ---: |
+| `b += 1;` | 5 | 6 |
+| `a += 1;` | 6 | 5 |
+| `&b += 1;` | 6 | 6 |
+| `b += 1;` then `&b += 1;` | 5 | 7 |
 
-The propagation operator `?` is shorthand for a match: extract the success value, or transfer the error into the enclosing function result after cleaning up the scopes being exited. Initially, the error type must match exactly; no hidden conversion trait is required. The enclosing function must return a compatible `Result`.
+After the same declarations, adding `$c = b;` and then running `&b += 1;` makes `a`, `b`, and `c` all read `6`. With independent declarations `$a = 5;` and `$b = 5;`, `&b += 1;` produces `a = 5` and `b = 6`.
 
-For illustration, these functions return an owned `Output`:
+After `$a = 5;`, `$b = a;`, and `$c = 20;`, running `b = c;` and then `&b += 1;` gives `a = 5`, `b = 21`, and `c = 21`.
+
+## Methods with an implicit receiver
+
+A `struct` defines a data type that can be used on its own. An `impl` block adds functions and methods for that type. `Counter::init()` is called on the type, and `.{ ... }` constructs a fresh value of the enclosing type. An instance method receives the instance implicitly, and a leading dot accesses one of its fields. The parameter list contains only the explicit arguments. Declare a field as `field: T` or leave its type inferred with `field`. Generic struct fields require explicit types.
 
 ```text
-fn run(input: Input) -> Result<Output, Error> {
-    let first = acquire_first()?
-    let second = acquire_second()?
-    let output = process(&first, &second, input)?
-    return Ok(output)
+struct Counter {
+    value,
+}
+
+impl Counter {
+    fn init() {
+        .{
+            value = 10,
+        }
+    }
+
+    fn get() {
+        .value
+    }
+
+    fn add(n) {
+        .value += n;
+    }
 }
 ```
 
-If acquiring `second` returns `Err`, `second` was never initialized; `first` is destroyed, then the still-owned `input`, before the error leaves the function. If `process` returns `Err`, it has consumed `input`; the caller destroys `second` and then `first`, without dropping `input` again.
+For a generic struct, the impl header declares one type parameter per struct parameter in order. Given `struct Box<Item>`, a header of `impl Box<T>` binds `T` throughout the block, including method signatures and bodies. A struct named `T` in the surrounding module stays available outside that scope.
 
-### Destruction order
+In `b.get()`, `.value` reads the field on `b`. The receiver's access stays live through the call.
 
-1. On ordinary scope exit or recoverable propagation, destroy initialized, still-owned locals in reverse declaration order. Temporaries at the exit point are destroyed in reverse construction order before earlier locals.
-2. Moved-out values are not destroyed at their former location. A value transferred into a return result is owned by the caller.
-3. For an aggregate, invoke its custom destructor while its fields are valid, then destroy remaining owned fields in reverse declaration order. Arrays use reverse element order; tuples use reverse position order; enums destroy only the active payload.
-4. The compiler prevents moving fields out of a custom destructor receiver and prevents recursively invoking destruction on that same receiver. Borrowing rules also apply to destructor bodies.
-5. A destructor returns unit and cannot propagate a recoverable error to an implicit scope exit. It may handle a fallible operation internally; any fatal check failure follows the abort policy.
+## Field updates on shared records
 
-The compiler must ensure this destruction order is compatible with borrowed resources; it may reject a conflicting declaration/lifetime pattern rather than silently reorder destruction. Cleanup paths are generated from ownership and initialization state, never learned from observed exits.
+An ordinary write to a shared field creates separate storage for the new field value and changes the field reference for the receiver binding. Untouched shared fields keep their shared storage. If the bindings share a record's field mapping, the receiver needs its own mapping or an override for the updated field. The compiler can update a field in place when it can establish that the receiver is the only live way to access it.
 
-Fallible finalization is explicit, for example `try_close(&mut resource) -> Result<(), CloseError>`. The caller handles failure while retaining ownership. A successful close updates the resource state so later destruction does not close it twice. The destructor is not a channel for reporting a hidden close error.
+```text
+$counter = Counter::init();
+$other = counter;
+other.add(4);
+counter.get(); // 10
+other.get();   // 14
+```
 
-### Fatal failures
+The write in `add` gives `other.value` its own storage. If both records also had a `limit` field, their references to `limit` would still point to the same field storage.
 
-Bounds errors, default checked-arithmetic failures, and explicit abort terminate without unwinding. No destructor execution after a fatal failure is guaranteed; required earlier observable effects remain ordered before the failure. A destructor that aborts can prevent all later cleanup.
+### Shared writes through a receiver
 
-Recoverable errors therefore perform deterministic cleanup; fatal failures do not promise cleanup. Debug and release must preserve that distinction. External process termination and hardware failures are outside the language cleanup guarantee.
+Shared receiver calls follow the same `&` rule as `&b += 1;`. For each write, the target is the current logical cell of the field selected by the method. Every live reference to that cell sees the update. If an earlier ordinary write gave the field a separate cell, the shared write reaches that cell.
 
-## 8. Checked IR, reference interpretation, and LLVM
+If `player.pos` holds a struct, `&player.pos = next;` replaces its fields together. A previous binding to `player.pos` sees the new fields. A previous binding to `player.pos.x` keeps its original cell. For an enum, the variant and its active payload change together. The replacement must have the same nominal type, including type arguments. The destination shares the source's member cells. This rule also applies to a struct or enum selected by an array index. The target is selected before evaluating the right-hand side. Self-assignment succeeds, and a replacement that would introduce an ownership cycle fails before changing the destination.
 
-Use a small **semantic Checked IR** between the frontend and LLVM IR. This is an intentional separation: LLVM remains the optimization and code-generation infrastructure, but is not the only representation in the compiler.
+For a two-field `Counter`, start with `value = 10` and `limit = 20`, then create `$other = counter;`. In this example, `raise_limit(n)` adds to `.limit`, and the draft spelling `(&other).method()` denotes a call with shared-write permission. The rows show consecutive operations with both bindings available for inspection.
 
-Checked IR retains resolved types, explicit checked arithmetic and bounds operations, ownership/resource transitions, initialization state, branch/loop structure, and cleanup/failure edges. Scalars may use SSA; addressable values use typed storage slots with specified initialization and lifetime semantics.
+| Operation | `counter.value` | `other.value` | `counter.limit` | `other.limit` |
+| --- | ---: | ---: | ---: | ---: |
+| `other.add(4);` | 10 | 14 | 20 | 20 |
+| `(&other).raise_limit(1);` | 10 | 14 | 21 | 21 |
+| `(&other).add(1);` | 10 | 15 | 21 | 21 |
 
-`?` lowers to ordinary branches, moves, cleanup, and return. It introduces no hidden exception mechanism. Compiler-generated cleanup must be visible to the reference interpreter before LLVM lowering.
+The first write gives `other.value` a new cell. The next write reaches the `limit` cell that both records still share. The final write reaches the separate `value` cell now held by `other`.
 
-The reference interpreter executes this semantic IR using logical storage identities and explicit checks, not unrestricted native pointers. It must use the selected target integer widths and layout constraints even when running on a different host. Its observable output includes return/failure results and ordered test-visible effects such as destruction events.
+## Fixed arrays and slices
 
-LLVM lowering expands checked operations into appropriate intrinsics, comparisons, branches, loads/stores, calls, and terminal failure handling. It must guard exceptional division operands before executing a potentially undefined LLVM instruction and preserve observable cleanup/failure order. Borrowing facts justify accesses; they do not become unproved `noalias`, `inbounds`, or overflow promises.
+An array type such as `i32[3]` stores exactly three `i32` elements. Array indices have type `usize`. An index must be less than the array length. An out-of-range index is a bounds failure.
 
-The initial proof checker works on a small whitelist of Checked IR rules, not the full LLVM semantics. LLVM lowering, ordinary LLVM optimizations, and native code generation remain trusted components. LLVM module verification checks structural validity, not semantic preservation. Interpreter/native differential tests can reveal defects but do not prove the entire backend correct.
+In an array declaration, empty brackets take the length from the initializer. The element count must be known when the value is created and may be determined at runtime. For example, `$a: i32[] = [10, 20, 30];` declares an array of length three. Given a runtime `usize` value `n` within the slice bounds, `$middle: i32[] = a[0..n];` declares an array of length `n` that initially shares the selected element cells.
 
-Any later analysis runtime is independently optional. Its observations attach to stable Checked IR sites and propose transformations; neither the interpreter nor a baseline native build requires it.
+`$a = [10, 20, 30];` infers `i32[3]` because the elements default to `i32` and the literal contains three elements.
 
-## 9. First proof rule: a redundant loop bounds check
+Dimensions in a multidimensional array type are written outermost first. The declaration `$a: i32[2][3] = [[10, 20, 30], [40, 50, 60]];` creates an array with two rows of three `i32` values. `a[1][2]` selects `60`. Every axis can have its own length, and every sibling subarray must have the same shape. This rule applies recursively, so two planes in a three-dimensional array must agree in both their row count and their row length. All leaf elements have the same type. A dimension can be zero, as in `$a: i32[2][0] = [[], []];`.
 
-Do not start with a general-purpose equivalence prover. Start with one replayable rule for a canonical half-open array/slice loop.
+Empty brackets allow an axis to take its length from the value. For example, `i32[][3]` accepts any row count and requires three elements per row. `i32[][]` accepts any rectangular two-dimensional `i32` array. A whole-array rebind can change lengths on the axes declared with empty brackets. Assignment through an index that replaces a subarray must match the selected subarray's shape. A statically known mismatch is a compile error. A mismatch discovered while constructing a value or attempting an assignment is an array length failure. Successful assignments preserve the usual element sharing.
 
-The checker reconstructs all required facts from current Checked IR:
+A shared assignment such as `&obj.items = source;` or `&a[0] = source;` replaces the element mapping in the selected array cell. Both forms require the source to match the destination's existing shape on every axis. Assignment to the same field or index through a receiver or parameter with shared-write access follows this rule. The target and any indices are resolved before the right-hand expression runs. Aliases of the destination array see the new mapping. References to former elements and slices within the array retain their selected cells. The destination and source share the replacement's element cells and use independent mappings for ordinary writes. Self-assignment leaves the mapping intact. An assignment that would make the destination cell reachable through its new contents fails before it changes the mapping.
 
-- A valid, live slice and its length are captured for the loop, with borrowing that prevents invalidation.
-- The index has type `usize`; the true branch of `index < length` dominates the access.
-- The load uses that exact index value and that exact slice/length version, not a later reload or a different expression.
-- No intervening call or effect can invalidate the required storage or descriptor facts. Unknown effects cause rejection of this rule.
-- The replacement removes only that redundant bounds-failure branch, preserving the load, surrounding effects, cleanup, other checks, and loop control flow.
+An ordinary assignment such as `a[0] = source;` changes the indexed location through the receiving binding. Existing aliases to the previously selected subarray keep that subarray.
 
-The canonical zero-to-length loop is the first accepted shape. More elaborate induction, arithmetic discharge, loop rewrites, and guarded specialization need additional rules; they are not implied by this one.
+An array element follows the same sharing rule as a record field. An ordinary write separates the selected element if it is shared. A write through `&` updates the current cell of that element, and every reference to that cell sees the update. Other elements keep their existing references.
 
-A proof record identifies the rule, relevant control-flow/value/borrow facts, original IR, and expected replacement. The checker verifies the precise rewrite shape rather than accepting an arbitrary replacement program with a plausible range predicate. Unknown or malformed evidence retains the original check. No profile is needed to discover or justify this rule.
+```text
+$a: i32[3] = [10, 20, 30];
+$b: i32[3] = a;
 
-An accumulator overflow check remains unless a separate supported rule discharges it. The reference interpreter and native executable must also agree for zero-length inputs and all boundary cases.
+b[1] += 5;   // a[1] = 20, b[1] = 25
+&b[0] += 1;  // a[0] = 11, b[0] = 11
+```
 
-## 10. Implementation sequence and conformance cases
+A slice such as `a[0..2]` initially shares the current cells of elements `0` and `1`. The range excludes its upper endpoint. A write through a slice uses the same ordinary and shared update rules as array indexing.
 
-The **v0.0.1 foundation** is a baseline compiler and reference interpreter, not the complete proof-guided research pipeline:
+Both endpoints of `a[start..end]` have type `usize`. The range is valid when `start <= end <= len`, where `len` is the length of the view being sliced. Equal endpoints give an empty slice, including `a[len..len]`. A reversed range or an endpoint beyond the view's length is a bounds failure.
 
-1. Specify and implement an executable slice: fixed-width values, functions, control flow, arrays, and shared borrows; emit Checked IR and native code through LLVM.
-2. Add the ownership, exclusive-borrow, aggregate, result/cleanup, and restricted-generic rules in small tested increments. Identify unsupported features explicitly until implemented.
-3. Establish agreement between reference interpretation and zero-profile native execution, including checked failures and destruction order.
-4. As the first optimization milestone, add only the bounds-check rule from section 9.
-5. Only after that baseline and rule are validated, add independently enabled instrumentation and candidate discovery. This is later architecture work, not a prerequisite for v0.0.1.
+For a three-element array, `a[1..1]` and `a[3..3]` are empty. The ranges `a[2..1]` and `a[1..4]` fail the bounds check. For an empty array, `a[0..0]` is valid.
 
-Required conformance cases for the applicable implemented subset:
+A slice changes the length of its outermost axis and preserves the lengths of all inner axes. An empty slice of a matrix with three columns therefore has shape `[0][3]`, including when three was determined at runtime. Assigning it to an `i32[][]` binding preserves that shape. Two zero-row matrices with different column counts have different shapes and cannot appear together as sibling planes in a rectangular array. A typed empty literal uses the inner dimensions specified by its type, and trailing `[]` dimensions default to zero when the literal provides no length for them.
 
-| Case | Expected result |
-|---|---|
-| Use after moving a non-`Copy` local | Compile-time rejection. |
-| Read a local initialized on only one incoming branch | Compile-time rejection. |
-| Conflicting shared/exclusive loans | Compile-time rejection. |
-| Access a parent exclusive reference during a conflicting child reborrow | Compile-time rejection. |
-| Return a reference to local storage | Compile-time rejection. |
-| Return an input borrow within its declared lifetime | Accepted; access remains valid. |
-| Duplicate an unconstrained generic value | Compile-time rejection unless `Copy` is required. |
-| Propagate an error after initializing two owned locals | Reverse-order destruction, exactly once each when destructors return normally. |
-| Propagate an error during aggregate construction | Only initialized temporaries are destroyed. |
-| Return or move an owned value | No second destruction at the original location. |
-| Fatal checked-arithmetic or bounds failure | Defined non-unwinding failure; no subsequent cleanup guarantee. |
-| Signed minimum divided by minus one | Defined arithmetic failure in every build mode. |
-| Enter a zero-length loop | No element access; normal cleanup. |
-| Remove a bounds check but trigger unrelated overflow | Original overflow behavior remains. |
-| Delete all profiles or disable analysis support | Baseline semantics are unchanged. |
+### Logical indices and backing storage
 
-Compare normalized results and ordered observable events, not incidental native addresses or wall-clock timing. Freeze target configuration and semantic version for each comparison. Later performance comparisons against Rust or other LLVM-based languages must match overflow behavior, error/abort policy, allocation strategy, workload, and target features.
+Each array or slice view presents a contiguous logical index range. The compiler chooses how to lay out or share the backing storage. The mapping can use a base address and element stride, with exceptions for detached elements. A single range rule can describe consecutive elements with a common stride. A provable contiguous layout can use direct addressing.
 
-## 11. Decisions still requiring a separate specification
+Immediately after `b[1] += 5;` in the example above, `b` can use the original buffer as its base rule and one exception that maps index `1` to the new cell containing `25`.
 
-- Complete grammar, module/import rules, visibility, and diagnostics.
-- Initial target triple, supported layouts, calling convention, entry point, and exact abort/failure reporting interface.
-- Stack limits, recursion policy, resource exhaustion, and future allocation failure semantics.
-- User-facing unsafe/FFI, concurrency, kernel capabilities, and timing/security contracts.
-- Future traits, richer generic constraints, field-sensitive borrowing, and partial moves.
+A logical pointer into an array or slice identifies its captured view and an index. Advancing the pointer changes the logical index within that view. Dereferencing resolves the index using the view's mapping and observes the same bounds rule as indexing. A pointer advanced from `b[0]` to `b[1]` in the example reads `25`.
 
-These are explicit limits of the draft, not permission to infer unspecified behavior from debug runs. The proposed core rules above are the starting contract for implementing Vita v0.0.1 incrementally.
+A native interface that requires a contiguous span needs consecutive addresses in logical index order. A read-only call can borrow an existing contiguous span or use a temporary buffer assembled in that order.
+
+For a writable C call, the buffer initially contains the logical values in index order. On return, compare each element's final bit pattern with its entry value and commit only changes, in ascending index order. An ordinary argument applies ordinary indexed writes, preserving sharing for unchanged positions. A shared-write argument or a parameter with a shared grant updates the selected cells. If two changed positions share a cell, the later index supplies its final value. The C function may access the buffer only for the duration of the call. Direct access is permissible when it produces the same observable result as temporary storage and writeback.
+
+## Logical storage for compound values
+
+A compound type defines its logical positions. A record selects a position by field name, while an array or slice selects by index. The compiler resolves each selection to its backing cell. It can use direct addressing or compact mapping rules where sharing changes the layout. Nested paths such as `b.samples[1]` compose field and index selections.
+
+### Nested writes
+
+An ordinary write through a nested path detaches the selected leaf cell when it is shared. The receiving binding then resolves that path to the new cell. The compiler can represent the change with a mapping override. Unchanged fields and elements keep sharing their existing cells.
+
+Suppose `a` and `b` initially share a record whose `samples` array contains `[10, 20, 30]`. The binding `$saved = b.samples;` captures the current array reference. The following operations run in sequence.
+
+| Operation | `a.samples[1]` | `b.samples[1]` | `saved[1]` |
+| --- | ---: | ---: | ---: |
+| `b.samples[1] += 5;` | 20 | 25 | 20 |
+| `&saved[1] += 1;` | 21 | 25 | 21 |
+
+The first write detaches the path through `b`. The second writes the cell that `saved[1]` and `a.samples[1]` still share.
+
+An ordinary nested write captures the selected path before evaluating the right-hand side. A projected method call captures the receiver path before evaluating arguments. If evaluation replaces the contents of an ancestor aggregate through shared assignment, an ordinary write or method writeback rebuilds its destination using the captured path. Other aliases to that aggregate observe the shared replacement.
+
+## Function arguments and returned references
+
+Function and method parameters use bare names. Write `name: T` to declare a type or `name` to infer it from the call. An ordinary argument such as `a` initializes a local parameter binding to the same cell. An ordinary write through that parameter uses the detach-on-write rule. An argument marked `&a` grants the callee shared-write access to that cell, as with shared receiver access.
+
+```text
+fn inc(x) {
+    x += 1;
+    x
+}
+
+$a = 5;
+$b = inc(a);  // a = 5, b = 6
+$c = inc(&a); // a = 6, c = 6
+```
+
+The callee can also explicitly write through `&x` when `x` is an ordinary parameter. This writes to the cell that `x` currently refers to. The caller sees the update if its binding still refers to that cell.
+
+```text
+fn bump(x) {
+    &x += 1;
+}
+
+$a = 5;
+bump(a);
+a; // 6
+```
+
+A function result passes the current reference to the caller. A getter that returns a field passes the current reference to that field. The return establishes the caller's access before the callee releases its bindings, so a returned cell stays live through later uses in the caller.
+
+```text
+$counter = Counter::init();
+$n = counter.get();
+&n += 1;
+counter.get(); // 11
+```
+
+In the same example, an ordinary `n += 1;` would detach `n` on write. If a later ordinary field update instead detaches `counter.value`, `n` still refers to the cell that the first `get()` returned.
+
+## Anonymous functions
+
+An anonymous function encloses its parameters in vertical bars and takes the following expression as its body. Each parameter is written as `name: T` or `name`, just as in a named function. Calling the function evaluates that expression with the supplied arguments and returns its value.
+
+```text
+$double = |n: i32| n * 2;
+$result = double(5); // 10
+```
+
+A function automatically captures the outer local bindings its body uses when the anonymous function is created. For example, in `$advance = |n: i32| n + step;`, the captured binding initially shares the current cell of `step`. Rebinding the outer `step` leaves the captured binding on its original cell. A shared write through `&step` reaches the captured binding while both still share that cell.
+
+## Module visibility and imports
+
+A `fn` declaration is accessible within its module. `@fn` makes the function public to other modules. An `@fn` inside an `impl` makes that method public on an accessible type.
+
+```text
+#stdlib::io;
+#network::{http, https};
+```
+
+An import starts with `#` and uses `::` between path segments. `#stdlib::io;` binds the name `io` in the importing module. When the imported name is a module, its public items can be reached through that name, as in `io::print(...)`.
+
+A brace group imports several names from the same path. `#network::{http, https};` has the same effect as `#network::http;` followed by `#network::https;`.
+
+## Automatic free at last use
+
+During normal execution, Vita frees a value once, when the last live reference to its cell ends. A reference remains live while a later operation can use it to read or update the value, pass access to a call, or form another reference. A call keeps the access it receives live through its return. In `b = c;`, the source reference is the current one held by `c`, and subsequent uses of `b` apply to its new cell.
+
+Vita runs `free` as soon as the final use completes. A newly created value with no uses is freed immediately after its initializer completes successfully. If a branch decision rules out all remaining uses, `free` runs on the selected edge after the condition has finished evaluating.
+
+```text
+$a = create();
+$b = a;
+inspect(a);
+inspect(b);
+next();
+```
+
+Here `inspect` uses its argument for the duration of the call. Vita frees the shared value once after `inspect(b)` returns and before `next()` starts. In `$unused = create();`, with no later use of `unused`, Vita frees the value as soon as initialization completes.
+
+When a record's lifetime ends, its references to field storage end with it. Shared field storage follows the last-use rule across all records that still refer to it. A shared element follows the same rule across its arrays and slices. Any backing allocation must stay live while it holds storage for a field or element with a live reference.
+
+## Compiler responsibilities
+
+Logical cells describe which writes each binding sees. The compiler chooses the representation, including registers and stack slots, as long as it preserves those results. A local update can reuse storage when the compiler can establish that only the updated binding can observe the change. The first performance comparison should check the cost of tracking shared cells against ordinary scalar copies.
+
+Code generation preserves reference lifetimes and the ordering of any observable effects of `free`. For a scalar held in a register, `free` can be represented by the end of its live range.
+
+When implemented, the examples should agree in the Checked IR interpreter and in native builds at `-O0` and `-O2`.
+
+## Open decisions
+
+- How module paths map to source files and how imports handle name collisions.
+- Call syntax for shared receivers, forwarding shared-write permissions, and the lifetime of those permissions.
+- Slice type syntax.
+- Logical pointer syntax and lifetime, and native address exposure for shared layouts.
+- Custom cleanup on `free`, ordering when several values reach `free` at the same point, and cleanup on recoverable errors or fatal failures.
+
+## Deferred numeric types
+
+Narrow integers and floats, `u128`, and the unsigned floating-point family are candidates for later revisions.
+
+The earlier unsigned floating-point design gave finite `uf32`, `uf64`, and `uf128` values a nonnegative domain. Its goal for `uf128` was the exponent range of `uf64` with more precision. For finite `uf64` subtraction, it selected `f64` for the nonnegative `f64` representation and `f128` for the representation with an extra fraction bit. Subtraction would convert both operands to the selected result type first. Concrete formats and their remaining arithmetic rules are deferred with these types.
