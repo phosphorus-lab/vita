@@ -203,3 +203,39 @@ fn bootstrap_sources_check_with_their_native_abi() {
         assert!(error.message.contains("entropy_read"), "{error:?}");
     }
 }
+
+#[test]
+fn method_definition_uses_the_receiver_type() {
+    let path = PathBuf::from("/vita-editor-fixture/main.vita");
+    let source = "
+struct A { value: i32, }
+impl A { fn init() { .{value = 1} } fn get() { .value } }
+struct B { value: bool, }
+impl B { fn init() { .{value = true} } fn get() { .value } }
+fn main() {
+    $a = A::init();
+    $b = B::init();
+    print(a.get());
+    print(b.get());
+}";
+    let analysis = analyze_redesign_buffer(&path, source, &HashMap::new());
+    assert!(analysis.diagnostic.is_none(), "{:?}", analysis.diagnostic);
+    let defs = source.match_indices("fn get").map(|(i, _)| i + 3);
+    for ((call, _), expected) in source.match_indices(".get()").zip(defs) {
+        let symbol = analysis
+            .symbols
+            .iter()
+            .find(|s| s.start == call + 1)
+            .unwrap();
+        let vita::EditorTarget::Source {
+            path: target,
+            start,
+            end,
+        } = &symbol.declaration.target
+        else {
+            panic!("expected a Vita declaration")
+        };
+        assert_eq!(target, &path);
+        assert_eq!((*start, *end), (expected, expected + 3));
+    }
+}

@@ -33,12 +33,18 @@ pub enum Item {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
+    pub source: Option<FunctionSource>,
     pub public: bool,
     pub name: String,
     pub generics: Vec<String>,
     pub params: Vec<Param>,
     pub return_type: Option<Type>,
     pub body: Block,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionSource {
+    pub name: Span,
+    pub header: Span,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {

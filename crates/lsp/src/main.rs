@@ -83,7 +83,8 @@ impl Server {
                         "capabilities": {
                             "positionEncoding": "utf-16",
                             "textDocumentSync": {"openClose": true, "change": 1, "save": true},
-                            "hoverProvider": true
+                            "hoverProvider": true,
+                            "definitionProvider": true
                         },
                         "serverInfo": {
                             "name": "vita-lsp",
@@ -109,13 +110,20 @@ impl Server {
                 success(id, Value::Null)
             }
             "shutdown" => error(id, INVALID_PARAMS, "Invalid params"),
-            "textDocument/hover" => {
+            "textDocument/hover" | "textDocument/definition" => {
                 if let (Some(uri), Some(line), Some(character)) = (
                     document_uri(params),
                     params["position"]["line"].as_u64(),
                     params["position"]["character"].as_u64(),
                 ) {
-                    success(id, self.documents.hover(uri, line, character))
+                    success(
+                        id,
+                        if method == "textDocument/definition" {
+                            self.documents.definition(uri, line, character)
+                        } else {
+                            self.documents.hover(uri, line, character)
+                        },
+                    )
                 } else {
                     error(id, INVALID_PARAMS, "Invalid params")
                 }

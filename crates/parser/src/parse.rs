@@ -166,8 +166,10 @@ impl Parser<'_> {
     }
 
     fn function(&mut self) -> Parsed<Function> {
+        let start = self.span().start;
         let public = self.eat("@");
         self.expect_word("fn")?;
+        let name_span = self.span();
         let name = self.name()?;
         let generics = self.generics()?;
         self.expect("(")?;
@@ -177,8 +179,16 @@ impl Parser<'_> {
         } else {
             None
         };
+        let header = Span {
+            start,
+            end: self.previous_end(),
+        };
         let body = self.block()?;
         Ok(Function {
+            source: Some(FunctionSource {
+                name: name_span,
+                header,
+            }),
             public,
             name,
             generics,

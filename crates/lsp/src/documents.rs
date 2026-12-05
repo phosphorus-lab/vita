@@ -20,14 +20,21 @@ struct Document {
     text: String,
     lines: LineIndex,
     hovers: Vec<HoverInfo>,
+    symbols: Vec<vita::EditorSymbol>,
 }
 
 impl Document {
+    fn symbol_at(&self, offset: usize) -> Option<&vita::EditorSymbol> {
+        let end = self.symbols.partition_point(|s| s.start <= offset);
+        self.symbols[..end].last().filter(|s| offset < s.end)
+    }
+
     fn update(&mut self, text: &str, version: i64) {
         self.lines = LineIndex::new(text);
         self.text = text.to_owned();
         self.version = version;
         self.hovers.clear();
+        self.symbols.clear();
     }
 }
 
@@ -58,6 +65,7 @@ impl Documents {
                 lines: LineIndex::new(text),
                 text: text.to_owned(),
                 hovers: vec![],
+                symbols: vec![],
             },
         );
         self.refresh()
@@ -97,18 +105,62 @@ impl Documents {
         let Some(offset) = doc.lines.byte(&doc.text, line, character) else {
             return Value::Null;
         };
-        let Some(hit) = doc
+        let ty = doc
             .hovers
             .iter()
             .filter(|h| h.start <= offset && offset < h.end)
-            .min_by_key(|h| h.end - h.start)
+            .min_by_key(|h| h.end - h.start);
+        if let Some(symbol) = doc.symbol_at(offset) {
+            let decl = &symbol.declaration;
+            let mut detail = decl.label.clone();
+            if decl.variable
+                && let Some(ty) = ty
+            {
+                if !detail.contains(": ") {
+                    detail.push_str(": ");
+                    detail.push_str(&ty.ty);
+                } else if !detail.ends_with(&format!(": {}", ty.ty)) {
+                    detail.push_str(&format!(" (inferred {})", ty.ty));
+                }
+            }
+            if !decl.documentation.is_empty() {
+                detail.push_str("\n\n");
+                detail.push_str(&decl.documentation);
+            }
+            return json!({"contents":{"kind":"plaintext","value":detail},
+                "range":doc.lines.range(&doc.text, symbol.start, symbol.end)});
+        }
+        ty.map_or(Value::Null, |h| {
+            json!({"contents":{"kind":"plaintext","value":h.ty},
+            "range":doc.lines.range(&doc.text,h.start,h.end)})
+        })
+    }
+
+    pub(crate) fn definition(&self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(doc) = self.open.get(uri) else {
+            return Value::Null;
+        };
+        let Some(symbol) = doc
+            .lines
+            .byte(&doc.text, line, character)
+            .and_then(|i| doc.symbol_at(i))
         else {
             return Value::Null;
         };
-        json!({
-            "contents": {"kind":"plaintext", "value":hit.ty},
-            "range":doc.lines.range(&doc.text, hit.start, hit.end)
-        })
+        match &symbol.declaration.target {
+            vita::EditorTarget::Source { path, start, end } => {
+                for (uri, target) in &self.open {
+                    if target.path == *path || identity(&target.path) == identity(path) {
+                        return json!({"uri":uri,"range":target.lines.range(&target.text,*start,*end)});
+                    }
+                }
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    return Value::Null;
+                };
+                disk_location(path, &text, *start, *end)
+            }
+            vita::EditorTarget::Native { checkout, name } => native_definition(checkout, name),
+        }
     }
 
     fn refresh(&mut self) -> Vec<Value> {
@@ -127,6 +179,7 @@ impl Documents {
         for doc in self.open.values_mut() {
             let analysis = vita::analyze_redesign_buffer(&doc.path, &doc.text, &overlays);
             doc.hovers = analysis.hovers;
+            doc.symbols = analysis.symbols;
             errors.extend(analysis.diagnostic);
         }
         let mut diagnostics: BTreeMap<String, Vec<Value>> =
@@ -175,6 +228,47 @@ impl Documents {
         }
         updates
     }
+}
+
+fn disk_location(path: &Path, text: &str, start: usize, end: usize) -> Value {
+    Url::from_file_path(path).map_or(
+        Value::Null,
+        |uri| json!({"uri":uri.as_str(),"range":LineIndex::new(text).range(text,start,end)}),
+    )
+}
+
+// A bootstrap leaf can have a hand-written LLVM definition. Search definitions only;
+// declarations, calls, and generated wrappers without a source location are not targets.
+fn native_definition(checkout: &Path, name: &str) -> Value {
+    let Ok(entries) = std::fs::read_dir(checkout.join("crates/codegen/src")) else {
+        return Value::Null;
+    };
+    let needle = format!("@__vita_raw_{name}(");
+    let mut result = Value::Null;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "ll") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (offset, _) in text.match_indices(&needle) {
+            if text[..offset]
+                .rsplit('\n')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with("define ")
+            {
+                if !result.is_null() {
+                    return Value::Null;
+                }
+                result = disk_location(&path, &text, offset + 1, offset + needle.len() - 1);
+            }
+        }
+    }
+    result
 }
 
 fn identity(path: &Path) -> PathBuf {

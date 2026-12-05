@@ -19,7 +19,10 @@ pub mod successor;
 pub use vita_foundation::compile;
 
 pub use diagnostic::Diagnostic;
-pub use editor::{EditorAnalysis, EditorDiagnostic, EditorHover, analyze_redesign_buffer};
+pub use editor::{
+    EditorAnalysis, EditorDeclaration, EditorDiagnostic, EditorHover, EditorSymbol, EditorTarget,
+    analyze_redesign_buffer,
+};
 pub use ir::Program;
 
 /// Check a redesign program and resolve imports relative to its source file.

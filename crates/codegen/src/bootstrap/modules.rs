@@ -22,6 +22,10 @@ pub struct Module {
 }
 
 impl Module {
+    pub fn bindings(&self) -> &[(&'static str, &[Scalar], Type)] {
+        self.bindings
+    }
+
     pub(crate) fn lower(&self) -> String {
         super::lower(self.source, self.name, self.bindings)
     }

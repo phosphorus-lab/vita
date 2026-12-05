@@ -34,6 +34,10 @@ pub(crate) fn walk_function(
     v: &mut (impl Visit + ?Sized),
     func: &mut Function,
 ) -> Result<(), Diagnostic> {
+    if let Some(source) = &mut func.source {
+        v.source_span(&mut source.name);
+        v.source_span(&mut source.header);
+    }
     for p in &mut func.params {
         v.param(p)?;
     }

@@ -45,9 +45,11 @@ pub(crate) fn lower_with_hovers(
     program: ast::Program,
     source: &str,
     hovers: &mut Vec<HoverInfo>,
+    calls: &mut Vec<(ast::Span, usize)>,
 ) -> Result<ir::Program, Diagnostic> {
     let mut collector = hover::Collector::default();
     let result = lower_inner(program, source, Some(&mut collector), None);
+    calls.append(&mut collector.calls);
     collector.append(hovers);
     result
 }
@@ -98,6 +100,7 @@ fn lower_inner(
     } else if has_body {
         let entry = functions.len();
         functions.push(ast::Function {
+            source: None,
             public: false,
             name: "main".into(),
             generics: Vec::new(),
@@ -1078,7 +1081,26 @@ impl<'a, 'b> Checker<'a, 'b> {
                     span,
                 )
             }
-            ExprKind::Call { callee, args } => self.call(callee, args, expected, span)?,
+            ExprKind::Call { callee, args } => {
+                let result = self.call(callee, args, expected, span)?;
+                if let Some((_, collector)) = &mut self.compiler.hovers {
+                    let function = match &result.kind {
+                        IrExpr::CellMethodCall {
+                            callee: ir::ReceiverCallee::Function(f),
+                            ..
+                        }
+                        | IrExpr::Call { function: f, .. } => Some(*f),
+                        _ => None,
+                    };
+                    if let Some(f) = function
+                        && let Some(site) =
+                            self.compiler.functions[self.compiler.instances[f].declaration].source
+                    {
+                        collector.calls.push((callee.span, site.name.start));
+                    }
+                }
+                result
+            }
             ExprKind::Binary { left, op, right } => {
                 self.binary_expr(*op, left, right, expected_scalar, span)?
             }

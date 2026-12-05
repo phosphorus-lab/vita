@@ -94,13 +94,13 @@ fn live_imports_diagnostics_and_utf16_hover() {
             .find(|m| m.get("id") == Some(&json!(id)))
             .unwrap()["result"]
     };
-    assert_eq!(response(2)["contents"]["value"], "i64");
+    assert_eq!(response(2)["contents"]["value"], "$score: i64");
     assert_eq!(
         response(2)["range"],
         json!({"start":{"line":1,"character":column},"end":{"line":1,"character":column+5}})
     );
-    assert_eq!(response(3)["contents"]["value"], "bool");
-    assert_eq!(response(4)["contents"]["value"], "bool");
+    assert_eq!(response(3)["contents"]["value"], "$score: bool");
+    assert_eq!(response(4)["contents"]["value"], "$score: bool");
     assert!(response(5).is_null());
     let diagnostics = |version| {
         &messages
@@ -145,9 +145,107 @@ fn untitled_documents_keep_separate_semantic_results() {
     assert!(
         messages
             .iter()
-            .any(|m| m["id"] == 2 && m["result"]["contents"]["value"] == "bool")
+            .any(|m| m["id"] == 2 && m["result"]["contents"]["value"] == "$value: bool")
     );
     assert!(messages.iter().any(|m| m["params"]["uri"] == a
         && m["params"]["version"] == 2
         && m["params"]["diagnostics"] == json!([])));
+}
+
+#[test]
+fn hover_and_definition_follow_scopes_and_live_imports() {
+    let root = url::Url::from_directory_path(std::env::temp_dir().join("vita nav 🌙")).unwrap();
+    let app = root.join("main.vita").unwrap();
+    let lib = root.join("helpers.vita").unwrap();
+    let source = "#helpers;\n$x = 1;\n? true { $x = false; print(x); }\nprint(helpers::add(x, 3));";
+    let library = "// Adds a delta.\n@fn add(x: i32, n: i32) -> i32 { x + n }";
+    let request = |id, method: &str, uri: &url::Url, line, character| {
+        json!({
+        "jsonrpc":"2.0","id":id,"method":format!("textDocument/{method}"),
+        "params":{"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character}}})
+    };
+    let msgs = session(vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        open(lib.as_str(), library),
+        open(app.as_str(), source),
+        request(2, "definition", &app, 2, 27),
+        request(3, "definition", &app, 3, 19),
+        request(4, "hover", &app, 3, 16),
+        request(5, "definition", &app, 3, 16),
+        request(6, "definition", &lib, 1, 37),
+        request(7, "hover", &app, 2, 27),
+        change(lib.as_str(), &format!("\n{library}"), 2),
+        request(8, "definition", &app, 3, 16),
+        request(9, "definition", &app, 2, 30),
+        json!({"jsonrpc":"2.0","id":10,"method":"shutdown","params":null}),
+        notification("exit", Value::Null),
+    ]);
+    let response = |id| {
+        &msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(id)))
+            .unwrap()["result"]
+    };
+    let target = |uri: &url::Url, line, col, len| {
+        json!({"uri":uri.as_str(),"range":{
+        "start":{"line":line,"character":col},"end":{"line":line,"character":col+len}}})
+    };
+    assert_eq!(response(2), &target(&app, 2, 10, 1));
+    assert_eq!(response(3), &target(&app, 1, 1, 1));
+    assert_eq!(
+        response(4)["contents"]["value"],
+        "@fn add(x: i32, n: i32) -> i32\n\nAdds a delta."
+    );
+    assert_eq!(response(5), &target(&lib, 1, 4, 3));
+    assert_eq!(response(6), &target(&lib, 1, 16, 1));
+    assert_eq!(response(7)["contents"]["value"], "$x: bool");
+    assert_eq!(response(8), &target(&lib, 2, 4, 3));
+    assert_eq!(response(9), &Value::Null);
+}
+
+#[test]
+fn bootstrap_abi_navigation_finds_the_native_definition() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let uri = url::Url::from_file_path(root.join("runtime/bootstrap/host_services.vita")).unwrap();
+    let source = "fn sample(a: usize) -> i64 { entropy_read(a, a) }";
+    let params = json!({"textDocument":{"uri":uri.as_str()},
+        "position":{"line":0,"character":source.find("entropy_read").unwrap()}});
+    let messages = session(vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        open(uri.as_str(), source),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":params}),
+        json!({"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":params}),
+        json!({"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}),
+        notification("exit", Value::Null),
+    ]);
+    let result = |id| {
+        &messages
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(id)))
+            .unwrap()["result"]
+    };
+    assert!(
+        result(2)["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("fn entropy_read(usize, usize) -> i64")
+    );
+    let path = root.join("crates/codegen/src/host_services_abi.ll");
+    assert_eq!(
+        result(3)["uri"],
+        url::Url::from_file_path(&path).unwrap().as_str()
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    let start = &result(3)["range"]["start"];
+    let line = text
+        .lines()
+        .nth(start["line"].as_u64().unwrap() as usize)
+        .unwrap();
+    assert!(
+        line[start["character"].as_u64().unwrap() as usize..]
+            .starts_with("__vita_raw_entropy_read(")
+    );
 }

@@ -104,6 +104,7 @@ impl Visit for Lift {
                     target,
                     generics: vec![],
                     methods: vec![Function {
+                        source: None,
                         name: "invoke".into(),
                         public: false,
                         generics: vec![],

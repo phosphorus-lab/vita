@@ -1,3 +1,4 @@
+mod navigation;
 use super::visit::{self, Visit};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1019,8 +1020,19 @@ pub(crate) fn analyze(
     source: &str,
     overlays: &HashMap<PathBuf, String>,
     hovers: &mut Vec<crate::redesign::HoverInfo>,
+    symbols: &mut Vec<crate::EditorSymbol>,
 ) -> Result<(), crate::EditorDiagnostic> {
     if let Some(module) = crate::llvm::bootstrap::modules::for_path(path) {
+        if let Ok(mut program) = vita_parser::parse(source) {
+            let files = [Location {
+                start: 0,
+                line: 1,
+                path: path.to_owned(),
+            }];
+            let mut index = navigation::Index::new(source, source.len(), &files, symbols);
+            index.abi(module, path);
+            index.collect(&mut program)?;
+        }
         // Bootstrap diagnostics and local types come from the same by-value checker as native codegen.
         let starts: Vec<_> = std::iter::once(0)
             .chain(source.match_indices('\n').map(|(i, _)| i + 1))
@@ -1057,10 +1069,16 @@ pub(crate) fn analyze(
         .map(|(path, source)| (file_identity(path), (path.as_path(), source.as_str())))
         .collect();
     loader.link(&mut program, path, Some(path), None, false)?;
+    let mut index =
+        navigation::Index::new(&loader.source, source.len(), &loader.locations, symbols);
+    index.collect(&mut program)?;
     if is_library(&program) {
         add_check_entry(&mut program);
     }
-    crate::redesign::lower_with_hovers(program, &loader.source, hovers)
+    let mut calls = Vec::new();
+    let result = crate::redesign::lower_with_hovers(program, &loader.source, hovers, &mut calls);
+    index.resolved_calls(calls);
+    result
         .map(|_| ())
         .map_err(|error| loader.locate(error).into())
 }
@@ -1076,6 +1094,7 @@ fn is_library(program: &Program) -> bool {
 
 fn add_check_entry(program: &mut Program) {
     program.items.push(Item::Function(Function {
+        source: None,
         public: false,
         name: "main".into(),
         generics: vec![],

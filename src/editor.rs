@@ -5,7 +5,36 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct EditorAnalysis {
     pub hovers: Vec<EditorHover>,
+    pub symbols: Vec<EditorSymbol>,
     pub diagnostic: Option<EditorDiagnostic>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorSymbol {
+    pub start: usize,
+    pub end: usize,
+    pub declaration: std::sync::Arc<EditorDeclaration>,
+}
+
+#[derive(Debug)]
+pub struct EditorDeclaration {
+    pub label: String,
+    pub documentation: String,
+    pub target: EditorTarget,
+    pub variable: bool,
+}
+
+#[derive(Debug)]
+pub enum EditorTarget {
+    Source {
+        path: PathBuf,
+        start: usize,
+        end: usize,
+    },
+    Native {
+        checkout: PathBuf,
+        name: String,
+    },
 }
 
 #[derive(Debug)]
@@ -25,7 +54,17 @@ pub fn analyze_redesign_buffer(
     overlays: &HashMap<PathBuf, String>,
 ) -> EditorAnalysis {
     let mut hovers = Vec::new();
-    let diagnostic = crate::redesign_prepare::analyze(path, source, overlays, &mut hovers).err();
+    let mut symbols = Vec::new();
+    let diagnostic =
+        crate::redesign_prepare::analyze(path, source, overlays, &mut hovers, &mut symbols).err();
     hovers.retain(|hover| hover.start < hover.end && hover.end <= source.len());
-    EditorAnalysis { hovers, diagnostic }
+    // Identifier tokens are disjoint. Prefer the checked call target on duplicate hits.
+    symbols.reverse();
+    symbols.sort_by_key(|s| (s.start, s.end));
+    symbols.dedup_by_key(|s| (s.start, s.end));
+    EditorAnalysis {
+        hovers,
+        symbols,
+        diagnostic,
+    }
 }

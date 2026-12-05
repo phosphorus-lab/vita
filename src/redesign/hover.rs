@@ -12,6 +12,7 @@ pub struct HoverInfo {
 
 #[derive(Default)]
 pub(super) struct Collector {
+    pub(super) calls: Vec<(ast::Span, usize)>,
     types: BTreeMap<(usize, usize), Option<String>>,
 }
 
@@ -124,7 +125,12 @@ mod tests {
 
     fn facts(source: &str) -> (Result<ir::Program, Diagnostic>, Vec<(&str, String)>) {
         let mut hovers = Vec::new();
-        let checked = lower_with_hovers(vita_parser::parse(source).unwrap(), source, &mut hovers);
+        let checked = lower_with_hovers(
+            vita_parser::parse(source).unwrap(),
+            source,
+            &mut hovers,
+            &mut Vec::new(),
+        );
         let facts = hovers
             .into_iter()
             .map(|hover| (&source[hover.start..hover.end], hover.ty))
