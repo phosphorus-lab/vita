@@ -27,28 +27,11 @@ cargo run --offline -- build tests/fixtures/foundation/sum.vita -o build/sum -O2
 ./build/sum
 ```
 
-### Editor support with `vita-lsp`
+### Editor support
 
-`vita-lsp` serves redesigned `.vita` files over stdio. Hover shows variable and parameter types, function signatures, and comments immediately above declarations. Go to Definition follows scoped bindings, functions imported from other source files, and methods resolved by the checker. The server publishes the first syntax or type error encountered in each check. It reads unsaved edits to file-backed buffers, including open imports, and checks unnamed editor buffers in memory. Save an unnamed buffer to give its relative imports a project directory. When editing a Vita source checkout, both the language server and `vitac check` use the bootstrap checker and the native build’s per-module ABI signatures for `runtime/bootstrap/*.vita`. A generic expression with conflicting types across checked specializations has no single hover type.
+[Pulsar](https://github.com/phosphorus-lab/pulsar#editor-integration) provides the Vita language servers, VS Code extension and Neovim setup. Build `vita-lsp` from the Pulsar repository. It uses this compiler’s analysis API for diagnostics, hover and Go to Definition.
 
-Build the server and put its directory on the editor's `PATH`:
-
-```sh
-cargo build --offline -p vita-lsp
-export PATH="$PWD/target/debug:$PATH"
-```
-
-For Neovim 0.11 or newer, add this to `init.lua`:
-
-```lua
-vim.filetype.add({ extension = { vita = "vita" } })
-vim.lsp.config("vita_lsp", { cmd = { "vita-lsp" }, filetypes = { "vita" } })
-vim.lsp.enable("vita_lsp")
-```
-
-Open a `.vita` file and press `K` on a checked variable. Editing its value to an incompatible type shows a diagnostic in the buffer.
-
-For syntax highlighting, keep the filetype registration above and run this from the repository root:
+For standalone Neovim syntax highlighting, register the file type with `vim.filetype.add({ extension = { vita = "vita" } })` in your Neovim config and run this from the Vita repository root:
 
 ```sh
 nvim_config="${XDG_CONFIG_HOME:-$HOME/.config}/nvim"
