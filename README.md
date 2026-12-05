@@ -13,17 +13,17 @@ Run these commands from `vita/`. The Rust crate has no external dependencies.
 ```sh
 cargo build --offline
 cargo run --offline -- --version
-cargo run --offline -- check examples/sum.vita
-cargo run --offline -- run examples/sum.vita
+cargo run --offline -- check tests/fixtures/foundation/sum.vita
+cargo run --offline -- run tests/fixtures/foundation/sum.vita
 ```
 
 The interpreter prints `100` for the sum example. Compile the same program natively:
 
 ```sh
 mkdir -p build
-cargo run --offline -- emit-llvm examples/sum.vita -o build/sum.ll
+cargo run --offline -- emit-llvm tests/fixtures/foundation/sum.vita -o build/sum.ll
 opt -passes=verify -disable-output build/sum.ll
-cargo run --offline -- build examples/sum.vita -o build/sum -O2
+cargo run --offline -- build tests/fixtures/foundation/sum.vita -o build/sum -O2
 ./build/sum
 ```
 
@@ -65,9 +65,9 @@ Build `vitac` once, then pass it a `.vita` file to compile. By default the execu
 ```sh
 cargo build --offline -p vita-cli
 ./target/debug/vitac lex '$score: i32'
-./target/debug/vitac check examples/redesign/readings.vita
-./target/debug/vitac run examples/redesign/readings.vita
-./target/debug/vitac examples/redesign/readings.vita -o readings
+./target/debug/vitac check examples/readings.vita
+./target/debug/vitac run examples/readings.vita
+./target/debug/vitac examples/readings.vita -o readings
 ./readings
 ```
 
@@ -102,7 +102,9 @@ Floating-point remainder and user-defined resource cleanup are outside this impl
 
 ### Hosted standard library
 
-Vita programs on x86-64 GNU/Linux can import `stdlib::file`, `stdlib::process`, `stdlib::path` and `stdlib::text`. The compiler bundles these modules and links the Linux runtime functions they use.
+The [standard library](planets/) is a collection of Venus library planets. Each standard planet declares `namespace = "stdlib"` under `[project]` in its own `venus.toml` and has a `src/lib.vita` entry. For example, `#stdlib::math;` loads [the math planet](planets/math/src/lib.vita), and `math::gcd(48, 18)` returns 6. Standard planets declare dependencies such as `string = { workspace = true }` under `[dependencies]`. Venus gets their paths from the root `[workspace.members]`, including when invoked inside a member. Run `venus build` inside a planet to compile its object. To add a standard module, create a library planet at `planets/<name>/` using this layout and list it in the root `venus.toml`.
+
+Both `vitac` and `vita-lsp` look for the planets in `../share/vita/stdlib` relative to the executable directory, then at the member paths in the compiler checkout’s root `venus.toml`. Set `VITA_STDLIB` to the directory containing the planets to select a different copy. The source checkout uses the manifest namespace to select its standard planets. Changes there take effect on the next compile. A standalone tool with neither directory available uses the sources embedded at build time. The compiler provides the I/O and C interfaces and the private host operations used on x86-64 GNU/Linux.
 
 ```vita
 #stdlib::{file, io, process};
@@ -117,16 +119,45 @@ fn main() {
 
 | Module | Operations |
 | --- | --- |
-| `file` | Read UTF-8 files with `read`, create a new file with `create`, or atomically create or replace contents with `write`. Inspect paths with `exists`, `is_file`, `is_dir`, `cwd`, and `absolute`. Create, rename, publish, lock and remove paths using the [file module](stdlib/file.vita). |
+| `bytes` | Construct binary buffers from UTF-8, hex, byte values or a zero-filled length. Slice and concatenate buffers. Read and replace unsigned 8-, 16-, 32- and 64-bit words with checked offsets and explicit endianness for multi-byte values. Writes return a new buffer. |
+| `collections` | Construct persistent lists with `list`, `list_prepend`, `list_first`, `list_rest`, `list_reverse` and `list_len`. Stack and queue operations include push, pop, peek and length. Hash maps and sets support lookup, insertion, removal and length. |
+| `encoding` | Encode and decode UTF-8, hex and Base64. Decoders return a `Result` for invalid input. |
+| `env` | Read with `get`, test with `has`, or modify the process environment with `set` and `unset`. `get` distinguishes a missing variable from an empty value. |
+| `ffi` | Call C adapters through `text`, `read_buffer` and `write_buffer`. Check a callback identifier with `valid_symbol(name)`. The `c` module names remain available. |
+| `file` | Read UTF-8 files with `read`, create a new file with `create`, or atomically create or replace contents with `write`. Inspect paths with `exists`, `is_file`, `is_dir`, `cwd`, and `absolute`. Create, rename, publish, lock and remove paths using the [file module](planets/file/src/lib.vita). |
+| `iter` | Use `map` for a lazy indexed view, `map_len` and `map_at` to inspect it, and `fold_map` to consume it. `map_collect`, `filter` and `filter_list` yield lists. `fold` consumes an array and `fold_list` consumes a list. |
+| `math` | Compute the greatest common divisor with `gcd(a: u64, b: u64)`. Two zero inputs give zero. |
+| `mem` | `copy(value)` creates a fresh outer cell with shared child cells. `clone(value)` copies all reachable cells, preserving sharing among those copies. `same(left, right)` tests whether values refer to the same cell. |
+| `net` | Resolve host names, connect to or listen for TCP, bind and send UDP, receive binary data, look up a bound port, and close socket handles. Network operations are synchronous. |
+| `path` | Compute `parent`, `basename`, `extension` and `stem` lexically. Use `is_absolute` and `join` with Unix paths, and `relative(base, path)` with two canonical absolute paths. |
 | `process` | Read arguments with `argc` and `arg`, read environment variables with `env`, locate executables with `which` and `executable`, write a line to stderr with `error`, and set the exit status with `exit`. `run(program, arguments)` passes each string as one argument and waits for the child's exit status. `run_forwarded(program, start)` forwards the current arguments starting at an index. |
-| `path` | Compute `parent` and `basename` lexically, and use `relative(base, path)` with two canonical absolute paths. |
-| `text` | Split around the first delimiter with `before` and `after`, test prefixes and suffixes with `starts` and `ends`, and scan or slice using UTF-8 byte offsets. |
+| `random` | Advance a deterministic generator with `next(state: u64)`. Obtain up to 1 MiB of OS-generated random bytes per call with `secure(count)` or `secure_hex(count)`. |
+| `string` | Split around the first delimiter with `before` and `after`, test or remove prefixes and suffixes, replace literal matches, and scan or slice using UTF-8 byte offsets. |
+| `sync` | Create `i64` atomics, mutex-protected integers and bounded FIFO channels. Use `close(handle)` to invalidate the handle. |
+| `thread` | Query the online processor count with `available()`. Use `parallel(worker, first, second)` to run the same worker on two integers and receive the two results. |
+| `time` | Read wall-clock or monotonic time in nanoseconds, convert integer durations with `seconds` and `milliseconds`, sleep with `sleep_ns`, and format Unix seconds in UTC with `utc`. |
 
-`file::read` reports an error for a missing file or invalid UTF-8. File I/O failures print a diagnostic and terminate the program. A child that cannot be launched returns status 127 if missing, or 126 on other launch failures. Argument zero identifies the program. To pass guest arguments when interpreting, use `vitac run program.vita -- arg1 arg2`. In this mode `process::executable()` identifies the interpreter executable.
+Hash maps and sets use 16 buckets with collision chains and accept a caller-supplied hash from the key type to `usize`. Keys must support equality, and equal keys must hash consistently. Stored keys are copied. `hash_map(key_type, value_type, hash)` creates an empty map using the two arrays to infer key and value types. `set(items, hash)` inserts the supplied items. Stack, queue, map and set updates are visible through aliases. Empty stack or queue reads and missing map keys return an error. Lists keep their structure when prepended to, and can still share element cells under Vita's shared-binding rules.
+
+`iter::map(items, transform)` calls the transform on each access. `map_collect(items, transform, output_type)` transforms each input once in order. Its third argument is a typed array that supplies the element type even for empty inputs. `filter`, `filter_list` and all folds process inputs from first to last.
+
+The bytes APIs store arbitrary binary data, including NUL and invalid UTF-8. The current representation uses two ASCII hex digits per byte. TCP sends report the bytes written and may be partial. An empty TCP receive indicates EOF. A UDP receive consumes one datagram and reports an error if it exceeds the limit. Both receive operations accept limits from 1 byte to 1 MiB.
+
+The synchronization constructors `atomic(initial)`, `mutex(initial)` and `channel(capacity)` return `Result<i64, str>`. Atomics expose `atomic_load`, `atomic_store`, `atomic_add` and `atomic_compare_exchange(handle, expected, value)`. The mutex-protected integer exposes `mutex_get`, `mutex_set`, `mutex_add` and `mutex_swap`. Add operations report signed overflow. Channels expose `send(handle, value)` and `try_receive(handle)`. A full send or empty receive returns an error without waiting for capacity or data.
+
+`thread::parallel(worker, first: i64, second: i64)` returns `i64[2]` in argument order after both calls finish. The worker must be a named function accepting and returning `i64`. Workers can compute on local values, format strings, call helpers such as `string::slice` and use the synchronization APIs. The effect check follows calls through helper functions. The compiler rejects captures, console or process I/O, networking, FFI and nested parallel calls from workers. Both the reference interpreter and native builds may run the calls simultaneously. Pass shared integer state through a `sync` handle.
+
+`file::read` reports an error for a missing file or invalid UTF-8. File I/O failures print a diagnostic and terminate the program. A child that cannot be launched returns status 127 if missing, or 126 on other launch failures. `process::terminal_width(fd)` returns the standard stream's width in columns, or zero when redirected. `process::run_with_status(program, arguments, label)` shows a spinner on an interactive stderr while a command runs. `process::run_with_progress(program, arguments, label, done, total)` positions the spinner on a horizontal track using the supplied completion count. Child output on the same terminal clears the animation and the exit status is preserved. Argument zero identifies the program. To pass guest arguments when interpreting, use `vitac run program.vita -- arg1 arg2`. In this mode `process::executable()` identifies the interpreter executable.
+
+### Shipping prebuilt standard library objects
+
+From the Vita root, run `venus build` then `cargo build --offline`. The root [Venus manifest](venus.toml) selects the library planets and sets `[build] target_dir = "target/venus"`. Venus writes each native object and its compilation receipt under `target/venus/debug/` and publishes the list of completed libraries in `build/.venus/objects-debug`. Use `venus build --release` for optimized library objects. On a fresh checkout, first build a bootstrap `vitac` with `cargo build --offline -p vita-cli`. If Venus is in a sibling checkout, use `../venus/venus` for the Venus command.
+
+Cargo bundles the listed x86-64 GNU/Linux objects as data in `vitac`. When building a Vita executable, the compiler checks the program and compares each standard planet's generated LLVM IR with its receipt. A matching object goes directly to the native linker. A changed module or generic specialization gets compiled normally. If both library profiles were packaged, the compiler prefers the requested optimization level. Otherwise the precompiled library retains its own build profile. The compiler can also bootstrap and compile from source when no objects have been published.
 
 ### Venus projects
 
-Venus manages Vita project targets and local library dependencies. `venus add ../geometry` makes an exported function from the library available through `#geometry;`. Run `venus check` after checking out a project or editing its dependencies. Venus resolves each project's immediate imports into `build/.venus/imports`; both `vitac` and `vita-lsp` use the map nearest to the importing file. A local module with the same name as a dependency produces a diagnostic. Existing `.venus/imports` files remain readable when the build map is absent. Library-only source files can be checked with `vitac check lib.vita --lib` and compiled to a relocatable object with `vitac -c --lib lib.vita -o library.o`.
+Venus manages Vita project targets and local library dependencies. `venus add ../geometry` makes an exported function from the library available through `#geometry;`. Run `venus check` after checking out a project or editing its dependencies. A workspace stores each listed planet's direct imports under `build/.venus/members/<member-path>/imports` at the root. Both `vitac` and `vita-lsp` look up the importing file's project there. Standalone projects use `build/.venus/imports`, which also serves as a fallback for older member builds. A local module with the same name as a dependency produces a diagnostic. Existing `.venus/imports` files remain readable when the build map is absent. Library-only source files can be checked with `vitac check lib.vita --lib` and compiled to a relocatable object with `vitac -c --lib lib.vita -o library.o`.
 
 Venus invokes `vitac build <entry> --incremental <cache-dir> -o <target>`. This mode generates one native object per planet with instantiated functions and links those objects. Venus keeps the cache under `build/incremental/<profile>/`. After a source change the compiler rechecks the program and reuses objects whose generated LLVM IR and native toolchain inputs still match. Unchanged builds resolve the source imports, skip lowering and code generation, and reuse the linked output. A library object contains concrete functions emitted for that build. Consumers still need the Vita sources for type checking and generic specialization.
 
@@ -290,8 +321,8 @@ Hosted native calls use the process stack. The interpreter reports a resource-li
 Inside any `for index in a..b { ... }`, the expression `index + 1` (type `usize`) cannot overflow, because `index < b <= usize::MAX`. `src/successor.rs` proposes these sites, and its `verify` rebuilds the facts from the IR: the site must be exactly `Local(index) + 1`, the index must be an immutable `usize`, and it must belong to an enclosing `for`. Accepted sites become `IncrementProven` and lower to `add nuw`. Other shapes (`i + 2`, `i - 1`, or locals outside a loop) keep their overflow check. `vita proofs` prints both kinds of certificate.
 
 ```sh
-cargo run --offline -- proofs examples/sum.vita     # list accepted certificates
-cargo run --offline -- build examples/sum.vita -o build/sum --no-proofs   # checked baseline
+cargo run --offline -- proofs tests/fixtures/foundation/sum.vita     # list accepted certificates
+cargo run --offline -- build tests/fixtures/foundation/sum.vita -o build/sum --no-proofs   # checked baseline
 ```
 
 Loops with other start values, other bounds, other slices, offset indices, or `while` loops are not proven, and keep their checks. The reference interpreter always performs bounds checks. Native tests run both the checked and the proven program at `-O0`/`-O2` and compare them with the interpreter. Tests also check that forged certificates are rejected.
@@ -339,9 +370,9 @@ Unsupported constructs are rejected; they are not given approximate semantics. T
 ## Profiles and guarded specialization (milestones 3–4)
 
 ```sh
-vita profile examples/specialize.vita -o build/s.profile    # optional analysis runtime
-vita proofs  examples/specialize.vita --profile build/s.profile
-vita build   examples/specialize.vita --profile build/s.profile -o build/s
+vita profile tests/fixtures/foundation/specialize.vita -o build/s.profile    # optional analysis runtime
+vita proofs  tests/fixtures/foundation/specialize.vita --profile build/s.profile
+vita build   tests/fixtures/foundation/specialize.vita --profile build/s.profile -o build/s
 ```
 
 `profile` runs the reference interpreter with observation enabled. It records scalar argument values (at most 16 distinct values per parameter), call counts, and loop entries, iterations and failures. The output is a text file (`vita-profile 1`) bound to the exact Checked IR by a fingerprint. Every record is marked *observed*. Profiles are untrusted input. A file that is oversized, malformed, stale or out of range produces a warning, and the build falls back to the baseline. A profile never affects safety.
