@@ -118,13 +118,13 @@ fn compiled_c_callbacks_match_interpreter_and_native_buffer_semantics() {
     scratch.write(
         "program.vita",
         r#"
-        #stdlib::c;
+        #stdlib::{c, ffi};
         struct Data { items: i32[2] }
         $cell = 7;
         $values = [cell, cell, cell];
         $snapshot = values;
-        c::write_buffer("duplicate", values);
-        c::read_buffer("readonly", values);
+        ffi::write_buffer("duplicate", values);
+        ffi::read_buffer("readonly", values);
         print(values[0]); print(values[1]); print(values[2]); print(snapshot[0]);
 
         c::write_buffer("duplicate", &snapshot);
@@ -272,15 +272,20 @@ fn c_text_copies_length_delimited_utf8_before_the_next_call() {
     scratch.write(
         "text.vita",
         r#"
-        #stdlib::c;
-        fn stage(input: str) -> str { c::text("stage", input) }
+        #stdlib::{c, ffi};
+        fn stage(input: str) -> str { ffi::text("stage", input) }
         $first = stage("ก\0x");
         print(stage(c::text("alias", "second")));
         print(first);
         print(c::text("alias", "").byte_len());
+        print(ffi::valid_symbol("_callback_2"));
+        print(ffi::valid_symbol(""));
+        print(ffi::valid_symbol("9first"));
+        print(ffi::valid_symbol("first\0tail"));
+        print(ffi::valid_symbol("é"));
         "#,
     );
-    let expected = "second\nก\0x\n0\n".as_bytes();
+    let expected = "second\nก\0x\n0\ntrue\nfalse\nfalse\nfalse\nfalse\n".as_bytes();
     assert_eq!(
         assert_success(scratch.vitac(&["run", "text.vita", "--c-lib", "libtext.so"])),
         expected

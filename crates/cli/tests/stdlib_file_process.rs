@@ -17,6 +17,7 @@ fn check_run(command: &mut Command, directory: &Path) {
         .env("VITA_TEST", "ok")
         .output()
         .unwrap();
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     assert_eq!(success(output), b"ok\n2\n");
     assert_eq!(
         fs::read(directory.join("final.txt")).unwrap(),
@@ -41,7 +42,10 @@ fn file_operations_and_process_arguments() {
         file::move_file("before.txt", "final.txt");
         file::remove_dir("scratch");
         ? file::read("final.txt") != "ไทย\0Vita" { process::exit(3); }
-        $status = process::run("printf", ["%s%s\n", process::env("VITA_TEST"), ""]);
+        ? process::terminal_width(1) != 0 || process::terminal_width(2) != 0 { process::exit(5); }
+        ? process::run_with_status("sh", ["-c", "exit 7"], "Building") != 7 { process::exit(6); }
+        ? process::run_with_progress("sh", ["-c", "exit 9"], "Orbiting test", 1, 2) != 9 { process::exit(7); }
+        $status = process::run_with_status("printf", ["%s%s\n", process::env("VITA_TEST"), ""], "Building");
         ? status != 0 { process::exit(status); }
         io::writeln(process::argc());
         ? process::arg(1) != "hello world" { process::exit(4); }

@@ -1,0 +1,145 @@
+use std::fs;
+use std::process::{Command, Output};
+
+#[path = "../../../tests/redesign_support/mod.rs"]
+mod redesign_support;
+use redesign_support::Scratch;
+
+fn assert_success(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn hosted_services_agree_in_all_modes() {
+    let work = Scratch::new();
+    let program = work.0.join("check.vita");
+    fs::write(
+        &program,
+        r#"
+        #stdlib::{env, time, random, net, process, bytes};
+        fn text(value: Result<str, str>) -> str {
+            value => { Result::Ok(data) => data, Result::Err(message) => { process::error(message); process::exit(1); "" } }
+        }
+        fn number(value: Result<i64, str>) -> i64 {
+            value => { Result::Ok(data) => data, Result::Err(message) => { process::error(message); process::exit(2); 0 } }
+        }
+        fn require(ok: bool) { ? !ok { process::exit(3); } }
+
+        require(!env::has("VITA_SERVICE_TEST"));
+        env::get("VITA_SERVICE_TEST") => { Result::Ok(_) => process::exit(4), Result::Err(_) => {} };
+        require(env::set("VITA_SERVICE_TEST", ""));
+        require(env::has("VITA_SERVICE_TEST"));
+        require(text(env::get("VITA_SERVICE_TEST")) == "");
+        require(env::set("VITA_SERVICE_TEST", "value"));
+        require(text(env::get("VITA_SERVICE_TEST")) == "value");
+        require(env::unset("VITA_SERVICE_TEST"));
+        require(!env::has("VITA_SERVICE_TEST"));
+        require(!env::set("INVALID=KEY", "value"));
+
+        require(time::now_ns() > 0);
+        require(text(time::utc(0)) == "1970-01-01T00:00:00Z");
+        require(text(time::utc(-1)) == "1969-12-31T23:59:59Z");
+        $start = time::monotonic_ns();
+        require(time::sleep_ns(time::milliseconds(1)));
+        require(time::monotonic_ns() - start >= time::milliseconds(1));
+        require(!time::sleep_ns(-1));
+
+        require(random::next(1) == 48271);
+        require(random::next(random::next(1)) == 182605794);
+        require(text(random::secure_hex(16)).byte_len() == 32);
+        require(text(random::secure_hex(0)) == "");
+        random::secure(16) => {
+            Result::Ok(data) => require(bytes::to_hex(data).byte_len() == 32),
+            Result::Err(_) => process::exit(5),
+        };
+
+        require(text(net::resolve("127.0.0.1")) == "127.0.0.1");
+        $localhost = text(net::resolve("localhost"));
+        require(localhost == "127.0.0.1" || localhost == "::1");
+        $listener = number(net::tcp_listen("127.0.0.1", 0));
+        $client = number(net::tcp_connect("127.0.0.1", number(net::local_port(listener))));
+        $server = number(net::tcp_accept(listener));
+        require(number(net::tcp_send_hex(client, "00ffabcd")) == 4);
+        $received = text(net::tcp_recv_hex(server, 4));
+        * received.byte_len() < 8 {
+            $remaining = 8usize - received.byte_len();
+            $part = text(net::tcp_recv_hex(server, remaining / 2));
+            require(part.byte_len() > 0);
+            received = str::format("{received}{part}");
+        }
+        require(received == "00ffabcd");
+        require(net::close(client));
+        require(!net::close(client));
+        require(!net::close(1));
+        net::tcp_accept(server) => { Result::Ok(_) => process::exit(6), Result::Err(_) => {} };
+        require(text(net::tcp_recv_hex(server, 4)) == "");
+        require(net::close(server));
+        require(net::close(listener));
+
+        $udp = number(net::udp_bind("127.0.0.1", 0));
+        $sender = number(net::udp_bind("127.0.0.1", 0));
+        $port = number(net::local_port(udp));
+        require(number(net::udp_send_hex(sender, "127.0.0.1", port, "0011ff")) == 3);
+        net::udp_recv(udp, 10) => {
+            Result::Ok(data) => require(bytes::to_hex(data) == "0011ff"),
+            Result::Err(_) => process::exit(7),
+        };
+        require(number(net::udp_send(sender, "127.0.0.1", port, bytes::from_utf8("hello"))) == 5);
+        net::udp_recv_hex(udp, 2) => { Result::Ok(_) => process::exit(8), Result::Err(_) => {} };
+        require(number(net::udp_send_hex(sender, "127.0.0.1", port, "")) == 0);
+        require(text(net::udp_recv_hex(udp, 1)) == "");
+        require(net::close(sender));
+        require(net::close(udp));
+        "#,
+    )
+    .unwrap();
+    let vitac = env!("CARGO_BIN_EXE_vitac");
+    for optimization in ["-O0", "-O2"] {
+        let binary = work.0.join("program");
+        assert_success(
+            Command::new(vitac)
+                .arg(optimization)
+                .arg(&program)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .unwrap(),
+        );
+        assert_success(
+            Command::new(binary)
+                .env_remove("VITA_SERVICE_TEST")
+                .output()
+                .unwrap(),
+        );
+    }
+    let split_binary = work.0.join("split-program");
+    assert_success(
+        Command::new(vitac)
+            .arg("-O2")
+            .arg(&program)
+            .arg("--incremental")
+            .arg(work.0.join("cache"))
+            .arg("-o")
+            .arg(&split_binary)
+            .output()
+            .unwrap(),
+    );
+    assert_success(
+        Command::new(split_binary)
+            .env_remove("VITA_SERVICE_TEST")
+            .output()
+            .unwrap(),
+    );
+    assert_success(
+        Command::new(vitac)
+            .arg("run")
+            .arg(&program)
+            .env_remove("VITA_SERVICE_TEST")
+            .output()
+            .unwrap(),
+    );
+}
