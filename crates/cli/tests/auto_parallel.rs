@@ -67,14 +67,23 @@ fn proof_dispatch_and_checked_fallback_match_the_serial_executable() {
 int __wrap_sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set) {
     CPU_ZERO(set);
     CPU_SET(0, set);
-    if (!getenv("ONE_CPU")) CPU_SET(1, set);
+    int capacity = getenv("ONE_CPU") ? 1 : getenv("THREE_CPUS") ? 3 : 16;
+    for (int i = 1; i < capacity; ++i) CPU_SET(i, set);
     return 0;
 }
 int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *x) {
     fputs("dispatch\n", stderr);
-    if (getenv("DENY_SPAWN")) return EAGAIN;
+    static int attempts;
+    ++attempts;
+    if (getenv("DENY_SPAWN") || (getenv("DENY_FOURTH") && attempts == 4)) return EAGAIN;
     return __real_pthread_create(t, a, f, x);
+}
+int __real_pthread_join(pthread_t, void **);
+int __wrap_pthread_join(pthread_t t, void **out) {
+    int result = __real_pthread_join(t, out);
+    if (!result) fputs("joined\n", stderr);
+    return result;
 }
 "#,
     )
@@ -88,7 +97,7 @@ int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void
                     level,
                     "count.ll",
                     "probe.c",
-                    "-Wl,--wrap=sched_getaffinity,--wrap=pthread_create",
+                    "-Wl,--wrap=sched_getaffinity,--wrap=pthread_create,--wrap=pthread_join",
                     "-pthread",
                     "-lm",
                     "-o",
@@ -101,42 +110,42 @@ int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void
             let mut cmd = Command::new(dir.0.join(name));
             cmd.args(args)
                 .env_remove("ONE_CPU")
-                .env_remove("DENY_SPAWN");
+                .env_remove("DENY_SPAWN")
+                .env_remove("THREE_CPUS")
+                .env_remove("DENY_FOURTH");
             if let Some(mode) = mode {
                 cmd.env(mode, "1");
             }
             cmd.output().unwrap()
         };
-        for (start, end, modulus, initial, mode, dispatched) in [
-            ("7", "1048584", "32749", "11", None, true),
-            ("7", "1048584", "32749", "11", Some("ONE_CPU"), false),
-            ("7", "1048584", "32749", "11", Some("DENY_SPAWN"), true),
-            ("7", "1048582", "32749", "11", None, false),
-            ("7", "2", "0", "11", None, false),
-            ("7", "1048584", "0", "11", None, false),
-            ("7", "1048584", "32749", "18446744073709551615", None, false),
-            ("4294967296", "4296015872", "32749", "11", None, false),
+        for (start, end, modulus, initial, mode, attempts, joins) in [
+            ("7", "1048584", "32749", "11", None, 1, 1),
+            ("7", "4194314", "32749", "11", None, 7, 7),
+            ("7", "4194314", "32749", "11", Some("THREE_CPUS"), 2, 2),
+            ("7", "4194314", "32749", "11", Some("DENY_FOURTH"), 4, 3),
+            ("7", "1048584", "32749", "11", Some("ONE_CPU"), 0, 0),
+            ("7", "1048584", "32749", "11", Some("DENY_SPAWN"), 1, 0),
+            ("7", "1048582", "32749", "11", None, 0, 0),
+            ("7", "2", "0", "11", None, 0, 0),
+            ("7", "1048584", "0", "11", None, 0, 0),
+            ("7", "1048584", "32749", "18446744073709551615", None, 0, 0),
+            ("4294967296", "4296015872", "32749", "11", None, 0, 0),
         ] {
             let args = [start, end, modulus, initial];
             let baseline = run("serial", &args, None);
             let actual = run("parallel", &args, mode);
             assert_eq!(actual.status.code(), baseline.status.code());
             assert_eq!(actual.stdout, baseline.stdout);
-            let mut expected_errors = Vec::new();
-            if dispatched {
-                expected_errors.extend_from_slice(b"dispatch\n");
-            }
+            let mut expected_errors = b"dispatch\n".repeat(attempts);
+            expected_errors.extend(b"joined\n".repeat(joins));
             expected_errors.extend(baseline.stderr);
             assert_eq!(actual.stderr, expected_errors, "{args:?} {mode:?}");
-            if dispatched {
-                let count = (7..1_048_584_u64)
+            if attempts > 0 {
+                let count = (7..end.parse::<u64>().unwrap())
                     .filter(|i| (i * i + i) % 32749 < 1234)
                     .count()
                     + 11;
-                assert_eq!(
-                    actual.stdout,
-                    format!("begin\n1048584\n{count}\n").as_bytes()
-                );
+                assert_eq!(actual.stdout, format!("begin\n{end}\n{count}\n").as_bytes());
             }
         }
     }
@@ -154,7 +163,7 @@ fn flags_effects_and_loop_carried_values_control_eligibility() {
             .unwrap()
     };
     fs::write(dir.0.join("count.vita"), SOURCE).unwrap();
-    assert!(!String::from_utf8_lossy(&success(emit(&[]))).contains("@__vita_auto_count_pair"));
+    assert!(!String::from_utf8_lossy(&success(emit(&[]))).contains("@__vita_auto_count_chunks"));
     assert!(!emit(&[FLAG, "--no-proofs"]).status.success());
     for change in ["count += 1; io::writeln(i);", "&count += 1;"] {
         fs::write(
@@ -163,7 +172,7 @@ fn flags_effects_and_loop_carried_values_control_eligibility() {
         )
         .unwrap();
         assert!(
-            !String::from_utf8_lossy(&success(emit(&[FLAG]))).contains("@__vita_auto_count_pair")
+            !String::from_utf8_lossy(&success(emit(&[FLAG]))).contains("@__vita_auto_count_chunks")
         );
     }
     fs::write(
@@ -171,7 +180,9 @@ fn flags_effects_and_loop_carried_values_control_eligibility() {
         SOURCE.replace("i * i + i", "i + count"),
     )
     .unwrap();
-    assert!(!String::from_utf8_lossy(&success(emit(&[FLAG]))).contains("@__vita_auto_count_pair"));
+    assert!(
+        !String::from_utf8_lossy(&success(emit(&[FLAG]))).contains("@__vita_auto_count_chunks")
+    );
 }
 
 #[test]

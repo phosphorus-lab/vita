@@ -26,3 +26,48 @@ fn parallel_pair_scoped(invoke: usize, worker: usize, values: usize, registry: u
     thread_store_integer(values, thread_load_integer(task + 24));
     0
 }
+
+// The proof guarantees nonempty ranges and that all private counts fit in a word.
+fn count_chunks(invoke: usize, ctx: usize, start: usize, end: usize, chunks: usize, tasks: usize, out: usize) -> i64 {
+    $width = (end - start) / chunks;
+    $extra = (end - start) % chunks;
+    $edge = start;
+    $chunk: usize = 0;
+    * chunk < chunks {
+        store_word(ctx + chunk * 8, edge);
+        edge = edge + width;
+        ? chunk < extra { edge = edge + 1; }
+        $task = tasks + chunk * 40;
+        store_word(task, invoke);
+        store_word(task + 8, ctx);
+        store_word(task + 16, 0);
+        store_word(task + 24, chunk);
+        chunk = chunk + 1;
+    }
+    store_word(ctx + chunks * 8, end);
+
+    $started: usize = 0;
+    $error: i64 = 0;
+    * started < chunks - 1 {
+        $task = tasks + started * 40;
+        error = thread_spawn(task, task + 32);
+        ? error != 0 { break; }
+        started = started + 1;
+    }
+    $sum: usize = 0;
+    ? error == 0 {
+        $last = tasks + started * 40 + 24;
+        thread_store_integer(last, thread_invoke(invoke, ctx, thread_load_integer(last)));
+        sum = load_word(last);
+    }
+    // Even a partial launch must join every live thread before the stack expires.
+    $joined: usize = 0;
+    * joined < started {
+        $task = tasks + joined * 40;
+        thread_join(task + 32);
+        sum = sum + load_word(task + 24);
+        joined = joined + 1;
+    }
+    store_word(out, sum);
+    error
+}

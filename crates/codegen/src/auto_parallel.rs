@@ -146,11 +146,11 @@ impl Guards<'_, '_, '_> {
 }
 
 fn worker(name: &str, captures: usize, left: &Word, predicate: &str, right: &Word) -> String {
-    let mut code = format!("define internal i64 {name}(ptr %ctx, i64 %half) {{\nentry:\n");
-    // Context layout: [start, midpoint, end, read-only scalar captures...].
-    code.push_str("  %lo.ptr = getelementptr i64, ptr %ctx, i64 %half\n  %hi.ptr = getelementptr i64, ptr %lo.ptr, i64 1\n  %lo = load i64, ptr %lo.ptr\n  %hi = load i64, ptr %hi.ptr\n");
+    let mut code = format!("define internal i64 {name}(ptr %ctx, i64 %chunk) {{\nentry:\n");
+    // Context layout: [up to nine chunk boundaries, read-only scalar captures...].
+    code.push_str("  %lo.ptr = getelementptr i64, ptr %ctx, i64 %chunk\n  %hi.ptr = getelementptr i64, ptr %lo.ptr, i64 1\n  %lo = load i64, ptr %lo.ptr\n  %hi = load i64, ptr %hi.ptr\n");
     for i in 0..captures {
-        writeln!(code,"  %ptr.{i} = getelementptr i64, ptr %ctx, i64 {}\n  %capture.{i} = load i64, ptr %ptr.{i}",i+3).unwrap();
+        writeln!(code,"  %ptr.{i} = getelementptr i64, ptr %ctx, i64 {}\n  %capture.{i} = load i64, ptr %ptr.{i}",i+9).unwrap();
     }
     code.push_str("  br label %loop\nloop:\n  %i = phi i64 [ %lo, %entry ], [ %next, %loop ]\n  %count = phi i64 [ 0, %entry ], [ %sum, %loop ]\n");
     let mut reg = 0;
@@ -239,19 +239,15 @@ pub(super) fn emit(
     left.range(&mut proof);
     right.range(&mut proof);
     let values = proof.values;
-    let half = ir.value(format!("lshr i64 {trip}, 1"));
-    let mid = ir.value(format!("add nuw i64 {start}, {half}"));
-    let ctx = ir.primitive_slot(format!("[{} x i64]", 3 + values.len()));
-    for (i, v) in [start, mid, end.clone()]
-        .into_iter()
-        .chain(values)
-        .enumerate()
-    {
+    let capacity = ir.value(format!("udiv i64 {trip}, {}", MIN_TRIP / 2));
+    let ctx = ir.primitive_slot(format!("[{} x i64]", 9 + values.len()));
+    for (i, v) in values.into_iter().enumerate() {
+        let i = 9 + i;
         let ptr = ir.value(format!("getelementptr inbounds i64, ptr {ctx}, i64 {i}"));
         ir.line(format!("store i64 {v}, ptr {ptr}"));
     }
     let count = ir.value(format!(
-        "call i64 @__vita_auto_count_pair(ptr {name}, ptr {ctx})"
+        "call i64 @__vita_auto_count_chunks(ptr {name}, ptr {ctx}, i64 {start}, i64 {end}, i64 {capacity})"
     ));
     // A sentinel can coincide with a valid maximal count. Replaying the
     // original pure loop in that case also yields the correct result.
