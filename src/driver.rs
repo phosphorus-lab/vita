@@ -24,6 +24,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     let mut stage = None;
     let mut fuel = 1_000_000;
     let mut proofs = true;
+    let mut auto_parallel = false;
     let mut c_library_path = None;
     let mut cache_dir = None;
     let mut build_log = None;
@@ -74,6 +75,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" if command == "build" => {
                 optimization = &arguments[index];
             }
+            "--experimental-auto-parallel" if matches!(command, "emit-llvm" | "build") => {
+                auto_parallel = true
+            }
             "--no-proofs" if matches!(command, "emit-llvm" | "build") => proofs = false,
             "--c-lib" if matches!(command, "run" | "build") && c_library_path.is_none() => {
                 index += 1;
@@ -123,6 +127,11 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             }
         }
         index += 1;
+    }
+    if auto_parallel && (!proofs || library) {
+        return Err(problem(
+            "--experimental-auto-parallel requires a hosted program with proofs enabled",
+        ));
     }
     if command == "build" && library && stage != Some("-c") {
         return Err(problem("use -c --lib to emit a library object"));
@@ -212,6 +221,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                     && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb")),
             }),
             optimization,
+            auto_parallel,
             proofs,
             library,
             native_source,
@@ -292,7 +302,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             }
         }
         "emit-llvm" => {
-            let llvm = crate::llvm::emit(native);
+            let llvm = crate::llvm::emit_with_options(native, false, auto_parallel);
             if let Some(output) = output {
                 std::fs::write(output, llvm)
                     .map_err(|error| problem(format!("{output}: {error}")))?;
@@ -336,11 +346,10 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 .stdin(Stdio::piped())
                 .spawn()
                 .map_err(|error| problem(format!("cannot start clang: {error}")))?;
-            let write_result = child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(crate::llvm::emit(native).as_bytes());
+            let write_result =
+                child.stdin.take().unwrap().write_all(
+                    crate::llvm::emit_with_options(native, false, auto_parallel).as_bytes(),
+                );
             let status = child
                 .wait()
                 .map_err(|error| problem(format!("cannot wait for clang: {error}")))?;

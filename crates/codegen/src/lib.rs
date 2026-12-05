@@ -1,3 +1,4 @@
+mod auto_parallel;
 pub mod bootstrap;
 mod bootstrap_sync;
 pub use bootstrap_sync::interpreter_ir as sync_interpreter_ir;
@@ -104,6 +105,10 @@ pub fn emit(program: &Program) -> String {
 
 /// Emits LLVM IR for the hosted (libc) or freestanding (platform hook) target.
 pub fn emit_for(program: &Program, freestanding: bool) -> String {
+    emit_with_options(program, freestanding, false)
+}
+
+pub fn emit_with_options(program: &Program, freestanding: bool, auto_parallel: bool) -> String {
     let symbols: Vec<_> = (0..program.functions.len())
         .map(|index| format!("@__vita_function_{index}"))
         .collect();
@@ -114,6 +119,7 @@ pub fn emit_for(program: &Program, freestanding: bool) -> String {
         true,
         None,
         freestanding,
+        auto_parallel && !freestanding,
     )
 }
 
@@ -126,6 +132,15 @@ pub fn emit_units(
     program: &Program,
     owners: &[String],
     function_keys: &[String],
+) -> BTreeMap<String, String> {
+    emit_units_with_options(program, owners, function_keys, false)
+}
+
+pub fn emit_units_with_options(
+    program: &Program,
+    owners: &[String],
+    function_keys: &[String],
+    auto_parallel: bool,
 ) -> BTreeMap<String, String> {
     let symbols = planet_symbols(program, owners, function_keys);
     let mut units = BTreeMap::<_, Vec<_>>::new();
@@ -143,6 +158,7 @@ pub fn emit_units(
                 owner == &owners[program.entry],
                 Some((owner, owners)),
                 false,
+                auto_parallel,
             );
             (owner.clone(), output)
         })
@@ -168,6 +184,7 @@ pub fn emit_library_unit(
         indices,
         false,
         Some((owner, owners)),
+        false,
         false,
     );
     (owner.clone(), output)
@@ -214,9 +231,11 @@ fn emit_module(
     has_entry: bool,
     unit: Option<(&str, &[String])>,
     freestanding: bool,
+    auto_parallel: bool,
 ) -> String {
     let mut globals = Globals {
         freestanding,
+        auto_parallel,
         ..Globals::default()
     };
     let mut bodies = String::new();
@@ -294,7 +313,9 @@ fn emit_module(
     if !freestanding {
         output.push_str("\ndefine internal void @__vita_fail(ptr %message, i64 %length) noreturn {\nentry:\n  %written = call i64 @write(i32 2, ptr %message, i64 %length)\n  call void @exit(i32 70)\n  unreachable\n}\n\n");
     }
-    if globals.cells || globals.cell_arrays || globals.text_storage {
+    // The scoped thread runtime also uses the raw allocation and word primitives.
+    let needs_workers = globals.threads || !globals.count_workers.is_empty();
+    if globals.cells || globals.cell_arrays || globals.text_storage || needs_workers {
         output.push_str(TEXT_STORAGE);
         output.push_str(bootstrap::text_storage());
         output.push_str(include_str!("raw_memory.ll"));
@@ -324,8 +345,8 @@ fn emit_module(
     if globals.storage {
         output.push_str(include_str!("storage.ll"));
     }
-    if globals.threads || globals.sync {
-        bootstrap_sync::emit(&mut output, globals.threads, unit.map(|_| has_entry));
+    if needs_workers || globals.sync {
+        bootstrap_sync::emit(&mut output, needs_workers, unit.map(|_| has_entry));
     }
     if globals.threads {
         output.push_str(include_str!("thread.ll"));
@@ -370,6 +391,12 @@ fn emit_module(
     }
     if globals.print_char {
         output.push_str(scalars::PRINT_CHAR);
+    }
+    if !globals.count_workers.is_empty() {
+        output.push_str(include_str!("auto_parallel.ll"));
+        for worker in &globals.count_workers {
+            output.push_str(worker);
+        }
     }
     time::emit_declarations(&mut output, &globals);
     if globals.thread_count {
@@ -558,6 +585,8 @@ fn ty(ty: &Type) -> String {
 
 #[derive(Default)]
 struct Globals {
+    auto_parallel: bool,
+    count_workers: Vec<String>,
     threads: bool,
     sync: bool,
     thread_count: bool,
@@ -2062,7 +2091,8 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             Statement::While {
                 condition, body, ..
             } => {
-                let dense_exit = dense_count::emit(self, condition, body)
+                let optimized_exit = auto_parallel::emit(self, condition, body)
+                    .or_else(|| dense_count::emit(self, condition, body))
                     .or_else(|| dense_stride::emit(self, condition, body));
                 let header = self.fresh_label();
                 let body_label = self.fresh_label();
@@ -2080,7 +2110,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     self.branch(&header);
                 }
                 self.label(&exit);
-                if let Some(joined) = dense_exit {
+                if let Some(joined) = optimized_exit {
                     self.branch(&joined);
                     self.label(&joined);
                 }

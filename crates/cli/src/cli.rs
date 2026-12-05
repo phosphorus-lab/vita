@@ -17,6 +17,8 @@ Options:
   --build-log[=<label>]  Report completed units and cache hits, optionally naming the target.
   --color=auto|always|never  Color build-log status words (default: auto).
   --native-source <file>  Include a C companion in an incremental build.
+  --experimental-auto-parallel
+                  Split verified independent range counts across two CPUs when available.
   --no-proofs     Disable verified Vita optimizations.
   --c-lib <path>  Link a trusted C buffer shared library into an executable.
   -h, --help      Display this help.

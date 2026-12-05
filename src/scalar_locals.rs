@@ -276,6 +276,16 @@ impl Rewriter {
                 *expression = (**value).clone();
                 return Ok(());
             }
+            // A directly unwrapped parse owns a fresh scalar payload. An unwrap
+            // from a named Result could instead expose an existing shared cell.
+            ExpressionKind::UnwrapResult(result)
+                if matches!(result.kind, ExpressionKind::Primitive {
+                    op: crate::ir::PrimitiveOp::Parse(parsed), ..
+                } if parsed == scalar && !scalar.managed_bytes()) =>
+            {
+                self.expression(result)?;
+                expression.kind = ExpressionKind::CellRead(Box::new(expression.clone()));
+            }
             ExpressionKind::CellAccess {
                 cell,
                 shared: false,

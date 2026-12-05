@@ -1,0 +1,13 @@
+#stdlib::{process, io};
+
+fn main() {
+    $end = usize::parse(process::arg(1)).unwrap();
+    $modulus = usize::parse(process::arg(2)).unwrap();
+    $i: usize = 0;
+    $count: usize = 0;
+    * i < end {
+        ? (i * i + i) % modulus < 1234 { count += 1; }
+        i += 1;
+    }
+    io::writeln(count);
+}

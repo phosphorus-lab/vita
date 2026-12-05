@@ -11,6 +11,7 @@ pub(crate) struct Options<'a> {
     pub build_log: Option<incremental::BuildLog<'a>>,
     pub optimization: &'a str,
     pub proofs: bool,
+    pub auto_parallel: bool,
     pub library: bool,
     pub native_source: Option<&'a Path>,
     pub c_library: Option<&'a Path>,
@@ -33,7 +34,11 @@ impl Options<'_> {
         )
         .map_err(diagnostic)?;
         let mut key = prepared.fingerprint();
-        key.extend([u8::from(self.proofs), u8::from(self.library)]);
+        key.extend([
+            u8::from(self.proofs),
+            u8::from(self.library),
+            u8::from(self.auto_parallel),
+        ]);
         if self.cache.is_some() {
             // The embedded standard library, lowering and ABI are part of this binary.
             // On Linux /proc/self/exe identifies the running executable even after replacement.
@@ -64,7 +69,7 @@ impl Options<'_> {
             Ok(if self.library {
                 BTreeMap::from([llvm::emit_library_unit(program, owners, keys)])
             } else {
-                llvm::emit_units(program, owners, keys)
+                llvm::emit_units_with_options(program, owners, keys, self.auto_parallel)
             })
         };
         if let Some(cache) = self.cache {

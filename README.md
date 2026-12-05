@@ -18,6 +18,10 @@ cargo build --offline -p vita-cli
 
 Both runs print `20`, `25`, and `65` on separate lines. The example passes an array to a function, adjusts one reading, and matches a `Result<i32[], str>`. The caller still sees the original value at that index. Use `vitac ir` to inspect Checked IR, `vitac emit-llvm` for LLVM IR, and `vitac proofs` to see verified scalar allocation elision.
 
+### Experimental automatic parallelization
+
+Compile a hosted executable with `vitac -O2 --experimental-auto-parallel main.vita -o main` to let the compiler split eligible counting loops across two threads. This is opt-in and requires no Vita source annotations. The [range-count example and benchmark](benchmarks/auto-parallel/README.md) show the accepted loop, runtime guards and how to measure it under a fixed CPU budget.
+
 ## Language
 
 ```vita

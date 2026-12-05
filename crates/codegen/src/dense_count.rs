@@ -15,7 +15,7 @@ struct Count {
     predicate: &'static str,
 }
 
-enum Bound {
+pub(super) enum Bound {
     Local(usize),
     Literal(i128),
 }
@@ -44,10 +44,17 @@ fn plain(block: &Block) -> bool {
     !block.returns && block.locals.is_empty()
 }
 
-impl Count {
-    // Verify all effects on the optimized path. Every slot use not
-    // explicitly listed here remains on the original checked path.
-    fn verify(emitter: &Emitter<'_, '_>, condition: &Expression, body: &Block) -> Option<Self> {
+/// Every effect in the body is accounted for: increment index, conditionally
+/// increment a distinct counter, and evaluate the supplied predicate.
+pub(super) struct CountLoop<'a> {
+    pub index: usize,
+    pub counter: usize,
+    pub end: Bound,
+    pub predicate: &'a Expression,
+}
+
+impl<'a> CountLoop<'a> {
+    pub(super) fn verify(condition: &Expression, body: &'a Block) -> Option<Self> {
         let ExpressionKind::Compare {
             operation: Binary::Less,
             left,
@@ -90,11 +97,28 @@ impl Count {
         if counter == index || word_local(right) == Some(counter) {
             return None;
         }
+        Some(Self {
+            index,
+            counter,
+            end,
+            predicate: condition,
+        })
+    }
+}
+
+impl Count {
+    fn verify(emitter: &Emitter<'_, '_>, condition: &Expression, body: &Block) -> Option<Self> {
+        let CountLoop {
+            index,
+            counter,
+            end,
+            predicate,
+        } = CountLoop::verify(condition, body)?;
         let ExpressionKind::Compare {
             operation,
             left,
             right,
-        } = &condition.kind
+        } = &predicate.kind
         else {
             return None;
         };
