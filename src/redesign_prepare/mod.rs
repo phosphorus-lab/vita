@@ -3,9 +3,12 @@ use vita_parser::ast::*;
 mod closures;
 mod modules;
 mod package_imports;
+pub(crate) use package_imports::PackageImports;
 mod spans;
 mod stdlib;
-pub(crate) use modules::{analyze, compile_inline, compile_path, prepare_path};
+pub(crate) use modules::{
+    analyze, compile_inline, compile_path, compile_path_with_imports, prepare_path_with_imports,
+};
 pub(crate) const WRITE: &str = "stdlib::io::write";
 pub(crate) const WRITELN: &str = "stdlib::io::writeln";
 

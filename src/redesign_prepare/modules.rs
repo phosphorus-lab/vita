@@ -1,3 +1,4 @@
+use super::PackageImports;
 mod navigation;
 use super::visit::{self, Visit};
 use super::*;
@@ -688,7 +689,9 @@ impl<'a> Loader<'a> {
                 b
             } else {
                 let name = path.join("::");
-                let declared = if let Some(origin) = origin {
+                let declared = if let Some(origin) =
+                    origin.filter(|_| !bundled || self.checkout_planets.is_some())
+                {
                     self.packages
                         .dependency(origin, &name)
                         .map_err(|error| LocatedDiagnostic::at_start(document, error))?
@@ -823,7 +826,17 @@ pub(crate) fn compile_path(
     output: Option<&Path>,
     library: bool,
 ) -> Result<crate::Program, Diagnostic> {
-    compile(Some(path), src, output, library)
+    compile_path_with_imports(path, src, output, library, Default::default())
+}
+
+pub(crate) fn compile_path_with_imports(
+    path: &Path,
+    src: &str,
+    output: Option<&Path>,
+    library: bool,
+    imports: PackageImports,
+) -> Result<crate::Program, Diagnostic> {
+    compile(Some(path), src, output, library, imports)
 }
 
 pub(crate) struct PreparedPath {
@@ -841,13 +854,24 @@ pub(crate) struct BuildProvenance {
     pub(crate) function_keys: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_path(
     path: &Path,
     src: &str,
     output: Option<&Path>,
     library: bool,
 ) -> Result<PreparedPath, Diagnostic> {
-    let (program, loader) = prepare(path, Some(path), src, output, library)?;
+    prepare_path_with_imports(path, src, output, library, Default::default())
+}
+
+pub(crate) fn prepare_path_with_imports(
+    path: &Path,
+    src: &str,
+    output: Option<&Path>,
+    library: bool,
+    imports: PackageImports,
+) -> Result<PreparedPath, Diagnostic> {
+    let (program, loader) = prepare(path, Some(path), src, output, library, imports)?;
     let root = file_identity(path);
     let fallback = root.parent().unwrap_or(&root);
     let file_owner = |file: &Path| {
@@ -992,7 +1016,7 @@ fn stable_key(key: &str, modules: &[String]) -> String {
 }
 
 pub(crate) fn compile_inline(source: &str) -> Result<crate::Program, Diagnostic> {
-    compile(None, source, None, false)
+    compile(None, source, None, false, Default::default())
 }
 
 fn compile(
@@ -1000,9 +1024,10 @@ fn compile(
     src: &str,
     output: Option<&Path>,
     library: bool,
+    imports: PackageImports,
 ) -> Result<crate::Program, Diagnostic> {
     let path = origin.unwrap_or(Path::new("<memory>"));
-    let (program, loader) = prepare(path, origin, src, output, library)?;
+    let (program, loader) = prepare(path, origin, src, output, library, imports)?;
     let mut program = crate::redesign::lower(program, &loader.source)
         .map_err(|error| loader.locate(error).for_compiler(path))?;
     loader.remap_checked_spans(&mut program);
@@ -1015,6 +1040,7 @@ fn prepare(
     src: &str,
     output: Option<&Path>,
     library: bool,
+    imports: PackageImports,
 ) -> Result<(Program, Loader<'static>), Diagnostic> {
     let mut program = parse(path, src).map_err(|error| error.for_compiler(path))?;
     if library && !is_library(&program) {
@@ -1023,6 +1049,7 @@ fn prepare(
         ));
     }
     let mut loader = Loader::new(path, src);
+    loader.packages = imports;
     loader
         .link(&mut program, path, origin, output, library)
         .map_err(|error| error.for_compiler(path))?;
@@ -1152,9 +1179,12 @@ mod tests {
 
         fn planet(&self, name: &str) -> PathBuf {
             let dir = self.0.join(name);
-            fs::create_dir_all(dir.join("build/.venus")).unwrap();
-            fs::create_dir(dir.join(".venus")).unwrap();
-            fs::write(dir.join("venus.toml"), "[project]\nname = \"same\"\n").unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("venus.toml"),
+                "[project]\nname = \"same\"\n[lib]\n",
+            )
+            .unwrap();
             dir
         }
     }
@@ -1186,16 +1216,18 @@ mod tests {
         let scratch = Scratch::new();
         let app = scratch.planet("app");
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/host/src/time.vita");
-        fs::write(
-            app.join("build/imports.map"),
-            format!("clock\t{}\n", path.display()),
-        )
+        let imports = PackageImports::from_argument(&format!(
+            "{}\tclock\t{}\n",
+            app.display(),
+            path.display()
+        ))
         .unwrap();
-        let err = prepare_path(
+        let err = prepare_path_with_imports(
             &app.join("main.vita"),
             "#clock; clock::now_ns()",
             None,
             false,
+            imports,
         )
         .err()
         .unwrap();
@@ -1210,8 +1242,13 @@ mod tests {
         let source = dependency.join("custom.vita");
         fs::write(&source, "@fn value() -> i32 { 7 }").unwrap();
         fs::write(
-            app.join("build/.venus/imports"),
-            format!("codec\t{0}\nimage::bytes\t{0}\n", source.display()),
+            app.join("venus.toml"),
+            "[dependencies]\ncodec = \"../codec\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dependency.join("venus.toml"),
+            "[project]\nname = \"bytes\"\nnamespace = \"image\"\n[lib]\nentry = \"custom.vita\"\n",
         )
         .unwrap();
         let main = app.join("main.vita");
@@ -1240,8 +1277,13 @@ mod tests {
         let entry = scratch.planet("my-math").join("lib.vita");
         fs::write(&entry, "@fn answer() -> i32 { 42 }").unwrap();
         fs::write(
-            app.join("build/.venus/imports"),
-            format!("stdlib::math\t{}\n", entry.display()),
+            app.join("venus.toml"),
+            "[dependencies]\nmath = \"../my-math\"\n",
+        )
+        .unwrap();
+        fs::write(
+            entry.with_file_name("venus.toml"),
+            "[project]\nname = \"math\"\nnamespace = \"stdlib\"\n[lib]\n",
         )
         .unwrap();
         let (program, _) = prepare_path(
@@ -1277,15 +1319,10 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            app.join("build/.venus/imports"),
-            format!(
-                "a\t{}\nb\t{}\n",
-                a.join("lib.vita").display(),
-                b.join("lib.vita").display()
-            ),
+            app.join("venus.toml"),
+            "[dependencies]\na = \"../a\"\nb = \"../b\"\n",
         )
         .unwrap();
-        fs::write(app.join(".venus/imports"), "invalid old map").unwrap();
         let first = "#a; #b; print(a::item(1)); print(a::item(true)); b::item(2)";
         let second = "#b; #a; print(a::item(1)); print(a::item(true)); b::item(2)";
         let prepared = prepare_path(&main, first, None, false).unwrap();
@@ -1355,17 +1392,15 @@ mod tests {
         fs::write(&two, "@fn item() { 2 }").unwrap();
         let source = "#first; #second; #selected; selected::item()";
         let prepare = |selected: &Path| {
-            fs::write(
-                app.join("build/.venus/imports"),
-                format!(
-                    "first\t{}\nsecond\t{}\nselected\t{}\n",
-                    one.display(),
-                    two.display(),
-                    selected.display()
-                ),
-            )
+            let imports = PackageImports::from_argument(&format!(
+                "{0}\tfirst\t{1}\n{0}\tsecond\t{2}\n{0}\tselected\t{3}\n",
+                app.display(),
+                one.display(),
+                two.display(),
+                selected.display()
+            ))
             .unwrap();
-            prepare_path(&main, source, None, false).unwrap()
+            prepare_path_with_imports(&main, source, None, false, imports).unwrap()
         };
         let first = prepare(&one);
         let second = prepare(&two);

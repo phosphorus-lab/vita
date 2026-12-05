@@ -17,6 +17,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         return Err(problem("unknown command; see --help"));
     }
     let source_path = &arguments[1];
+    let mut imports = None;
     let mut output = None;
     let mut library = false;
     let mut optimization = "-O2";
@@ -32,6 +33,15 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     let mut index = 2;
     while index < arguments.len() {
         match arguments[index].as_str() {
+            "--manifest-imports" if imports.is_none() => imports = Some(Default::default()),
+            arg if imports.is_none() && arg.starts_with("--venus-imports=") => {
+                imports = Some(
+                    crate::redesign_prepare::PackageImports::from_argument(
+                        &arg["--venus-imports=".len()..],
+                    )
+                    .map_err(problem)?,
+                );
+            }
             "--" if command == "run" => {
                 guest_args = &arguments[index + 1..];
                 break;
@@ -207,7 +217,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             native_source,
             c_library: c_library.as_deref(),
         }
-        .build(Path::new(source_path), &source)
+        .build(Path::new(source_path), &source, imports.unwrap_or_default())
         .map_err(problem);
     }
     if command == "check"
@@ -218,11 +228,12 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             .map_err(|e| problem(format!("{source_path}:{e}")))?;
         return Ok(());
     }
-    let program = crate::redesign_prepare::compile_path(
+    let program = crate::redesign_prepare::compile_path_with_imports(
         Path::new(source_path),
         &source,
         output.map(Path::new),
         library,
+        imports.unwrap_or_default(),
     )
     .map_err(|error| problem(format!("{source_path}:{error}")))?;
     let want_proofs = command == "proofs" || proofs && matches!(command, "build" | "emit-llvm");

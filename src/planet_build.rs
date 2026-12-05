@@ -17,11 +17,21 @@ pub(crate) struct Options<'a> {
 }
 
 impl Options<'_> {
-    pub fn build(&self, source_path: &Path, source: &str) -> Result<(), String> {
+    pub fn build(
+        &self,
+        source_path: &Path,
+        source: &str,
+        imports: redesign_prepare::PackageImports,
+    ) -> Result<(), String> {
         let diagnostic = |error: crate::Diagnostic| format!("{}:{error}", source_path.display());
-        let prepared =
-            redesign_prepare::prepare_path(source_path, source, Some(self.output), self.library)
-                .map_err(diagnostic)?;
+        let prepared = redesign_prepare::prepare_path_with_imports(
+            source_path,
+            source,
+            Some(self.output),
+            self.library,
+            imports,
+        )
+        .map_err(diagnostic)?;
         let mut key = prepared.fingerprint();
         key.extend([u8::from(self.proofs), u8::from(self.library)]);
         if self.cache.is_some() {

@@ -1,27 +1,67 @@
-//! Venus publishes the direct dependencies of each project before invoking
-//! vitac. Keep project discovery shared between disk builds and editor buffers.
+//! Direct dependencies belong to the importing project. Venus supplies its
+//! resolved graph, while standalone builds and editor sessions use manifests.
+use super::stdlib::metadata::{fields, quoted_value, section, workspace_members};
 use super::{Diagnostic, problem};
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+type Aliases = BTreeMap<String, PathBuf>;
+
 #[derive(Default)]
-pub(super) struct PackageImports {
-    by_root: BTreeMap<PathBuf, BTreeMap<String, PathBuf>>,
+pub(crate) struct PackageImports {
+    by_root: BTreeMap<PathBuf, Aliases>,
+    owners: BTreeMap<PathBuf, Option<PathBuf>>,
+    supplied: bool,
 }
 
 impl PackageImports {
+    pub(crate) fn from_argument(rows: &str) -> Result<Self, String> {
+        let mut graph = Self {
+            supplied: true,
+            ..Self::default()
+        };
+        for line in rows.lines() {
+            let mut parts = line.split('\t');
+            let root = Path::new(parts.next().unwrap_or_default());
+            if !root.is_absolute() {
+                return Err("expected an absolute import scope".into());
+            }
+            let aliases = graph.by_root.entry(root.to_owned()).or_default();
+            match (parts.next(), parts.next(), parts.next()) {
+                (None, None, None) => {}
+                (Some(name), Some(file), None)
+                    if name.split("::").all(crate::ir::is_c_buffer_name)
+                        && Path::new(file).is_absolute() =>
+                {
+                    if aliases.insert(name.into(), file.into()).is_some() {
+                        return Err(format!("duplicate dependency {name} in {}", root.display()));
+                    }
+                }
+                _ => return Err("invalid --venus-imports entry".into()),
+            }
+        }
+        Ok(graph)
+    }
+
     pub(super) fn dependency(
         &mut self,
         importer: &Path,
         name: &str,
     ) -> Result<Option<PathBuf>, Diagnostic> {
-        let Some(root) = project_root(importer) else {
+        let Some(directory) = importer.parent() else {
             return Ok(None);
         };
-        let imports = match self.by_root.entry(root.to_owned()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(project_imports(root)?),
+        let Some(root) = self
+            .owners
+            .entry(directory.into())
+            .or_insert_with(|| project_root(importer).map(Path::to_owned))
+        else {
+            return Ok(None);
+        };
+        let imports = match self.by_root.entry(root.clone()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(_) if self.supplied => return Ok(None),
+            Entry::Vacant(e) => e.insert(project_imports(root)?),
         };
         Ok(imports.get(name).cloned())
     }
@@ -34,91 +74,107 @@ pub(super) fn project_root(importer: &Path) -> Option<&Path> {
         .find(|dir| dir.join("venus.toml").is_file())
 }
 
-fn target_dir(root: &Path) -> Result<PathBuf, Diagnostic> {
-    super::stdlib::target_dir(root)
-        .map_err(|e| problem(format!("{}: {e}", root.join("venus.toml").display())))
+fn absolute(path: &Path) -> Result<PathBuf, Diagnostic> {
+    path.canonicalize()
+        .map_err(|e| problem(format!("{}: {e}", path.display())))
 }
 
-fn project_imports(root: &Path) -> Result<BTreeMap<String, PathBuf>, Diagnostic> {
-    // Use the same canonical member path as Venus, independently of the cwd or member alias.
-    let directory = if root.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        root
-    };
-    let canonical = directory
-        .canonicalize()
-        .map_err(|e| problem(format!("{}: {e}", directory.display())))?;
-    for ancestor in canonical.ancestors().skip(1) {
-        let Ok(members) = super::stdlib::workspace_members(ancestor) else {
-            continue;
-        };
-        if members.values().any(|path| {
-            ancestor
-                .join(path)
-                .canonicalize()
-                .is_ok_and(|p| p == canonical)
-        }) {
-            let relative = canonical
-                .strip_prefix(ancestor)
-                .expect("ancestor of project");
-            let target = target_dir(ancestor)?;
-            let member = Path::new("members").join(relative);
-            return first_map([
-                target.join(&member).join("imports.map"),
-                target.join(".venus").join(&member).join("imports"),
-                ancestor.join("build/.venus").join(member).join("imports"),
-                canonical.join("build/.venus/imports"),
-                canonical.join(".venus/imports"),
-            ]);
-        }
+fn manifest(root: &Path) -> Result<String, Diagnostic> {
+    let path = root.join("venus.toml");
+    std::fs::read_to_string(&path).map_err(|e| problem(format!("{}: {e}", path.display())))
+}
+
+fn relative(value: &str) -> Result<&Path, Diagnostic> {
+    let path = Path::new(value);
+    if value.is_empty() || path.is_absolute() || value.contains(['\t', '\r', '\n', '\0']) {
+        return Err(problem(format!(
+            "expected a relative manifest path, got {value:?}"
+        )));
     }
-    let target = target_dir(directory)?;
-    first_map([
-        target.join("imports.map"),
-        target.join(".venus/imports"),
-        canonical.join("build/.venus/imports"),
-        canonical.join(".venus/imports"),
-    ])
+    Ok(path)
 }
 
-// A newly written empty map also supersedes maps from earlier Venus layouts.
-fn first_map(
-    paths: impl IntoIterator<Item = PathBuf>,
-) -> Result<BTreeMap<String, PathBuf>, Diagnostic> {
-    for path in paths {
-        if let Some(imports) = read_map(&path)? {
-            return Ok(imports);
-        }
-    }
-    Ok(BTreeMap::new())
-}
-
-fn read_map(path: &Path) -> Result<Option<BTreeMap<String, PathBuf>>, Diagnostic> {
-    let source = match std::fs::read_to_string(path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(problem(format!("{}: {error}", path.display()))),
-    };
-    let mut imports = BTreeMap::new();
-    for (index, line) in source.lines().enumerate() {
-        let invalid = || {
-            problem(format!(
-                "{}:{}: invalid dependency map; run venus check",
-                path.display(),
-                index + 1
-            ))
-        };
-        let (name, file) = line.split_once('\t').ok_or_else(invalid)?;
-        if !name.split("::").all(crate::ir::is_c_buffer_name)
-            || !Path::new(file).is_absolute()
-            || file.contains(['\0', '\t', '\r'])
-            || imports
-                .insert(name.to_owned(), PathBuf::from(file))
-                .is_some()
+fn workspace(root: &Path) -> Result<BTreeMap<String, PathBuf>, Diagnostic> {
+    for parent in root.ancestors().skip(1) {
+        if let Ok(members) = workspace_members(parent)
+            && members
+                .values()
+                .any(|v| parent.join(v).canonicalize().is_ok_and(|p| p == root))
         {
-            return Err(invalid());
+            return members
+                .into_iter()
+                .map(|(k, v)| Ok((k, parent.join(relative(&v)?))))
+                .collect();
         }
     }
-    Ok(Some(imports))
+    Err(problem(format!(
+        "no enclosing workspace lists {} as a member",
+        root.display()
+    )))
+}
+
+fn project_imports(root: &Path) -> Result<Aliases, Diagnostic> {
+    let source = manifest(root)?;
+    let mut aliases = Aliases::new();
+    let mut members = None;
+    for (alias, raw) in section(&source, "dependencies").into_iter().flatten() {
+        let dep = if let Some(value) = quoted_value(raw) {
+            root.join(relative(&value)?)
+        } else {
+            let pair = raw
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .strip_prefix('{')
+                .and_then(|v| v.strip_suffix('}'))
+                .and_then(|v| v.split_once('='));
+            if !pair.is_some_and(|(k, v)| k.trim() == "workspace" && v.trim() == "true") {
+                return Err(problem(format!(
+                    "invalid dependency {alias} in {}",
+                    root.display()
+                )));
+            }
+            if members.is_none() {
+                members = Some(workspace(root)?);
+            }
+            members
+                .as_ref()
+                .and_then(|m| m.get(alias))
+                .cloned()
+                .ok_or_else(|| problem(format!("no workspace member named {alias}")))?
+        };
+        let dep = absolute(&dep)?;
+        let source = manifest(&dep)?;
+        if section(&source, "lib").is_none() {
+            return Err(problem(format!("{}: missing [lib] entry", dep.display())));
+        }
+        let lib = fields(&source, "lib");
+        let directory = lib
+            .get("source_dir")
+            .map_or(Ok(Path::new(".")), |v| relative(v))?;
+        let entry = absolute(&dep.join(directory).join(relative(
+            lib.get("entry").map_or("lib.vita", String::as_str),
+        )?))?;
+        if !entry.is_file() || project_root(&entry) != Some(dep.as_path()) {
+            return Err(problem(format!(
+                "invalid library entry for {alias}: {}",
+                entry.display()
+            )));
+        }
+        let project = fields(&source, "project");
+        let qualified = project
+            .get("namespace")
+            .zip(project.get("name"))
+            .map(|(ns, n)| format!("{ns}::{n}"));
+        for name in std::iter::once(alias.to_owned()).chain(qualified) {
+            if aliases.insert(name.clone(), entry.clone()).is_some() {
+                return Err(problem(format!(
+                    "duplicate dependency {name} in {}",
+                    root.display()
+                )));
+            }
+        }
+    }
+    Ok(aliases)
 }

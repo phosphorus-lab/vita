@@ -111,7 +111,7 @@ fn venus_imports_follow_each_project_and_share_editor_overlays() {
     let geom = scratch.0.join("geom");
     let units = scratch.0.join("units");
     for dir in [&app, &geom, &units] {
-        fs::create_dir_all(dir.join(".venus")).unwrap();
+        fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("venus.toml"), "[project]\nname = \"fixture\"\n").unwrap();
     }
     let main = app.join("main.vita");
@@ -122,15 +122,16 @@ fn venus_imports_follow_each_project_and_share_editor_overlays() {
     fs::write(&lib, "#scale; @fn area() { scale::unit() }").unwrap();
     fs::write(&leaf, "@fn unit() { 42 }").unwrap();
     fs::write(
-        app.join(".venus/imports"),
-        format!("geometry\t{}\n", lib.display()),
+        app.join("venus.toml"),
+        "[dependencies]\ngeometry = \"../geom\"\n",
     )
     .unwrap();
     fs::write(
-        geom.join(".venus/imports"),
-        format!("scale\t{}\n", leaf.display()),
+        geom.join("venus.toml"),
+        "[lib]\n[dependencies]\nscale = \"../units\"\n",
     )
     .unwrap();
+    fs::write(units.join("venus.toml"), "[lib]\nentry = \"units.vita\"").unwrap();
     let program = vita::compile_redesign_file(&main).unwrap();
     redesign_support::assert_program(&program, "42\n");
 

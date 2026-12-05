@@ -2,8 +2,8 @@
 use std::path::{Path, PathBuf};
 
 #[path = "../../build_support/stdlib_planet.rs"]
-mod metadata;
-pub(super) use metadata::{target_dir, workspace_members};
+#[allow(dead_code)] // Shared with the Cargo build script.
+pub(super) mod metadata;
 
 pub(super) fn standard_planet(root: &Path, planet: &std::ffi::OsStr) -> bool {
     // Installations may contain pre-namespace planets.

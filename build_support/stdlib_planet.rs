@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-fn quoted_value(text: &str) -> Option<String> {
+pub fn quoted_value(text: &str) -> Option<String> {
     let mut chars = text.trim_start().strip_prefix('"')?.chars();
     let mut out = String::new();
     while let Some(ch) = chars.next() {
@@ -28,23 +28,31 @@ fn quoted_value(text: &str) -> Option<String> {
     None
 }
 
-fn fields(source: &str, section: &str) -> BTreeMap<String, String> {
-    let mut active = false;
-    let mut result = BTreeMap::new();
-    for line in source.lines().map(str::trim) {
-        if let Some(header) = line.strip_prefix('[') {
-            active = header
-                .split_once(']')
-                .is_some_and(|(name, _)| name.trim() == section);
-        } else if active
-            && !line.starts_with('#')
-            && let Some((key, text)) = line.split_once('=')
-            && let Some(value) = quoted_value(text)
-        {
-            result.insert(key.trim().to_owned(), value);
-        }
-    }
-    result
+pub fn section<'a>(
+    source: &'a str,
+    section: &str,
+) -> Option<impl Iterator<Item = (&'a str, &'a str)>> {
+    let mut lines = source.lines().map(str::trim);
+    lines.find(|line| {
+        line.strip_prefix('[')
+            .and_then(|s| s.split_once(']'))
+            .is_some_and(|(name, _)| name.trim() == section)
+    })?;
+    Some(
+        lines
+            .take_while(|line| !line.starts_with('['))
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, raw)| (key.trim(), raw.trim())),
+    )
+}
+
+pub fn fields(source: &str, name: &str) -> BTreeMap<String, String> {
+    section(source, name)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, raw)| Some((key.to_owned(), quoted_value(raw)?)))
+        .collect()
 }
 
 pub fn project(manifest: &Path) -> std::io::Result<BTreeMap<String, String>> {
