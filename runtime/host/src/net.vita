@@ -1,0 +1,32 @@
+#stdlib::host;
+
+fn sent(reply: str) -> Result<i64, str> {
+    $value = str::slice(reply, 1, reply.byte_len());
+    ? reply.byte_at(0) == 49 { return i64::parse(value); }
+    Result::Err(value)
+}
+
+fn received(reply: str) -> Result<str, str> {
+    $value = str::slice(reply, 1, reply.byte_len());
+    ? reply.byte_at(0) == 49 { return Result::Ok(value); }
+    Result::Err(value)
+}
+
+@fn tcp_send_hex(stream: i64, hex: str) -> Result<i64, str> {
+    sent(host::text("net_tcp_send", str::format("{stream}\0{hex}")))
+}
+
+@fn tcp_recv_hex(stream: i64, limit: usize) -> Result<str, str> {
+    ? limit == 0 || limit > 1048576 { return Result::Err("receive size is out of range"); }
+    received(host::text("net_tcp_recv", str::format("{stream}\0{limit}")))
+}
+
+@fn udp_send_hex(socket: i64, name: str, port: i64, hex: str) -> Result<i64, str> {
+    $length = name.byte_len();
+    sent(host::text("net_udp_send", str::format("{socket}\0{port}\0{length}\0{name}{hex}")))
+}
+
+@fn udp_recv_hex(socket: i64, limit: usize) -> Result<str, str> {
+    ? limit == 0 || limit > 1048576 { return Result::Err("receive size is out of range"); }
+    received(host::text("net_udp_recv", str::format("{socket}\0{limit}")))
+}

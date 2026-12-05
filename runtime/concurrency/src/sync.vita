@@ -1,0 +1,97 @@
+#runtime::sync_abi;
+
+// The operation numbers and status values belong to the private sync ABI.
+// Results contain status first, followed by any values the operation returns.
+fn run(operation: i64, first: i64, second: i64, third: i64) -> i64[4] {
+    sync_abi::dispatch(operation, first, second, third, 0, 0, 0, 0)
+}
+
+fn reason(status: i64) -> str {
+    status => {
+        1 => "invalid synchronization handle",
+        2 => "wrong synchronization handle kind",
+        3 => "synchronization handle space exhausted",
+        5 => "invalid channel capacity",
+        _ => "unknown synchronization error",
+    }
+}
+
+fn result(fields: i64[4]) -> Result<i64, str> {
+    ? fields[0] == 0 { return Result::Ok(fields[1]); }
+    Result::Err(reason(fields[0]))
+}
+
+// Compare before adding so an out-of-range sum produces the recoverable
+// library error without executing checked arithmetic that would terminate.
+fn add(load: i64, compare_exchange: i64, handle: i64, delta: i64) -> Result<i64, str> {
+    * {
+        $loaded = run(load, handle, 0, 0);
+        ? loaded[0] != 0 { return Result::Err(reason(loaded[0])); }
+        $previous = loaded[1];
+        ? (delta > 0 && previous > 9223372036854775807i64 - delta) ||
+            (delta < 0 && previous < -9223372036854775808i64 - delta) {
+            return Result::Err("synchronized integer overflow");
+        }
+        $updated = previous + delta;
+        $exchanged = run(compare_exchange, handle, previous, updated);
+        ? exchanged[0] != 0 { return Result::Err(reason(exchanged[0])); }
+        ? exchanged[1] == 1 { return Result::Ok(updated); }
+    }
+}
+
+@fn atomic(initial: i64) -> Result<i64, str> { result(run(0, initial, 0, 0)) }
+@fn atomic_load(handle: i64) -> Result<i64, str> { result(run(4, handle, 0, 0)) }
+@fn atomic_store(handle: i64, value: i64) -> Result<i64, str> { result(run(5, handle, value, 0)) }
+@fn atomic_add(handle: i64, delta: i64) -> Result<i64, str> { add(4, 6, handle, delta) }
+@fn atomic_compare_exchange(handle: i64, expected: i64, value: i64) -> Result<bool, str> {
+    $fields = run(6, handle, expected, value);
+    ? fields[0] == 0 { return Result::Ok(fields[1] == 1); }
+    Result::Err(reason(fields[0]))
+}
+
+@fn mutex(initial: i64) -> Result<i64, str> { result(run(1, initial, 0, 0)) }
+@fn mutex_get(handle: i64) -> Result<i64, str> { result(run(7, handle, 0, 0)) }
+@fn mutex_set(handle: i64, value: i64) -> Result<i64, str> { result(run(8, handle, value, 0)) }
+@fn mutex_add(handle: i64, delta: i64) -> Result<i64, str> { add(7, 9, handle, delta) }
+@fn mutex_swap(handle: i64, value: i64) -> Result<i64, str> { result(run(10, handle, value, 0)) }
+
+@fn channel(capacity: i64) -> Result<i64, str> {
+    // A channel allocates one eight-byte slot per item on the hosted target.
+    ? capacity <= 0 || capacity > 2305843009213693951i64 {
+        return Result::Err("invalid channel capacity");
+    }
+    result(run(2, capacity, 0, 0))
+}
+
+fn queue_operation(handle: i64, value: i64, sending: bool) -> Result<i64, str> {
+    * {
+        // The host holds its lock during each snapshot or commit. A changed
+        // head or count causes a retry, and a receive reads its slot at commit.
+        $snapshot = run(11, handle, 0, 0);
+        ? snapshot[0] != 0 { return Result::Err(reason(snapshot[0])); }
+        $capacity = snapshot[1];
+        $head = snapshot[2];
+        $count = snapshot[3];
+
+        $command: i64 = 13;
+        $index = head;
+        $next_head = head;
+        $next_count = count;
+        ? sending {
+            ? count == capacity { return Result::Err("channel full"); }
+            command = 12;
+            index = (head + count) % capacity;
+            next_count = count + 1;
+        } ! {
+            ? count == 0 { return Result::Err("channel empty"); }
+            next_head = (head + 1) % capacity;
+            next_count = count - 1;
+        }
+        $committed = sync_abi::dispatch(command, handle, value, head, count, index, next_head, next_count);
+        ? committed[0] != 4 { return result(committed); }
+    }
+}
+
+@fn send(handle: i64, value: i64) -> Result<i64, str> { queue_operation(handle, value, true) }
+@fn try_receive(handle: i64) -> Result<i64, str> { queue_operation(handle, 0, false) }
+@fn close(handle: i64) -> Result<i64, str> { result(run(3, handle, 0, 0)) }

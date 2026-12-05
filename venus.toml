@@ -2,6 +2,9 @@
 target_dir = "target/venus"
 
 [workspace.members]
+runtime_core = "runtime/core"
+runtime_host = "runtime/host"
+runtime_concurrency = "runtime/concurrency"
 file = "planets/file"
 math = "planets/math"
 path = "planets/path"

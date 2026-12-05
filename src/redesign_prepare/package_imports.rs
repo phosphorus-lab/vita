@@ -34,6 +34,11 @@ pub(super) fn project_root(importer: &Path) -> Option<&Path> {
         .find(|dir| dir.join("venus.toml").is_file())
 }
 
+fn target_dir(root: &Path) -> Result<PathBuf, Diagnostic> {
+    super::stdlib::target_dir(root)
+        .map_err(|e| problem(format!("{}: {e}", root.join("venus.toml").display())))
+}
+
 fn project_imports(root: &Path) -> Result<BTreeMap<String, PathBuf>, Diagnostic> {
     // Use the same canonical member path as Venus, independently of the cwd or member alias.
     let directory = if root.as_os_str().is_empty() {
@@ -57,20 +62,36 @@ fn project_imports(root: &Path) -> Result<BTreeMap<String, PathBuf>, Diagnostic>
             let relative = canonical
                 .strip_prefix(ancestor)
                 .expect("ancestor of project");
-            let map = ancestor
-                .join("build/.venus/members")
-                .join(relative)
-                .join("imports");
-            if let Some(imports) = read_map(&map)? {
-                return Ok(imports);
-            }
-            break;
+            let target = target_dir(ancestor)?;
+            let member = Path::new("members").join(relative);
+            return first_map([
+                target.join(&member).join("imports.map"),
+                target.join(".venus").join(&member).join("imports"),
+                ancestor.join("build/.venus").join(member).join("imports"),
+                canonical.join("build/.venus/imports"),
+                canonical.join(".venus/imports"),
+            ]);
         }
     }
-    if let Some(imports) = read_map(&root.join("build/.venus/imports"))? {
-        return Ok(imports);
+    let target = target_dir(directory)?;
+    first_map([
+        target.join("imports.map"),
+        target.join(".venus/imports"),
+        canonical.join("build/.venus/imports"),
+        canonical.join(".venus/imports"),
+    ])
+}
+
+// A newly written empty map also supersedes maps from earlier Venus layouts.
+fn first_map(
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Result<BTreeMap<String, PathBuf>, Diagnostic> {
+    for path in paths {
+        if let Some(imports) = read_map(&path)? {
+            return Ok(imports);
+        }
     }
-    Ok(read_map(&root.join(".venus/imports"))?.unwrap_or_default())
+    Ok(BTreeMap::new())
 }
 
 fn read_map(path: &Path) -> Result<Option<BTreeMap<String, PathBuf>>, Diagnostic> {

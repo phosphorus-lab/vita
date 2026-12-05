@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 #[path = "../../build_support/stdlib_planet.rs"]
 mod metadata;
-pub(super) use metadata::workspace_members;
+pub(super) use metadata::{target_dir, workspace_members};
 
 pub(super) fn standard_planet(root: &Path, planet: &std::ffi::OsStr) -> bool {
     // Installations may contain pre-namespace planets.
@@ -19,7 +19,7 @@ pub(super) fn checkout_planets(
         return None;
     }
     // Fail closed if the source tree has changed during a build.
-    Some(metadata::workspace_planets(checkout, |_| {}).unwrap_or_default())
+    Some(metadata::workspace_planets(checkout, "stdlib", |_| {}).unwrap_or_default())
 }
 
 pub(super) fn root() -> Option<PathBuf> {
@@ -54,6 +54,6 @@ pub(super) fn module_path(planet: &str, modules: &[String]) -> PathBuf {
 pub(super) fn embedded(path: &Path) -> Option<(&'static str, &'static str)> {
     include!(concat!(env!("OUT_DIR"), "/stdlib_sources.rs"))
         .iter()
-        .copied()
-        .find(|(name, _)| Path::new(name) == path)
+        .find(|(name, _, _)| Path::new(name) == path)
+        .map(|&(name, _, source)| (name, source))
 }

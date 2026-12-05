@@ -1,0 +1,92 @@
+// bytes::to_hex supplies two lowercase ASCII digits per byte.
+fn nibble(hex: str, at: usize) -> usize {
+    $n = hex.byte_at(at);
+    n <= 57 ? { n - 48 }! { n - 97 + 10 }
+}
+
+fn byte(hex: str, at: usize) -> usize {
+    nibble(hex, at) * 16 + nibble(hex, at + 1)
+}
+
+fn letter(index: usize) -> char {
+    $alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char::from_ascii(alphabet.byte_at(index))
+}
+
+fn encode_group(hex: str, at: usize) -> str {
+    $remaining = hex.byte_len() - at;
+    $a = byte(hex, at);
+    $b = remaining >= 4 ? { byte(hex, at + 2) }! { 0usize };
+    $c = remaining >= 6 ? { byte(hex, at + 4) }! { 0usize };
+    $one = letter(a / 4);
+    $two = letter((a % 4) * 16 + b / 16);
+    $three = remaining >= 4 ? { letter((b % 16) * 4 + c / 64) }! { '=' };
+    $four = remaining >= 6 ? { letter(c % 64) }! { '=' };
+    str::format("{one}{two}{three}{four}")
+}
+
+fn sextet(n: usize) -> usize {
+    ? n >= 65 && n <= 90 { return n - 65; }
+    ? n >= 97 && n <= 122 { return n - 97 + 26; }
+    ? n >= 48 && n <= 57 { return n - 48 + 52; }
+    ? n == 43 { return 62; }
+    ? n == 47 { return 63; }
+    64
+}
+
+fn hex_byte(n: usize) -> str {
+    $alphabet = "0123456789abcdef";
+    $high = n / 16;
+    $low = n % 16;
+    $a = char::from_ascii(alphabet.byte_at(high));
+    $b = char::from_ascii(alphabet.byte_at(low));
+    str::format("{a}{b}")
+}
+
+// "-" cannot occur in decoded hex. Reject misplaced padding and nonzero pad bits.
+fn decode_group(text: str, at: usize) -> str {
+    $a = sextet(text.byte_at(at));
+    $b = sextet(text.byte_at(at + 1));
+    ? a == 64 || b == 64 { return "-"; }
+    $third = text.byte_at(at + 2);
+    $fourth = text.byte_at(at + 3);
+    $last = at + 4 == text.byte_len();
+    $one = hex_byte(a * 4 + b / 16);
+    ? third == 61 {
+        return last && fourth == 61 && b % 16 == 0 ? { one }! { "-" };
+    }
+    $c = sextet(third);
+    ? c == 64 { return "-"; }
+    $two = hex_byte((b % 16) * 16 + c / 4);
+    ? fourth == 61 {
+        return last && c % 4 == 0 ? { str::format("{one}{two}") }! { "-" };
+    }
+    $d = sextet(fourth);
+    ? d == 64 { return "-"; }
+    $three = hex_byte((c % 4) * 64 + d);
+    str::format("{one}{two}{three}")
+}
+
+// Join bounded chunks in a balanced tree rather than copying the entire prefix per group.
+fn groups(input: str, begin: usize, end: usize, decoding: bool) -> str {
+    ? end - begin > 16 {
+        $mid = begin + (end - begin) / 2;
+        $left = groups(input, begin, mid, decoding);
+        ? left == "-" { return "-"; }
+        $right = groups(input, mid, end, decoding);
+        ? right == "-" { return "-"; }
+        return str::format("{left}{right}");
+    }
+    $output = "";
+    $i = begin;
+    * i < end {
+        $piece = decoding ? { decode_group(input, i * 4) }! { encode_group(input, i * 6) };
+        ? piece == "-" { return "-"; }
+        output = str::format("{output}{piece}");
+        i += 1;
+    }
+    output
+}
+
+@fn encode(hex: str) -> str { groups(hex, 0, (hex.byte_len() + 5) / 6, false) }
+@fn decode(text: str) -> str { groups(text, 0, text.byte_len() / 4, true) }

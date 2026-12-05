@@ -42,11 +42,23 @@ pub enum FailureKind {
     CyclicRowRebind,
     CyclicAggregateRebind,
     InvalidCText,
+    InvalidAscii,
+    ClockRead,
+    ClockRange,
+    InvalidUnicodeScalar,
+    InvalidUtf8Slice,
+    InvalidSearchOffset,
 }
 
 impl FailureKind {
     pub fn message(self) -> &'static str {
         match self {
+            Self::ClockRead => "cannot read clock",
+            Self::ClockRange => "clock reading cannot fit in an i64",
+            Self::InvalidAscii => "invalid ASCII byte",
+            Self::InvalidUnicodeScalar => "invalid Unicode scalar value",
+            Self::InvalidUtf8Slice => "invalid UTF-8 slice bounds",
+            Self::InvalidSearchOffset => "invalid search offset",
             Self::InvalidCText => "invalid text returned by C",
             Self::Overflow => "integer overflow",
             Self::DivisionByZero => "division by zero",

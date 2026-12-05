@@ -8,3 +8,4 @@ source_dir = "src"
 
 [dependencies]
 string = { workspace = true }
+runtime_host = { workspace = true }

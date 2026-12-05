@@ -1,35 +1,59 @@
-#stdlib::{host, string};
+#runtime::concurrency::sync;
 
-fn run(operation: str, first: i64, second: i64, third: i64) -> Result<i64, str> {
-    $response = host::text("sync", str::format("{operation}\0{first}\0{second}\0{third}"));
-    $status = string::slice(response, 0, 1);
-    $body = string::slice(response, 1, response.byte_len());
-    ? status == "+" { return i64::parse(body); }
-    Result::Err(body)
+@fn atomic(initial: i64) -> Result<i64, str> {
+    sync::atomic(initial)
 }
 
-@fn atomic(initial: i64) -> Result<i64, str> { run("atomic", initial, 0, 0) }
-@fn atomic_load(handle: i64) -> Result<i64, str> { run("atomic_load", handle, 0, 0) }
-@fn atomic_store(handle: i64, value: i64) -> Result<i64, str> { run("atomic_store", handle, value, 0) }
-@fn atomic_add(handle: i64, delta: i64) -> Result<i64, str> { run("atomic_add", handle, delta, 0) }
+@fn atomic_load(handle: i64) -> Result<i64, str> {
+    sync::atomic_load(handle)
+}
+
+@fn atomic_store(handle: i64, value: i64) -> Result<i64, str> {
+    sync::atomic_store(handle, value)
+}
+
+@fn atomic_add(handle: i64, delta: i64) -> Result<i64, str> {
+    sync::atomic_add(handle, delta)
+}
 
 @fn atomic_compare_exchange(handle: i64, expected: i64, value: i64) -> Result<bool, str> {
-    run("atomic_compare_exchange", handle, expected, value) => {
-        Result::Ok(swapped) => Result::Ok(swapped == 1),
-        Result::Err(reason) => Result::Err(reason),
-    }
+    sync::atomic_compare_exchange(handle, expected, value)
 }
 
-@fn mutex(initial: i64) -> Result<i64, str> { run("mutex", initial, 0, 0) }
-@fn mutex_get(handle: i64) -> Result<i64, str> { run("mutex_get", handle, 0, 0) }
-@fn mutex_set(handle: i64, value: i64) -> Result<i64, str> { run("mutex_set", handle, value, 0) }
-@fn mutex_add(handle: i64, delta: i64) -> Result<i64, str> { run("mutex_add", handle, delta, 0) }
-@fn mutex_swap(handle: i64, value: i64) -> Result<i64, str> { run("mutex_swap", handle, value, 0) }
+@fn mutex(initial: i64) -> Result<i64, str> {
+    sync::mutex(initial)
+}
+
+@fn mutex_get(handle: i64) -> Result<i64, str> {
+    sync::mutex_get(handle)
+}
+
+@fn mutex_set(handle: i64, value: i64) -> Result<i64, str> {
+    sync::mutex_set(handle, value)
+}
+
+@fn mutex_add(handle: i64, delta: i64) -> Result<i64, str> {
+    sync::mutex_add(handle, delta)
+}
+
+@fn mutex_swap(handle: i64, value: i64) -> Result<i64, str> {
+    sync::mutex_swap(handle, value)
+}
 
 // A bounded FIFO. Send and receive report full and empty without blocking.
-@fn channel(capacity: i64) -> Result<i64, str> { run("channel", capacity, 0, 0) }
-@fn send(handle: i64, value: i64) -> Result<i64, str> { run("send", handle, value, 0) }
-@fn try_receive(handle: i64) -> Result<i64, str> { run("receive", handle, 0, 0) }
+@fn channel(capacity: i64) -> Result<i64, str> {
+    sync::channel(capacity)
+}
+
+@fn send(handle: i64, value: i64) -> Result<i64, str> {
+    sync::send(handle, value)
+}
+
+@fn try_receive(handle: i64) -> Result<i64, str> {
+    sync::try_receive(handle)
+}
 
 // Closing removes the handle. New operations through its aliases fail.
-@fn close(handle: i64) -> Result<i64, str> { run("close", handle, 0, 0) }
+@fn close(handle: i64) -> Result<i64, str> {
+    sync::close(handle)
+}

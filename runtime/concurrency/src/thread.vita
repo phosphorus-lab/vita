@@ -1,0 +1,8 @@
+#runtime::thread_abi;
+
+@fn available() -> usize {
+    // A nonpositive signed long from sysconf indicates an unavailable count.
+    $count = thread_abi::online_processors();
+    ? count == 0 || count > 9223372036854775807usize { return 1; }
+    count
+}

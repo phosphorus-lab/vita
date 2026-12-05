@@ -42,6 +42,43 @@ pub(super) fn evaluate(
         (IsFinite, [Value::F64(value)]) => Value::Boolean(value.is_finite()),
         (IsFinite, [Value::F128(value)]) => Value::Boolean(quad::is_finite(*value)),
         (IsWhitespace, [Value::Character(value)]) => Value::Boolean(value.is_whitespace()),
+        (CharFromAscii, [Value::Integer(byte)]) => {
+            let n = u8::try_from(*byte)
+                .ok()
+                .filter(u8::is_ascii)
+                .ok_or(RuntimeError::Failure {
+                    kind: crate::diagnostic::FailureKind::InvalidAscii,
+                    span,
+                })?;
+            Value::Character(char::from(n))
+        }
+        (CharFromScalar, [Value::Integer(value)]) => {
+            let character = u32::try_from(*value).ok().and_then(char::from_u32).ok_or(
+                RuntimeError::Failure {
+                    kind: crate::diagnostic::FailureKind::InvalidUnicodeScalar,
+                    span,
+                },
+            )?;
+            Value::Character(character)
+        }
+        (TextSlice, [Value::Text(text), Value::Integer(from), Value::Integer(to)]) => {
+            let slice = text
+                .get(*from as usize..*to as usize)
+                .ok_or(RuntimeError::Failure {
+                    kind: crate::diagnostic::FailureKind::InvalidUtf8Slice,
+                    span,
+                })?;
+            Value::Text(Rc::from(slice))
+        }
+        (TextCheckOffset, [Value::Text(text), Value::Integer(offset)]) => {
+            if *offset > text.len() as i128 {
+                return Err(RuntimeError::Failure {
+                    kind: crate::diagnostic::FailureKind::InvalidSearchOffset,
+                    span,
+                });
+            }
+            Value::Integer(*offset)
+        }
         (IsAsciiDigit, [Value::Character(value)]) => Value::Boolean(value.is_ascii_digit()),
         (Trim, [Value::Text(value)]) => {
             let trimmed = value.trim();
@@ -54,10 +91,51 @@ pub(super) fn evaluate(
         (Contains, [Value::Text(text), Value::Text(needle)]) => {
             Value::Boolean(text.contains(needle.as_ref()))
         }
+        (ByteAt, [Value::Text(text), Value::Integer(index)]) => {
+            let byte = usize::try_from(*index)
+                .ok()
+                .and_then(|i| text.as_bytes().get(i))
+                .ok_or(RuntimeError::Failure {
+                    kind: crate::diagnostic::FailureKind::Bounds,
+                    span,
+                })?;
+            Value::Integer(i128::from(*byte))
+        }
+        (NormalizeHex, [Value::Text(value)]) => Value::Text(normalize_hex(value)),
         (ByteLen, [Value::Text(value)]) => Value::Integer(value.len() as i128),
         (CharCount, [Value::Text(value)]) => Value::Integer(value.chars().count() as i128),
         _ => unreachable!("checked primitive operands"),
     })
+}
+
+#[cfg(vita_host_stdlib)]
+fn normalize_hex(input: &str) -> Rc<str> {
+    unsafe extern "C" {
+        fn __vita_bytes_normalize_interpreter(
+            input: *const u8,
+            length: usize,
+            output: *mut u8,
+        ) -> bool;
+    }
+    let mut normalized = vec![0; input.len()];
+    // Both spans are valid for the length provided, and the bootstrap only
+    // writes lowercase ASCII hex into the destination when it returns true.
+    if unsafe {
+        __vita_bytes_normalize_interpreter(input.as_ptr(), input.len(), normalized.as_mut_ptr())
+    } {
+        Rc::from(String::from_utf8(normalized).expect("normalization only writes ASCII hex"))
+    } else {
+        Rc::from("-")
+    }
+}
+
+#[cfg(not(vita_host_stdlib))]
+fn normalize_hex(input: &str) -> Rc<str> {
+    if input.len().is_multiple_of(2) && input.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Rc::from(input.to_ascii_lowercase())
+    } else {
+        Rc::from("-")
+    }
 }
 
 fn parse(scalar: Scalar, text: &str) -> Option<Value> {

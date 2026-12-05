@@ -25,6 +25,8 @@ fn assert_modes(source: &str, expected: &str) {
     };
     assert_eq!(output(vitac(&["run", "test.vita"])), expected.as_bytes());
     output(vitac(&["emit-llvm", "test.vita", "-o", "test.ll"]));
+    let ir = std::fs::read_to_string(scratch.0.join("test.ll")).unwrap();
+    assert!(!ir.contains("@__vita_std_"), "codecs linked a host binding");
     output(
         Command::new("opt")
             .args(["-passes=verify", "-disable-output", "test.ll"])
@@ -148,7 +150,7 @@ fn codecs_enforce_utf8_hex_and_base64_grammar() {
                 Result::Err(reason) => print(reason),
             };
         }
-        * $input: ["f", "0g", "é", "  "] {
+        * $input: ["f", "0g", "é", "  ", "00\0f", "aa🚀"] {
             encoding::hex_decode(input) => {
                 Result::Ok(_) => print("error"),
                 Result::Err(reason) => print(reason),
@@ -169,8 +171,84 @@ fn codecs_enforce_utf8_hex_and_base64_grammar() {
             "c3a900e4b896f09fa680\ntrue\n00ff804142\nAP+AQUI=\ntrue\n\n66\n666f\n666f6f\n00ff804142\n",
             "invalid base64\ninvalid base64\ninvalid base64\ninvalid base64\n",
             "invalid base64\ninvalid base64\ninvalid base64\ninvalid base64\n",
-            "invalid hex\ninvalid hex\ninvalid hex\ninvalid hex\n",
+            "invalid hex\ninvalid hex\ninvalid hex\ninvalid hex\ninvalid hex\ninvalid hex\n",
             "invalid UTF-8\ninvalid UTF-8\ninvalid UTF-8\ninvalid UTF-8\ninvalid UTF-8\ninvalid UTF-8\n",
         ),
+    );
+}
+
+#[test]
+fn base64_validates_padding_across_group_boundaries() {
+    let source = r#"
+        #stdlib::{bytes, encoding};
+        $buf = bytes::from_hex("HEXff") => {
+            Result::Ok(value) => value, Result::Err(_) => bytes::empty()
+        };
+        print(encoding::base64_encode(buf) == "B64/w==");
+        * $input: ["B64/w==", "B64/x==", "Zg==B64", "!m9vB64"] {
+            encoding::base64_decode(input) => {
+                Result::Ok(value) => print(bytes::to_hex(value) == "HEXff"),
+                Result::Err(reason) => print(reason),
+            };
+        }
+    "#
+    .replace("HEX", &"666f6f".repeat(40))
+    .replace("B64", &"Zm9v".repeat(40));
+    assert_modes(
+        &source,
+        "true\ntrue\ninvalid base64\ninvalid base64\ninvalid base64\n",
+    );
+}
+
+#[test]
+fn utf8_sequences_cross_balanced_decode_boundaries() {
+    let source = r#"
+        #stdlib::{bytes, encoding};
+        $text = "____ABCDEFGHIJK🦀0123456789α🌍\0";
+        $encoded = encoding::utf8_encode(text);
+        encoding::utf8_decode(encoded) => {
+            Result::Ok(decoded) => print(decoded == text),
+            Result::Err(reason) => print(reason),
+        };
+        * $hex: ["PREFIXf0808080TAIL", "PREFIXf48fbfbfTAIL", "PREFIXe08080TAIL"] {
+            $raw = encoding::hex_decode(hex) => {
+                Result::Ok(value) => value, Result::Err(_) => bytes::empty(),
+            };
+            encoding::utf8_decode(raw) => {
+                Result::Ok(decoded) => print(decoded == "EXPECTED"),
+                Result::Err(reason) => print(reason),
+            };
+        }
+    "#
+    .replace("PREFIX", &"61".repeat(22))
+    .replace("TAIL", &"62".repeat(22))
+    .replace(
+        "EXPECTED",
+        &format!("{}{}{}", "a".repeat(22), '\u{10ffff}', "b".repeat(22)),
+    );
+    assert_modes(&source, "true\ninvalid UTF-8\ntrue\ninvalid UTF-8\n");
+}
+
+#[test]
+fn hex_normalization_abi_is_private_to_the_runtime() {
+    let result = vita::redesign::check("#runtime::bytes_abi; bytes_abi::normalize(\"ff\");");
+    assert!(result.unwrap_err().to_string().contains("private runtime"));
+}
+
+#[test]
+fn hex_normalization_works_without_cli_host_services() {
+    let program = vita::redesign::check(
+        r#"
+        #stdlib::bytes;
+        bytes::from_hex("FFaBcD") => {
+            Result::Ok(data) => bytes::to_hex(data) == "ffabcd",
+            Result::Err(_) => false,
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        vita::interpreter::run(&program, 1000).unwrap(),
+        vita::interpreter::Value::Boolean(true)
     );
 }

@@ -17,7 +17,7 @@ fn success(output: Output) -> Vec<u8> {
 #[test]
 fn standalone_planet_replaces_the_dependency_object_in_a_hosted_executable() {
     let work = Scratch::new();
-    for dir in ["app/build/.venus", "math"] {
+    for dir in ["app/build", "math"] {
         fs::create_dir_all(work.0.join(dir)).unwrap();
     }
     for planet in ["app", "math"] {
@@ -30,7 +30,7 @@ fn standalone_planet_replaces_the_dependency_object_in_a_hosted_executable() {
     let math = work.0.join("math/lib.vita");
     fs::write(&math, "#stdlib::process; @fn argument(i: i32) -> str { process::arg(i) } @fn double(n: i32) -> i32 { n+n }").unwrap();
     fs::write(
-        work.0.join("app/build/.venus/imports"),
+        work.0.join("app/build/imports.map"),
         format!("math\t{}\n", math.display()),
     )
     .unwrap();

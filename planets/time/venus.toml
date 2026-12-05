@@ -7,5 +7,4 @@ version = "0.0.1"
 source_dir = "src"
 
 [dependencies]
-string = { workspace = true }
-process = { workspace = true }
+runtime_host = { workspace = true }

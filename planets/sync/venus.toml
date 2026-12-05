@@ -7,4 +7,4 @@ version = "0.0.1"
 source_dir = "src"
 
 [dependencies]
-string = { workspace = true }
+runtime_concurrency = { workspace = true }

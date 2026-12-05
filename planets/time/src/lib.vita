@@ -1,35 +1,15 @@
-#stdlib::host;
-#stdlib::process;
-#stdlib::string;
-
-fn nanoseconds(text: str) -> i64 {
-    i64::parse(text) => {
-        Result::Ok(value) => value,
-        Result::Err(_) => {
-            process::error("invalid host clock reading");
-            process::exit(1);
-            0
-        },
-    }
-}
+#runtime::host::time;
 
 // Nanoseconds since the Unix epoch.
-@fn now_ns() -> i64 { nanoseconds(host::text("time_wall", "")) }
+@fn now_ns() -> i64 { time::now_ns() }
 
 // Nanoseconds from an unspecified, monotonic origin.
-@fn monotonic_ns() -> i64 { nanoseconds(host::text("time_monotonic", "")) }
+@fn monotonic_ns() -> i64 { time::monotonic_ns() }
 
 @fn milliseconds(count: i64) -> i64 { count * 1000000 }
 @fn seconds(count: i64) -> i64 { count * 1000000000 }
 
-@fn sleep_ns(duration: i64) -> bool {
-    host::text("time_sleep", str::format("{duration}")) == "1"
-}
+@fn sleep_ns(duration: i64) -> bool { time::sleep_ns(duration) }
 
 // Format whole Unix seconds in UTC.
-@fn utc(unix_seconds: i64) -> Result<str, str> {
-    $reply = host::text("time_utc", str::format("{unix_seconds}"));
-    $value = string::slice(reply, 1, reply.byte_len());
-    ? string::starts(reply, "1") { return Result::Ok(value); }
-    Result::Err(value)
-}
+@fn utc(unix_seconds: i64) -> Result<str, str> { time::utc(unix_seconds) }

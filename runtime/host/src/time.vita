@@ -1,0 +1,82 @@
+#runtime::time_abi;
+
+fn read_clock(clock: i32) -> i64 {
+    $reading = time_abi::clock_gettime(clock);
+    time_abi::require_reading(reading[0] == 0);
+    $seconds = reading[1];
+    $nanos = reading[2];
+    time_abi::require_range(
+        seconds >= -9223372036 && seconds <= 9223372036 &&
+        (seconds != 9223372036 || nanos <= 854775807)
+    );
+    seconds * 1000000000 + nanos
+}
+
+// The hosted x86-64 Linux ABI assigns clock IDs 0 and 1 to these clocks.
+@fn now_ns() -> i64 { read_clock(0) }
+@fn monotonic_ns() -> i64 { read_clock(1) }
+
+@fn sleep_ns(duration: i64) -> bool {
+    ? duration < 0 { return false; }
+    $seconds = duration / 1000000000;
+    $nanos = duration % 1000000000;
+    * {
+        $remaining = time_abi::clock_nanosleep(seconds, nanos);
+        ? remaining[0] == 0 { return true; }
+        // clock_nanosleep returns the error number directly. Linux EINTR is 4.
+        ? remaining[0] != 4 { return false; }
+        seconds = remaining[1];
+        nanos = remaining[2];
+    }
+}
+
+fn padded(value: i64, width: i64) -> str {
+    $text = str::format("{value}");
+    ? width == 4 && value < 10 { return str::format("000{text}"); }
+    ? width == 4 && value < 100 { return str::format("00{text}"); }
+    ? (width == 4 && value < 1000) || (width == 2 && value < 10) {
+        return str::format("0{text}");
+    }
+    text
+}
+
+@fn utc(unix_seconds: i64) -> Result<str, str> {
+    $days = unix_seconds / 86400;
+    $clock = unix_seconds % 86400;
+    ? clock < 0 {
+        days = days - 1;
+        clock = clock + 86400;
+    }
+
+    // Shift the epoch to March 1, year 0. Each 400-year Gregorian era
+    // starts on March 1, placing the leap day at the end of its year.
+    $day = days + 719468;
+    $era = day / 146097;
+    ? day % 146097 < 0 { era = era - 1; }
+    $day_of_era = day - era * 146097;
+    $year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    $year = year_of_era + era * 400;
+    $day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    $march_month = (5 * day_of_year + 2) / 153;
+    $month_day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    $month = march_month + 3;
+    ? month > 12 {
+        month = month - 12;
+        year = year + 1;
+    }
+
+    // Preserve the hosted API's distinction between an unrepresentable
+    // broken-down date (tm_year is a signed int) and a non-four-digit year.
+    ? year - 1900 < -2147483648 || year - 1900 > 2147483647 {
+        return Result::Err("UTC date is out of range");
+    }
+    ? year < 0 || year > 9999 { return Result::Err("UTC year is outside 0000–9999"); }
+
+    $yyyy = padded(year, 4);
+    $mm = padded(month, 2);
+    $dd = padded(month_day, 2);
+    $hh = padded(clock / 3600, 2);
+    $min = padded(clock / 60 % 60, 2);
+    $ss = padded(clock % 60, 2);
+    Result::Ok(str::format("{yyyy}-{mm}-{dd}T{hh}:{min}:{ss}Z"))
+}

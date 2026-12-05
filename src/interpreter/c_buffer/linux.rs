@@ -78,73 +78,40 @@ impl Library {
         }
         let address = self.resolve(symbol)?;
 
-        macro_rules! marshal {
-            ($extract:expr, $bits:expr, $wrap:expr) => {{
-                // SAFETY: The library contract matches the validated scalar-specific
-                // symbol to the ABI for the scratch elements below.
-                unsafe { marshal(map, address, writable, $extract, $bits, $wrap) }
-            }};
+        if !matches!(
+            element,
+            Scalar::Integer {
+                bits: 32 | 64 | 128,
+                ..
+            } | Scalar::Usize
+                | Scalar::Float(32 | 64 | 128)
+        ) {
+            return Err(format!("unsupported C buffer scalar {element}"));
         }
-        macro_rules! integer {
-            ($type:ty) => {
-                marshal!(
-                    |value: &Value| value.integer() as $type,
-                    |value| value,
-                    |value| Value::Integer(value as i128)
-                )
-            };
-        }
-        let changes = match element {
-            Scalar::Integer {
-                bits: 32,
-                signed: true,
-            } => integer!(i32),
-            Scalar::Integer {
-                bits: 32,
-                signed: false,
-            } => integer!(u32),
-            Scalar::Integer {
-                bits: 64,
-                signed: true,
-            } => integer!(i64),
-            Scalar::Integer {
-                bits: 64,
-                signed: false,
-            } => integer!(u64),
-            Scalar::Integer {
-                bits: 128,
-                signed: true,
-            } => integer!(i128),
-            Scalar::Usize => integer!(usize),
-            Scalar::Float(32) => marshal!(
-                |value: &Value| match value {
-                    Value::F32(value) => *value,
-                    _ => unreachable!("checked f32 buffer element"),
-                },
-                f32::to_bits,
-                Value::F32
-            ),
-            Scalar::Float(64) => marshal!(
-                |value: &Value| match value {
-                    Value::F64(value) => *value,
-                    _ => unreachable!("checked f64 buffer element"),
-                },
-                f64::to_bits,
-                Value::F64
-            ),
-            // The C ABI passes binary128 by pointer. i128 has the same size and alignment
-            // on this host and holds its bits without any float conversion.
-            Scalar::Float(128) => marshal!(
-                |value: &Value| match value {
-                    Value::F128(bits) => *bits,
-                    _ => unreachable!("checked f128 buffer element"),
-                },
-                |bits| bits,
-                Value::F128
-            ),
-            _ => return Err(format!("unsupported C buffer scalar {element}")),
+        let mut ctx = BufferContext {
+            map,
+            element,
+            changes: Vec::new(),
         };
-        Ok(changes)
+        unsafe extern "C" {
+            fn __vita_interp_call_buffer(
+                callback: *mut c_void,
+                context: *mut c_void,
+                width: usize,
+                writable: i32,
+            );
+        }
+        // The runtime owns scratch storage. The foreign callback sees only
+        // that storage, while our context stays live until writeback finishes.
+        unsafe {
+            __vita_interp_call_buffer(
+                address.as_ptr(),
+                std::ptr::from_mut(&mut ctx).cast(),
+                (element.bits() / 8) as usize,
+                i32::from(writable),
+            );
+        }
+        Ok(ctx.changes)
     }
 }
 
@@ -167,43 +134,58 @@ fn loader_error() -> String {
     }
 }
 
-unsafe fn marshal<T: Copy, Bits: Eq>(
-    map: &CellMap,
-    address: NonNull<c_void>,
-    writable: bool,
-    extract: impl Fn(&Value) -> T,
-    bits: impl Fn(T) -> Bits,
-    wrap: impl Fn(T) -> Value,
-) -> Vec<(usize, Value)> {
-    let mut scratch: Vec<T> = map
-        .borrow()
-        .iter()
-        .map(|entry| match entry {
-            Value::Cell(cell, _) => extract(&cell.borrow()),
-            _ => unreachable!("checked C buffer element"),
-        })
-        .collect();
+struct BufferContext<'a> {
+    map: &'a CellMap,
+    element: Scalar,
+    changes: Vec<(usize, Value)>,
+}
 
-    if !writable {
-        // SAFETY: The validated symbol has this ABI, and scratch is scoped to the call.
-        unsafe {
-            let read: unsafe extern "C" fn(*const T, usize) = std::mem::transmute(address.as_ptr());
-            read(scratch.as_ptr(), scratch.len());
-        }
-        return Vec::new();
-    }
+// Only the trusted FFI runtime calls these adapters, synchronously, with an
+// index below the length of the context supplied by Library::changes.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __vita_interp_buffer_length(ctx: *const BufferContext<'_>) -> usize {
+    unsafe { &*ctx }.map.borrow().len()
+}
 
-    let original: Vec<Bits> = scratch.iter().copied().map(&bits).collect();
-    // SAFETY: The validated symbol has this ABI, and scratch is scoped to the call.
-    unsafe {
-        let write: unsafe extern "C" fn(*mut T, usize) = std::mem::transmute(address.as_ptr());
-        write(scratch.as_mut_ptr(), scratch.len());
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __vita_interp_buffer_value(
+    ctx: *const BufferContext<'_>,
+    index: usize,
+) -> i128 {
+    let ctx = unsafe { &*ctx };
+    let map = ctx.map.borrow();
+    let Value::Cell(cell, _) = &map[index] else {
+        unreachable!("checked scalar array")
+    };
+    match *cell.borrow() {
+        Value::Integer(n) | Value::F128(n) => n,
+        Value::F32(x) => i128::from(x.to_bits()),
+        Value::F64(x) => i128::from(x.to_bits()),
+        _ => unreachable!("checked buffer element"),
     }
-    scratch
-        .into_iter()
-        .zip(original)
-        .enumerate()
-        .filter(|(_, (value, original_bits))| bits(*value) != *original_bits)
-        .map(|(index, (value, _))| (index, wrap(value)))
-        .collect()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __vita_interp_buffer_change(
+    ctx: *mut BufferContext<'_>,
+    index: usize,
+    bits: i128,
+) {
+    let ctx = unsafe { &mut *ctx };
+    let value = match ctx.element {
+        Scalar::Integer {
+            signed: true,
+            bits: 32,
+        } => Value::Integer(i128::from(bits as i32)),
+        Scalar::Integer {
+            signed: true,
+            bits: 64,
+        } => Value::Integer(i128::from(bits as i64)),
+        Scalar::Integer { .. } | Scalar::Usize => Value::Integer(bits),
+        Scalar::Float(32) => Value::F32(f32::from_bits(bits as u32)),
+        Scalar::Float(64) => Value::F64(f64::from_bits(bits as u64)),
+        Scalar::Float(128) => Value::F128(bits),
+        _ => unreachable!("checked buffer element"),
+    };
+    ctx.changes.push((index, value));
 }

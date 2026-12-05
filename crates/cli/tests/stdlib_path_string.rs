@@ -53,6 +53,12 @@ fn text_search_and_slices_use_utf8_byte_offsets() {
     assert_output(
         r#"
         #stdlib::string;
+        print("é".byte_at(0));
+        print("é".byte_at(1));
+        print("\0".byte_at(0));
+        print(char::from_ascii(65));
+        print(char::from_ascii(0) == '\0');
+        print(char::from_ascii(127) > 'z');
         print(string::before("é::世界::z", "::"));
         print(string::before("abc", "x"));
         print(string::after("é::世界::z", "::"));
@@ -81,7 +87,7 @@ fn text_search_and_slices_use_utf8_byte_offsets() {
         print(string::replace("aaaaa", "aa", "b"));
         print(string::replace("abc", "", "x"));
         "#,
-        "é\nabc\n世界::z\n\ntrue\ntrue\nfalse\né世\n2\n4\n2\n3\nA\na\nb\ntrue\ntrue\n2\ntrue\ntrue\ntrue\nabc\nabc\nabc\né/é/\nbba\nabc\n",
+        "195\n169\n0\nA\ntrue\ntrue\né\nabc\n世界::z\n\ntrue\ntrue\nfalse\né世\n2\n4\n2\n3\nA\na\nb\ntrue\ntrue\n2\ntrue\ntrue\ntrue\nabc\nabc\nabc\né/é/\nbba\nabc\n",
     );
 }
 
@@ -125,6 +131,21 @@ fn invalid_text_arguments_fail_in_every_execution_mode() {
             r#"string::find_ascii("x", 2, "x")"#,
             "invalid search offset",
         ),
+        (r#""".byte_at(0)"#, "index out of bounds"),
+        (
+            r#""é".byte_at(18446744073709551615)"#,
+            "index out of bounds",
+        ),
+        ("char::from_ascii(128)", "invalid ASCII byte"),
+        ("char::from_scalar(55296)", "invalid Unicode scalar value"),
+        ("char::from_scalar(1114112)", "invalid Unicode scalar value"),
+        (
+            "char::from_scalar(18446744073709551615)",
+            "invalid Unicode scalar value",
+        ),
+        (r#"str::slice("é", 1, 1)"#, "invalid UTF-8 slice bounds"),
+        (r#"str::slice("é", 3, 2)"#, "invalid UTF-8 slice bounds"),
+        (r#"str::slice("é", 0, 3)"#, "invalid UTF-8 slice bounds"),
         ("string::ascii_byte(128)", "invalid ASCII byte"),
     ] {
         for run in run_modes(&format!("#stdlib::string; print({expression});")) {

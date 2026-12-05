@@ -1,0 +1,151 @@
+#runtime::bytes_abi;
+
+// Construct hex in bounded chunks so each level copies at most the output size.
+fn hex_digit(value: usize) -> char {
+    $alphabet = "0123456789abcdef";
+    char::from_ascii(alphabet.byte_at(value))
+}
+
+fn hex_value(byte: usize) -> usize {
+    ? byte >= 48 && byte <= 57 { return byte - 48; }
+    ? byte >= 65 && byte <= 70 { return byte - 65 + 10; }
+    ? byte >= 97 && byte <= 102 { return byte - 97 + 10; }
+    16
+}
+
+fn byte_at(hex: str, at: usize) -> usize {
+    hex_value(hex.byte_at(at)) * 16 + hex_value(hex.byte_at(at + 1))
+}
+
+fn zeroes(count: usize) -> str {
+    ? count == 0 { return ""; }
+    ? count == 1 { return "0"; }
+
+    $half = zeroes(count / 2);
+    ? count % 2 == 0 { return str::format("{half}{half}"); }
+    str::format("{half}{half}0")
+}
+
+@fn zero(count: usize) -> str { zeroes(count * 2) }
+
+fn encode_range(text: str, begin: usize, end: usize) -> str {
+    ? end - begin > 16 {
+        $mid = begin + (end - begin) / 2;
+        $left = encode_range(text, begin, mid);
+        $right = encode_range(text, mid, end);
+        return str::format("{left}{right}");
+    }
+    $output = "";
+    $i = begin;
+    * i < end {
+        $n = text.byte_at(i);
+        $high = hex_digit(n / 16);
+        $low = hex_digit(n % 16);
+        output = str::format("{output}{high}{low}");
+        i += 1;
+    }
+    output
+}
+
+@fn normalize(hex: str) -> Result<str, str> {
+    $value = bytes_abi::normalize(hex);
+    ? value == "-" { return Result::Err("invalid hex"); }
+    Result::Ok(value)
+}
+
+@fn utf8_encode(text: str) -> str {
+    encode_range(text, 0, text.byte_len())
+}
+
+fn continuation(byte: usize) -> bool { byte >= 128 && byte <= 191 }
+
+fn width(lead: usize) -> usize {
+    ? lead < 128 { return 1; }
+    ? lead >= 194 && lead <= 223 { return 2; }
+    ? lead >= 224 && lead <= 239 { return 3; }
+    ? lead >= 240 && lead <= 244 { return 4; }
+    0
+}
+
+fn lead_value(lead: usize, size: usize) -> usize {
+    ? size == 1 { return lead; }
+    ? size == 2 { return lead % 32; }
+    ? size == 3 { return lead % 16; }
+    lead % 8
+}
+
+// Split between characters and join bounded chunks without copying the full output prefix.
+fn decode_range(hex: str, begin: usize, end: usize) -> Result<str, str> {
+    ? end - begin > 32 {
+        $mid = begin + (end - begin) / 4 * 2;
+        $limit = mid + 6;
+        * mid < limit && continuation(byte_at(hex, mid)) { mid += 2; }
+        ? continuation(byte_at(hex, mid)) { return Result::Err("invalid UTF-8"); }
+
+        $a = decode_range(hex, begin, mid) => {
+            Result::Err(reason) => { return Result::Err(reason); },
+            Result::Ok(value) => value,
+        };
+        $b = decode_range(hex, mid, end) => {
+            Result::Err(reason) => { return Result::Err(reason); },
+            Result::Ok(value) => value,
+        };
+        return Result::Ok(str::format("{a}{b}"));
+    }
+    $output = "";
+    $i = begin;
+    * i < end {
+        $lead = byte_at(hex, i);
+        $size = width(lead);
+        ? size == 0 || size * 2 > end - i { return Result::Err("invalid UTF-8"); }
+        $value = lead_value(lead, size);
+        $remaining = size - 1;
+        i += 2;
+        * remaining > 0 {
+            $byte = byte_at(hex, i);
+            ? !continuation(byte) { return Result::Err("invalid UTF-8"); }
+            value = value * 64 + byte - 128;
+            i += 2;
+            remaining = remaining - 1;
+        }
+        ? (size == 3 && value < 2048) || (size == 4 && value < 65536)
+            || (value >= 55296 && value <= 57343) || value > 1114111 {
+            return Result::Err("invalid UTF-8");
+        }
+        $character = char::from_scalar(value);
+        output = str::format("{output}{character}");
+    }
+    Result::Ok(output)
+}
+
+@fn utf8_decode(hex: str) -> Result<str, str> {
+    decode_range(hex, 0, hex.byte_len())
+}
+
+// The host ABI represents arbitrary octets as UTF-8 code points U+0000 through U+00FF.
+// This keeps host text well formed without assigning it hex or UTF-8 source semantics.
+fn host_hex_range(wire: str, begin: usize, end: usize) -> str {
+    ? end - begin > 32 {
+        $mid = begin + (end - begin) / 2;
+        ? continuation(wire.byte_at(mid)) { mid += 1; }
+        $left = host_hex_range(wire, begin, mid);
+        $right = host_hex_range(wire, mid, end);
+        return str::format("{left}{right}");
+    }
+    $output = "";
+    $i = begin;
+    * i < end {
+        $value = wire.byte_at(i);
+        i += 1;
+        ? value >= 128 {
+            value = (value - 194) * 64 + wire.byte_at(i);
+            i += 1;
+        }
+        $high = hex_digit(value / 16);
+        $low = hex_digit(value % 16);
+        output = str::format("{output}{high}{low}");
+    }
+    output
+}
+
+@fn host_hex(wire: str) -> str { host_hex_range(wire, 0, wire.byte_len()) }

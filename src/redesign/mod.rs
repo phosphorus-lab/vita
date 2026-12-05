@@ -9,7 +9,9 @@ mod records;
 mod returns;
 mod scalars;
 mod storage;
+mod sync;
 mod threads;
+mod time;
 
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{self, Binary, Expression, ExpressionKind as IrExpr, Scalar, Statement, Type};
@@ -1558,6 +1560,23 @@ impl<'a, 'b> Checker<'a, 'b> {
             ExprKind::Name(path) => {
                 if let Some(value) = self.storage_call(path, arguments, span)? {
                     return Ok(value);
+                }
+                if let Some(value) = self.time_call(path, arguments, span)? {
+                    return Ok(value);
+                }
+                if path == &[crate::redesign_prepare::THREAD_COUNT] {
+                    if !arguments.is_empty() {
+                        return Err(Diagnostic::new(span, "thread count takes no arguments"));
+                    }
+                    self.worker_effect("thread_count");
+                    return Ok(expression(
+                        Type::Scalar(Scalar::Usize),
+                        IrExpr::ThreadCount,
+                        span,
+                    ));
+                }
+                if path == &[crate::redesign_prepare::SYNC_DISPATCH] {
+                    return self.sync_call(arguments, span);
                 }
                 if path == &["stdlib::thread::parallel"] {
                     return self.parallel(arguments, span);

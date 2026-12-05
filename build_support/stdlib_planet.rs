@@ -51,14 +51,21 @@ pub fn project(manifest: &Path) -> std::io::Result<BTreeMap<String, String>> {
     Ok(fields(&std::fs::read_to_string(manifest)?, "project"))
 }
 
+pub fn target_dir(root: &Path) -> std::io::Result<PathBuf> {
+    let source = std::fs::read_to_string(root.join("venus.toml"))?;
+    let mut build = fields(&source, "build");
+    Ok(root.join(build.remove("target_dir").unwrap_or_else(|| "build".into())))
+}
+
 pub fn workspace_members(workspace: &Path) -> std::io::Result<BTreeMap<String, String>> {
     let source = std::fs::read_to_string(workspace.join("venus.toml"))?;
     Ok(fields(&source, "workspace.members"))
 }
 
-/// Map public standard library names to their canonical project directories.
+/// Map planet names in a toolchain namespace to their canonical project directories.
 pub fn workspace_planets(
     workspace: &Path,
+    namespace: &str,
     mut on_manifest: impl FnMut(&Path),
 ) -> std::io::Result<BTreeMap<String, PathBuf>> {
     let mut planets = BTreeMap::new();
@@ -70,13 +77,13 @@ pub fn workspace_planets(
         let manifest = root.join("venus.toml");
         on_manifest(&manifest);
         let project = project(&manifest)?;
-        if project.get("namespace").is_some_and(|n| n == "stdlib")
+        if project.get("namespace").is_some_and(|n| n == namespace)
             && let Some(name) = project.get("name")
             && planets.insert(name.clone(), root).is_some()
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("duplicate stdlib planet {name}"),
+                format!("duplicate {namespace} planet {name}"),
             ));
         }
     }

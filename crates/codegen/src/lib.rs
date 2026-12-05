@@ -1,7 +1,17 @@
+pub mod bootstrap;
+mod bootstrap_sync;
+pub use bootstrap_sync::interpreter_ir as sync_interpreter_ir;
 mod buffer;
+pub mod process;
+pub use buffer::ffi_object_ir;
 mod host;
+mod host_services;
+pub mod network;
+pub use host_services::host_services_object_ir;
 mod primitives;
 mod scalars;
+mod sync;
+mod time;
 #[cfg(test)]
 mod units_tests;
 
@@ -74,105 +84,7 @@ write:
 @.vita.false = private unnamed_addr constant [5 x i8] c"false"
 "#;
 
-const CELL_RUNTIME: &str = r#"
-%vita.cell = type { i64, [2 x i64], i1 }
-
-define internal ptr @__vita_cell_new(i128 %value, i1 %text) {
-entry:
-  %cell = call ptr @malloc(i64 32)
-  %valid = icmp ne ptr %cell, null
-  br i1 %valid, label %init, label %failure
-failure:
-  call void @__vita_fail(ptr @.vita.allocation_failure, i64 24)
-  unreachable
-init:
-  store i64 1, ptr %cell
-  %data = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
-  store i128 %value, ptr %data, align 8
-  %flag = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 2
-  store i1 %text, ptr %flag
-  ret ptr %cell
-}
-
-define internal void @__vita_cell_retain(ptr %cell) {
-entry:
-  %references = load i64, ptr %cell
-  %next = add i64 %references, 1
-  store i64 %next, ptr %cell
-  ret void
-}
-
-define internal void @__vita_cell_release(ptr %cell) {
-entry:
-  %empty = icmp eq ptr %cell, null
-  br i1 %empty, label %done, label %release
-release:
-  %references = load i64, ptr %cell
-  %last = icmp eq i64 %references, 1
-  br i1 %last, label %destroy, label %decrement
-destroy:
-  call void @__vita_cell_drop_value(ptr %cell)
-  call void @free(ptr %cell)
-  br label %done
-decrement:
-  %next = sub i64 %references, 1
-  store i64 %next, ptr %cell
-  br label %done
-done:
-  ret void
-}
-
-define internal void @__vita_cell_drop_value(ptr %cell) {
-entry:
-  %flag = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 2
-  %text = load i1, ptr %flag
-  br i1 %text, label %drop, label %done
-drop:
-  %data = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
-  %value = load i128, ptr %data, align 8
-  call void @__vita_text_release(i128 %value)
-  br label %done
-done:
-  ret void
-}
-
-define internal void @__vita_cell_write(ptr %cell, i128 %value) {
-entry:
-  call void @__vita_cell_drop_value(ptr %cell)
-  %data = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
-  store i128 %value, ptr %data, align 8
-  ret void
-}
-
-define internal ptr @__vita_cell_update(ptr %cell, i1 %shared, i128 %value) {
-entry:
-  %references = load i64, ptr %cell
-  %unique = icmp eq i64 %references, 1
-  %in_place = or i1 %shared, %unique
-  br i1 %in_place, label %update, label %detach
-update:
-  call void @__vita_cell_write(ptr %cell, i128 %value)
-  ret ptr %cell
-detach:
-  %flag = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 2
-  %text = load i1, ptr %flag
-  %new = call ptr @__vita_cell_new(i128 %value, i1 %text)
-  call void @__vita_cell_release(ptr %cell)
-  ret ptr %new
-}
-
-define internal ptr @__vita_cell_update_path(ptr %cell, i128 %value) {
-entry:
-  %missing = icmp eq ptr %cell, null
-  br i1 %missing, label %create, label %update
-create:
-  %new = call ptr @__vita_cell_new(i128 %value, i1 false)
-  ret ptr %new
-update:
-  %updated = call ptr @__vita_cell_update(ptr %cell, i1 false, i128 %value)
-  ret ptr %updated
-}
-"#;
+const CELL_RUNTIME: &str = include_str!("cell_abi.ll");
 
 const CELL_ARRAY_RUNTIME: &str = include_str!("cell_map.ll");
 const PACKED_I32: Scalar = Scalar::Integer {
@@ -283,6 +195,14 @@ fn symbol_component(name: &str) -> String {
     encoded
 }
 
+fn declare_checked_arithmetic(output: &mut String) {
+    for bits in [8, 16, 32, 64, 128] {
+        for operation in ["sadd", "uadd", "ssub", "usub", "smul", "umul"] {
+            writeln!(output, "declare {{ i{bits}, i1 }} @llvm.{operation}.with.overflow.i{bits}(i{bits}, i{bits})").unwrap();
+        }
+    }
+}
+
 fn emit_module(
     program: &Program,
     symbols: &[String],
@@ -343,19 +263,18 @@ fn emit_module(
     } else {
         output.push_str("\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare i32 @fflush(ptr)\ndeclare i64 @write(i32, ptr, i64)\ndeclare void @exit(i32) noreturn\n");
     }
-    for bits in [8, 16, 32, 64, 128] {
-        for operation in ["sadd", "uadd", "ssub", "usub", "smul", "umul"] {
-            writeln!(output, "declare {{ i{bits}, i1 }} @llvm.{operation}.with.overflow.i{bits}(i{bits}, i{bits})").unwrap();
-        }
-    }
+    declare_checked_arithmetic(&mut output);
     if !freestanding {
         output.push_str("\ndefine internal void @__vita_fail(ptr %message, i64 %length) noreturn {\nentry:\n  %written = call i64 @write(i32 2, ptr %message, i64 %length)\n  call void @exit(i32 70)\n  unreachable\n}\n\n");
     }
     if globals.cells || globals.cell_arrays || globals.text_storage {
         output.push_str(TEXT_STORAGE);
+        output.push_str(bootstrap::text_storage());
+        output.push_str(include_str!("raw_memory.ll"));
     }
     if globals.cells || globals.cell_arrays {
         output.push_str(CELL_RUNTIME);
+        output.push_str(bootstrap::memory());
     }
     if globals.cell_arrays {
         output.push_str(CELL_ARRAY_RUNTIME);
@@ -377,6 +296,9 @@ fn emit_module(
     buffer::emit_runtime(&mut output, &globals.buffer_layouts);
     if globals.storage {
         output.push_str(include_str!("storage.ll"));
+    }
+    if globals.threads || globals.sync {
+        bootstrap_sync::emit(&mut output, globals.threads, unit.map(|_| has_entry));
     }
     if globals.threads {
         output.push_str(include_str!("thread.ll"));
@@ -410,7 +332,7 @@ fn emit_module(
         output.push_str(include_str!("quad.ll"));
     }
     if globals.primitive_runtime {
-        output.push_str(include_str!("primitives.ll"));
+        primitives::emit_runtime(&mut output);
     }
     primitives::emit_sqrt_declarations(&mut output, globals.primitive_sqrt);
     if globals.text_scalar {
@@ -419,10 +341,13 @@ fn emit_module(
     if globals.print_char {
         output.push_str(scalars::PRINT_CHAR);
     }
+    time::emit_declarations(&mut output, &globals);
+    if globals.thread_count {
+        output.push_str("declare i64 @sysconf(i32)\n");
+    }
     host::emit(
         &mut output,
         &globals.c_text_symbols,
-        globals.threads,
         unit.map(|_| has_entry),
     );
     if let Some((owner, owners)) = unit {
@@ -500,6 +425,8 @@ fn may_replace_map(expression: &Expression) -> bool {
         | Array(values)
         | Construct(values)
         | Parallel { args: values, .. }
+        | Time { args: values, .. }
+        | Sync { args: values }
         | Primitive { args: values, .. }
         | Storage { args: values, .. }
         | Variant { values, .. } => values.iter().any(may_replace_map),
@@ -530,7 +457,8 @@ fn may_replace_map(expression: &Expression) -> bool {
         | Move(_)
         | SharedSlice(_)
         | MutableSlice(_)
-        | IncrementProven(_) => false,
+        | IncrementProven(_)
+        | ThreadCount => false,
     }
 }
 
@@ -596,6 +524,10 @@ fn ty(ty: &Type) -> String {
 #[derive(Default)]
 struct Globals {
     threads: bool,
+    sync: bool,
+    thread_count: bool,
+    clock_gettime: bool,
+    clock_nanosleep: bool,
     read_input: bool,
     primitive_runtime: bool,
     primitive_parse: bool,
@@ -1024,6 +956,22 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let pointer = self.cell_pointer(&value);
         self.line(format!("call void @__vita_cell_retain(ptr {pointer})"));
         value
+    }
+
+    fn i64_array<const N: usize>(&mut self, values: [String; N]) -> String {
+        self.globals.cell_arrays = true;
+        self.globals.cells = true;
+        let array = self.value(format!("call ptr @__vita_array_new(i64 {N})"));
+        for (index, value) in values.into_iter().enumerate() {
+            let data = self.widen_cell_data(value, 64);
+            let cell = self.value(format!("call ptr @__vita_cell_new(i128 {data}, i1 false)"));
+            let entry = self.wrap_cell(&cell);
+            let slot = self.value(format!(
+                "call ptr @__vita_array_at(ptr {array}, i64 {index})"
+            ));
+            self.line(format!("store {{ ptr, i1 }} {entry}, ptr {slot}"));
+        }
+        self.wrap_cell(&array)
     }
 
     fn wrap_cell(&mut self, pointer: &str) -> String {
@@ -2201,6 +2149,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             ExpressionKind::CTextCall { symbol, value } => {
                 let input = self.expression(value)?;
                 self.c_text(symbol, &input, expression.span)
+            }
+            ExpressionKind::Time { op, args } => self.time(*op, args, expression.span)?,
+            ExpressionKind::Sync { args } => self.sync(args)?,
+            ExpressionKind::ThreadCount => {
+                assert!(
+                    !self.globals.freestanding,
+                    "processor count requires the hosted ABI"
+                );
+                self.globals.thread_count = true;
+                self.value("call i64 @sysconf(i32 84)")
             }
             ExpressionKind::ReadInput { line } => {
                 self.globals.read_input = true;

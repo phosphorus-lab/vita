@@ -1,8 +1,4 @@
-#stdlib::host;
+#runtime::concurrency::thread;
 
 // Number of online processors reported by the host.
-@fn available() -> usize {
-    usize::parse(host::text("thread_count", "")) => {
-        Result::Ok(n) => n, Result::Err(_) => 1,
-    }
-}
+@fn available() -> usize { thread::available() }

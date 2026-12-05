@@ -8,3 +8,4 @@ source_dir = "src"
 
 [dependencies]
 process = { workspace = true }
+runtime_core = { workspace = true }

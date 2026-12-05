@@ -1,0 +1,85 @@
+fn matches_at(text: str, needle: str, at: usize) -> bool {
+    $i: usize = 0;
+    * i < needle.byte_len() {
+        ? text.byte_at(at + i) != needle.byte_at(i) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn find_byte(text: str, byte: usize) -> usize {
+    $length = text.byte_len();
+    $i: usize = 0;
+    * i < length {
+        ? text.byte_at(i) == byte { return i; }
+        i += 1;
+    }
+    length
+}
+
+fn find(text: str, needle: str) -> usize {
+    $length = needle.byte_len();
+    ? length == 0 { return 0; }
+    ? length == 1 { return find_byte(text, needle.byte_at(0)); }
+    ? length > text.byte_len() { return text.byte_len(); }
+    $last = text.byte_len() - length;
+    $i: usize = 0;
+    * i <= last {
+        ? matches_at(text, needle, i) { return i; }
+        i += 1;
+    }
+    text.byte_len()
+}
+
+@fn before(text: str, sep: str) -> str {
+    $at = find(text, sep);
+    ? at == text.byte_len() { return text; }
+    str::slice(text, 0, at)
+}
+
+@fn after(text: str, sep: str) -> str {
+    $at = find(text, sep);
+    ? at == text.byte_len() { return ""; }
+    str::slice(text, at + sep.byte_len(), text.byte_len())
+}
+
+@fn starts(text: str, prefix: str) -> bool {
+    prefix.byte_len() <= text.byte_len() && matches_at(text, prefix, 0)
+}
+
+@fn ends(text: str, suffix: str) -> bool {
+    suffix.byte_len() <= text.byte_len() && matches_at(text, suffix, text.byte_len() - suffix.byte_len())
+}
+
+@fn slice(text: str, from: usize, to: usize) -> str { str::slice(text, from, to) }
+
+@fn find_ascii(text: str, from: usize, bytes: str) -> usize {
+    $i = text.check_offset(from);
+    * i < text.byte_len() {
+        $byte = text.byte_at(i);
+        ? byte < 128 {
+            $j: usize = 0;
+            * j < bytes.byte_len() {
+                ? byte == bytes.byte_at(j) { return i; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    text.byte_len()
+}
+
+@fn find_control(text: str, from: usize) -> usize {
+    $i = text.check_offset(from);
+    * i < text.byte_len() {
+        $byte = text.byte_at(i);
+        ? byte < 32 || byte == 127 { return i; }
+        i += 1;
+    }
+    text.byte_len()
+}
+
+@fn ascii_byte(value: usize) -> str {
+    $character = char::from_ascii(value);
+    str::format("{character}")
+}

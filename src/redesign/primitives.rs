@@ -8,9 +8,65 @@ impl Checker<'_, '_> {
         arguments: &[Expr],
         span: Span,
     ) -> Result<Option<Expression>, Diagnostic> {
+        if path == [crate::redesign_prepare::NORMALIZE_HEX] {
+            let [argument] = arguments else {
+                return Err(Diagnostic::new(span, "hex normalization expects one str"));
+            };
+            let value = self.scalar(argument, Some(Scalar::Str))?;
+            return Ok(Some(expression(
+                Type::Scalar(Scalar::Str),
+                IrExpr::Primitive {
+                    op: PrimitiveOp::NormalizeHex,
+                    args: vec![value],
+                },
+                span,
+            )));
+        }
         let [target, name] = path else {
             return Ok(None);
         };
+        if target == "char" && matches!(name.as_str(), "from_ascii" | "from_scalar") {
+            let [argument] = arguments else {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("char::{name} expects one usize argument"),
+                ));
+            };
+            let byte = self.scalar(argument, Some(Scalar::Usize))?;
+            return Ok(Some(expression(
+                Type::Scalar(Scalar::Char),
+                IrExpr::Primitive {
+                    op: if name == "from_ascii" {
+                        PrimitiveOp::CharFromAscii
+                    } else {
+                        PrimitiveOp::CharFromScalar
+                    },
+                    args: vec![byte],
+                },
+                span,
+            )));
+        }
+        if target == "str" && name == "slice" {
+            let [text, from, to] = arguments else {
+                return Err(Diagnostic::new(
+                    span,
+                    "str::slice expects a str and two usize byte offsets",
+                ));
+            };
+            let args = vec![
+                self.scalar(text, Some(Scalar::Str))?,
+                self.scalar(from, Some(Scalar::Usize))?,
+                self.scalar(to, Some(Scalar::Usize))?,
+            ];
+            return Ok(Some(expression(
+                Type::Scalar(Scalar::Str),
+                IrExpr::Primitive {
+                    op: PrimitiveOp::TextSlice,
+                    args,
+                },
+                span,
+            )));
+        }
         if target == "str" && name == "format" {
             // The parser expands the literal template into string chunks and binding reads.
             if arguments.is_empty() {
@@ -103,6 +159,8 @@ impl Checker<'_, '_> {
             (Scalar::Char, "is_ascii_digit") => (IsAsciiDigit, None, Scalar::Bool),
             (Scalar::Str, "trim") => (Trim, None, Scalar::Str),
             (Scalar::Str, "contains") => (Contains, Some(Scalar::Str), Scalar::Bool),
+            (Scalar::Str, "check_offset") => (TextCheckOffset, Some(Scalar::Usize), Scalar::Usize),
+            (Scalar::Str, "byte_at") => (ByteAt, Some(Scalar::Usize), Scalar::Usize),
             (Scalar::Str, "byte_len") => (ByteLen, None, Scalar::Usize),
             (Scalar::Str, "char_count") => (CharCount, None, Scalar::Usize),
             _ => {

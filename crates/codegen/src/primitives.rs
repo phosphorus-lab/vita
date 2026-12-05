@@ -1,4 +1,8 @@
 use std::fmt::Write;
+use std::sync::OnceLock;
+use vita_core::ir::Type;
+
+use super::bootstrap::{WIDE, WORD};
 
 use vita_core::ir::PrimitiveOp;
 
@@ -23,7 +27,7 @@ fn sqrt_declaration(bits: u32) -> (&'static str, &'static str) {
     (name, scalars::float_type(bits))
 }
 
-// Keep in sync with enum Kind in runtime/primitives.c.
+// Scalar representation tags shared with the bootstrap primitives.
 fn kind(scalar: Scalar) -> u32 {
     match scalar {
         Scalar::Isize | Scalar::Integer { signed: true, .. } => 1,
@@ -36,6 +40,36 @@ fn kind(scalar: Scalar) -> u32 {
         Scalar::Str => 7,
         Scalar::Float(_) => unreachable!("checked float width"),
     }
+}
+
+pub(super) fn emit_runtime(output: &mut String) {
+    static IR: OnceLock<String> = OnceLock::new();
+    output.push_str(include_str!("primitive_abi.ll"));
+    output.push_str(super::host_services::hex_kernel());
+    output.push_str(include_str!("hex_native.ll"));
+    output.push_str(IR.get_or_init(|| {
+        super::bootstrap::lower(
+            include_str!("../../../runtime/bootstrap/primitives.vita"),
+            "primitives",
+            &[
+                ("allocate", &[WORD], Type::Scalar(WORD)),
+                ("deallocate", &[WORD], Type::Unit),
+                ("load_word", &[WORD], Type::Scalar(WORD)),
+                ("store_word", &[WORD, WORD], Type::Unit),
+                ("load_wide", &[WORD], Type::Scalar(WIDE)),
+                ("store_wide", &[WORD, WIDE], Type::Unit),
+                ("load_byte", &[WORD], Type::Scalar(WORD)),
+                ("store_byte", &[WORD, WORD], Type::Unit),
+                ("narrow_word", &[WIDE], Type::Scalar(WORD)),
+                ("widen_word", &[WORD], Type::Scalar(WIDE)),
+                ("text_descriptor", &[WORD, WORD], Type::Scalar(WIDE)),
+                ("primitive_copy_bytes", &[WORD, WORD, WORD], Type::Unit),
+                ("primitive_allocation_failure", &[], Type::Unit),
+                ("parse_float", &[WORD, WORD, WORD], Type::Scalar(WORD)),
+                ("format_float", &[WORD, WIDE, WORD], Type::Scalar(WORD)),
+            ],
+        )
+    }));
 }
 
 impl Emitter<'_, '_> {
@@ -100,17 +134,82 @@ impl Emitter<'_, '_> {
                 let value = self.value(format!("and i{bits} {}, {magnitude}", values[0]));
                 self.value(format!("icmp {predicate} i{bits} {value}, {infinity}"))
             }
+            PrimitiveOp::CharFromAscii => {
+                let byte = &values[0];
+                let ascii = self.value(format!("icmp ult i64 {byte}, 128"));
+                self.guard(&ascii, FailureKind::InvalidAscii, expression.span);
+                self.value(format!("trunc i64 {byte} to i32"))
+            }
+            PrimitiveOp::CharFromScalar => {
+                let value = &values[0];
+                let in_range = self.value(format!("icmp ule i64 {value}, 1114111"));
+                let surrogate = self.value(format!("sub i64 {value}, 55296"));
+                let not_surrogate = self.value(format!("icmp uge i64 {surrogate}, 2048"));
+                let valid = self.value(format!("and i1 {in_range}, {not_surrogate}"));
+                self.guard(&valid, FailureKind::InvalidUnicodeScalar, expression.span);
+                self.value(format!("trunc i64 {value} to i32"))
+            }
+            PrimitiveOp::TextSlice => {
+                self.globals.text_storage = true;
+                let (low, high) = self.split_primitive(&values[0]);
+                let length = self.value(format!("and i64 {high}, {}", i64::MAX));
+                let (from, to) = (&values[1], &values[2]);
+                let ordered = self.value(format!("icmp ule i64 {from}, {to}"));
+                let bounded = self.value(format!("icmp ule i64 {to}, {length}"));
+                let valid = self.value(format!("and i1 {ordered}, {bounded}"));
+                self.guard(&valid, FailureKind::InvalidUtf8Slice, expression.span);
+                let base = self.value(format!("inttoptr i64 {low} to ptr"));
+                let start = self.value(format!(
+                    "call i1 @__vita_text_boundary(ptr {base}, i64 {length}, i64 {from})"
+                ));
+                let end = self.value(format!(
+                    "call i1 @__vita_text_boundary(ptr {base}, i64 {length}, i64 {to})"
+                ));
+                let valid = self.value(format!("and i1 {start}, {end}"));
+                self.guard(&valid, FailureKind::InvalidUtf8Slice, expression.span);
+                let data = self.value(format!("getelementptr i8, ptr {base}, i64 {from}"));
+                let bytes = self.value(format!("sub i64 {to}, {from}"));
+                self.value(format!(
+                    "call i128 @__vita_text_copy(ptr {data}, i64 {bytes})"
+                ))
+            }
+            PrimitiveOp::TextCheckOffset => {
+                let (_, high) = self.split_primitive(&values[0]);
+                let length = self.value(format!("and i64 {high}, {}", i64::MAX));
+                let offset = &values[1];
+                let valid = self.value(format!("icmp ule i64 {offset}, {length}"));
+                self.guard(&valid, FailureKind::InvalidSearchOffset, expression.span);
+                offset.clone()
+            }
             PrimitiveOp::IsAsciiDigit => {
                 let offset = self.value(format!("sub i32 {}, 48", values[0]));
                 self.value(format!("icmp ult i32 {offset}, 10"))
             }
             PrimitiveOp::IsWhitespace => {
                 self.use_primitive_runtime();
-                let yes = self.value(format!(
-                    "call i32 @__vita_primitive_whitespace(i32 {})",
-                    values[0]
-                ));
-                self.value(format!("icmp ne i32 {yes}, 0"))
+                let scalar = self.value(format!("zext i32 {} to i64", values[0]));
+                self.value(format!(
+                    "call i1 @__vita_rt_primitives_whitespace(i64 {scalar})"
+                ))
+            }
+            PrimitiveOp::ByteAt => {
+                let (address, high) = self.split_primitive(&values[0]);
+                let size = self.value(format!("and i64 {high}, {}", i64::MAX));
+                let index = &values[1];
+                let valid = self.value(format!("icmp ult i64 {index}, {size}"));
+                self.guard(&valid, FailureKind::Bounds, expression.span);
+                let base = self.value(format!("inttoptr i64 {address} to ptr"));
+                let ptr = self.value(format!("getelementptr i8, ptr {base}, i64 {index}"));
+                let byte = self.value(format!("load i8, ptr {ptr}"));
+                self.value(format!("zext i8 {byte} to i64"))
+            }
+            PrimitiveOp::NormalizeHex => {
+                self.use_primitive_runtime();
+                let (address, descriptor) = self.split_primitive(&values[0]);
+                let length = self.value(format!("and i64 {descriptor}, {}", i64::MAX));
+                self.value(format!(
+                    "call i128 @__vita_bytes_normalize(i64 {address}, i64 {length})"
+                ))
             }
             PrimitiveOp::ByteLen => {
                 let (_, high) = self.split_primitive(&values[0]);
@@ -120,26 +219,23 @@ impl Emitter<'_, '_> {
                 self.use_primitive_runtime();
                 let (low, high) = self.split_primitive(&values[0]);
                 self.value(format!(
-                    "call i64 @__vita_primitive_char_count(i64 {low}, i64 {high})"
+                    "call i64 @__vita_rt_primitives_char_count(i64 {low}, i64 {high})"
                 ))
             }
             PrimitiveOp::Trim => {
                 self.use_primitive_runtime();
                 let (low, high) = self.split_primitive(&values[0]);
-                let slot = self.primitive_slot("i128".into());
-                self.line(format!(
-                    "call void @__vita_primitive_trim(i64 {low}, i64 {high}, ptr {slot})"
-                ));
-                self.value(format!("load i128, ptr {slot}, align 16"))
+                self.value(format!(
+                    "call i128 @__vita_rt_primitives_trim(i64 {low}, i64 {high})"
+                ))
             }
             PrimitiveOp::Contains => {
                 self.use_primitive_runtime();
                 let (left, left_len) = self.split_primitive(&values[0]);
                 let (right, right_len) = self.split_primitive(&values[1]);
-                let yes = self.value(format!(
-                    "call i32 @__vita_primitive_contains(i64 {left}, i64 {left_len}, i64 {right}, i64 {right_len})"
-                ));
-                self.value(format!("icmp ne i32 {yes}, 0"))
+                self.value(format!(
+                    "call i1 @__vita_rt_primitives_contains(i64 {left}, i64 {left_len}, i64 {right}, i64 {right_len})"
+                ))
             }
         };
         self.release_temporaries(depth);
@@ -194,8 +290,9 @@ impl Emitter<'_, '_> {
         let (low, high) = self.split_primitive(text);
         let slot = self.primitive_slot("i128".into());
         let bits = scalar.bits();
+        let address = self.value(format!("ptrtoint ptr {slot} to i64"));
         let success = self.value(format!(
-            "call i32 @__vita_primitive_parse(i64 {low}, i64 {high}, i32 {}, i32 {bits}, ptr {slot})",
+            "call i1 @__vita_rt_primitives_parse(i64 {low}, i64 {high}, i64 {}, i64 {bits}, i64 {address})",
             kind(scalar)
         ));
         let parsed = self.value(format!("load i128, ptr {slot}, align 16"));
@@ -205,7 +302,7 @@ impl Emitter<'_, '_> {
             // A scalar cell stores zero-extended bits regardless of its signedness.
             self.value(format!("and i128 {parsed}, {}", (1u128 << bits) - 1))
         };
-        let failed = self.value(format!("icmp eq i32 {success}, 0"));
+        let failed = self.value(format!("xor i1 {success}, true"));
         let tag = self.value(format!("zext i1 {failed} to i128"));
         let error = "invalid input";
         let error_data = self.globals.text(error);
@@ -249,10 +346,9 @@ impl Emitter<'_, '_> {
             let data = self.value(format!("insertvalue [3 x i64] {pair}, i64 {kind}, 2"));
             self.line(format!("store [3 x i64] {data}, ptr {cell}, align 8"));
         }
-        let slot = self.primitive_slot("i128".into());
-        self.line(format!(
-            "call void @__vita_primitive_format(ptr {parts}, i64 {count}, ptr {slot})"
-        ));
-        self.value(format!("load i128, ptr {slot}, align 16"))
+        let address = self.value(format!("ptrtoint ptr {parts} to i64"));
+        self.value(format!(
+            "call i128 @__vita_rt_primitives_format(i64 {address}, i64 {count})"
+        ))
     }
 }

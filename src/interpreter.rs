@@ -11,10 +11,11 @@ use std::rc::Rc;
 
 mod c_buffer;
 mod host_cli;
-mod host_text;
 mod primitives;
 mod storage;
+mod sync;
 mod threads;
+mod time;
 pub use c_buffer::CBufferLibrary;
 pub(crate) use host_cli::Host as CliHost;
 
@@ -22,6 +23,19 @@ type Cell = Rc<RefCell<Value>>;
 // The outer allocation identifies a map. Its immutable entries can be saved across evaluation.
 type CellMap = Rc<RefCell<Rc<CellMapStorage>>>;
 type PathSnapshot = Vec<(usize, Rc<CellMapStorage>)>;
+
+fn i64_array<const N: usize>(fields: [i64; N]) -> Value {
+    let cells = fields
+        .into_iter()
+        .map(|value| {
+            Value::Cell(
+                Rc::new(RefCell::new(Value::Integer(i128::from(value)))),
+                false,
+            )
+        })
+        .collect();
+    Value::CellMap(cell_map(CellMapStorage::Entries(cells)), false)
+}
 
 fn cell_map(storage: CellMapStorage) -> CellMap {
     Rc::new(RefCell::new(Rc::new(storage)))
@@ -165,6 +179,7 @@ pub enum RuntimeError {
     },
     FuelExhausted(Span),
     StackExhausted(Span),
+    ClockUnavailable(Span),
     CBuffer {
         message: String,
         span: Span,
@@ -191,6 +206,11 @@ impl fmt::Display for RuntimeError {
             Self::StackExhausted(span) => write!(
                 formatter,
                 "vita: interpreter stack limit reached at {}:{}",
+                span.line, span.column
+            ),
+            Self::ClockUnavailable(span) => write!(
+                formatter,
+                "vita: clock read requires the hosted standard library at {}:{}",
                 span.line, span.column
             ),
             Self::CBuffer { message, span } => {
@@ -888,11 +908,6 @@ impl Interpreter<'_, '_> {
                 };
                 let error = |message| RuntimeError::CText { message, span };
                 if symbol.starts_with(crate::ir::HOST_TEXT_PREFIX) {
-                    if let Some(text) = host_text::evaluate(symbol, &input)
-                        .map_err(|message| error(message.into()))?
-                    {
-                        return Ok(Value::Text(text));
-                    }
                     if let Some(host) = self.cli_host
                         && let Some(text) = host.text(symbol, &input).map_err(error)?
                     {
@@ -916,6 +931,18 @@ impl Interpreter<'_, '_> {
                             span,
                         })?;
                 Value::Text(text)
+            }
+            ExpressionKind::Time { op, args } => self.time(*op, args, locals, span)?,
+            ExpressionKind::Sync { args } => self.sync(args, locals, span)?,
+            ExpressionKind::ThreadCount => {
+                let word = self
+                    .cli_host
+                    .and_then(host_cli::Host::thread_count)
+                    .ok_or_else(|| RuntimeError::CText {
+                        message: "operation requires the hosted standard library".into(),
+                        span,
+                    })?;
+                Value::Integer(i128::from(word))
             }
             ExpressionKind::ReadInput { line } => {
                 let result = if *line {

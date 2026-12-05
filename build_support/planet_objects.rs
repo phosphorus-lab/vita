@@ -9,16 +9,21 @@ use std::path::Path;
 // snapshot only the outputs named in its last successful workspace index.
 pub fn bundle(out: &Path) {
     let mut table = String::from("&[\n");
-    let metadata = Path::new("build/.venus");
-    println!("cargo:rerun-if-changed={}", metadata.display());
+    let target =
+        super::stdlib_planet::target_dir(Path::new(".")).expect("read Venus build directory");
     for profile in ["debug", "release"] {
-        let index = format!("build/.venus/objects-{profile}");
+        let index = target.join(profile).join("objects.list");
         let entries = match fs::read_to_string(&index) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => panic!("cannot read {index}: {err}"),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                // The other profile may be the only one built. Watching a
+                // missing list would rerun this script on every Cargo build.
+                println!("cargo:rerun-if-changed={}", target.display());
+                continue;
+            }
+            Err(err) => panic!("cannot read {}: {err}", index.display()),
         };
-        println!("cargo:rerun-if-changed={index}");
+        println!("cargo:rerun-if-changed={}", index.display());
         for (i, file) in entries.lines().enumerate() {
             let path = Path::new(file);
             let receipt_path = path.with_added_extension("vita-ir");

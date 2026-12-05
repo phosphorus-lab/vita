@@ -4,25 +4,29 @@ use crate::ir::Binary;
 #[cfg(vita_host_quad)]
 mod host {
     use std::ffi::{CString, c_char, c_int, c_uint};
+
     #[repr(C)]
     #[derive(Default)]
     struct Bits {
         low: u64,
         high: u64,
     }
+
     impl From<i128> for Bits {
-        fn from(x: i128) -> Self {
+        fn from(bits: i128) -> Self {
             Self {
-                low: x as u64,
-                high: (x >> 64) as u64,
+                low: bits as u64,
+                high: (bits >> 64) as u64,
             }
         }
     }
+
     impl From<Bits> for i128 {
-        fn from(x: Bits) -> i128 {
-            ((x.high as i128) << 64) | i128::from(x.low)
+        fn from(bits: Bits) -> Self {
+            ((bits.high as i128) << 64) | i128::from(bits.low)
         }
     }
+
     unsafe extern "C" {
         fn vita_quad_parse(text: *const c_char, out: *mut Bits) -> c_int;
         fn vita_quad_binary(op: c_uint, left: *const Bits, right: *const Bits, out: *mut Bits);
@@ -30,35 +34,44 @@ mod host {
         fn vita_quad_sqrt(value: *const Bits, out: *mut Bits);
         fn vita_quad_format(out: *mut c_char, capacity: usize, bits: *const Bits) -> c_int;
     }
+
     pub fn parse(text: &str) -> Option<i128> {
         let text = CString::new(text).ok()?;
         let mut bits = Bits::default();
-        // All arguments point to live objects of the C shim's declared types.
+        // SAFETY: The string and writable binary128 output outlive the call.
         (unsafe { vita_quad_parse(text.as_ptr(), &mut bits) } != 0).then(|| bits.into())
     }
+
     pub fn calculate(op: u32, left: i128, right: i128) -> i128 {
         let mut bits = Bits::default();
+        // SAFETY: The pointers provide the declared binary128 representations.
         unsafe { vita_quad_binary(op, &left.into(), &right.into(), &mut bits) };
         bits.into()
     }
+
     pub fn cmp(left: i128, right: i128) -> i32 {
+        // SAFETY: The binary128 inputs remain live through the comparison.
         unsafe { vita_quad_cmp(&left.into(), &right.into()) }
     }
+
     pub fn sqrt(value: i128) -> i128 {
         let mut bits = Bits::default();
+        // SAFETY: The pointers provide the declared binary128 representations.
         unsafe { vita_quad_sqrt(&value.into(), &mut bits) };
         bits.into()
     }
+
     pub fn format(bits: i128) -> String {
+        if super::is_nan(bits) {
+            return "nan".into();
+        }
         let mut text = [0u8; 64];
+        // SAFETY: The supplied capacity matches the writable output buffer.
         let len = unsafe { vita_quad_format(text.as_mut_ptr().cast(), text.len(), &bits.into()) };
         assert!((0..text.len() as i32).contains(&len));
-        let out = std::str::from_utf8(&text[..len as usize]).expect("decimal binary128");
-        if out.ends_with("nan") {
-            "nan".into()
-        } else {
-            out.into()
-        }
+        std::str::from_utf8(&text[..len as usize])
+            .expect("decimal binary128")
+            .into()
     }
 }
 

@@ -467,11 +467,25 @@ pub enum PrimitiveOp {
     IsFinite,
     IsWhitespace,
     IsAsciiDigit,
+    CharFromAscii,
+    CharFromScalar,
+    NormalizeHex,
+    TextSlice,
+    TextCheckOffset,
     Trim,
     Contains,
     ByteLen,
+    ByteAt,
     CharCount,
     Format,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeOp {
+    GetTime,
+    NanoSleep,
+    RequireReading,
+    RequireRange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,6 +517,17 @@ pub enum ExpressionKind {
     CTextCall {
         symbol: String,
         value: Box<Expression>,
+    },
+    /// Read the hosted processor count as an unsigned ABI word.
+    ThreadCount,
+    /// A private hosted synchronization registry operation with four output fields.
+    Sync {
+        args: Vec<Expression>,
+    },
+    /// Private target ABI calls and clock diagnostics for the Vita time runtime.
+    Time {
+        op: TimeOp,
+        args: Vec<Expression>,
     },
     /// Read a line or a single Unicode scalar from standard input.
     /// Returns a redesign `Result<str, str>` or `Result<char, str>`.

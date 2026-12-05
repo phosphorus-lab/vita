@@ -389,6 +389,8 @@ impl Pass<'_> {
             ExpressionKind::CellArrayNew(elements)
             | ExpressionKind::CellRecordNew(elements)
             | ExpressionKind::Parallel { args: elements, .. }
+            | ExpressionKind::Time { args: elements, .. }
+            | ExpressionKind::Sync { args: elements }
             | ExpressionKind::Primitive { args: elements, .. }
             | ExpressionKind::Storage { args: elements, .. }
             | ExpressionKind::Variant {
@@ -430,6 +432,7 @@ impl Pass<'_> {
             ExpressionKind::Integer(_)
             | ExpressionKind::Text(_)
             | ExpressionKind::ReadInput { .. }
+            | ExpressionKind::ThreadCount
             | ExpressionKind::Boolean(_)
             | ExpressionKind::Unit => live,
             _ => unreachable!("legacy-only expression in redesign Checked IR"),

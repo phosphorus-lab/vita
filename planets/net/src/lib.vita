@@ -1,4 +1,5 @@
 #stdlib::bytes;
+#runtime::host::net;
 #stdlib::host;
 #stdlib::string;
 
@@ -33,13 +34,12 @@ fn number(reply: str) -> Result<i64, str> {
 
 // The returned byte count may be smaller than the requested payload.
 @fn tcp_send_hex(stream: i64, hex: str) -> Result<i64, str> {
-    number(host::text("net_tcp_send", str::format("{stream}\0{hex}")))
+    net::tcp_send_hex(stream, hex)
 }
 
 // Receive at most limit bytes (positive). Empty text indicates end of stream.
 @fn tcp_recv_hex(stream: i64, limit: usize) -> Result<str, str> {
-    ? limit == 0 || limit > 1048576 { return Result::Err("receive size is out of range"); }
-    text(host::text("net_tcp_recv", str::format("{stream}\0{limit}")))
+    net::tcp_recv_hex(stream, limit)
 }
 
 @fn udp_bind(address: str, port: i64) -> Result<i64, str> {
@@ -47,14 +47,12 @@ fn number(reply: str) -> Result<i64, str> {
 }
 
 @fn udp_send_hex(socket: i64, name: str, port: i64, hex: str) -> Result<i64, str> {
-    $length = name.byte_len();
-    number(host::text("net_udp_send", str::format("{socket}\0{port}\0{length}\0{name}{hex}")))
+    net::udp_send_hex(socket, name, port, hex)
 }
 
 // Receive one datagram. A datagram exceeding limit is consumed and reported as an error.
 @fn udp_recv_hex(socket: i64, limit: usize) -> Result<str, str> {
-    ? limit == 0 || limit > 1048576 { return Result::Err("receive size is out of range"); }
-    text(host::text("net_udp_recv", str::format("{socket}\0{limit}")))
+    net::udp_recv_hex(socket, limit)
 }
 
 @fn local_port(socket: i64) -> Result<i64, str> {

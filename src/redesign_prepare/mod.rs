@@ -15,6 +15,13 @@ pub(crate) const STORAGE_SAME: &str = "stdlib::storage::same";
 
 pub(crate) const READ: &str = "stdlib::io::read";
 pub(crate) const READLN: &str = "stdlib::io::readln";
+pub(crate) const THREAD_COUNT: &str = "runtime::thread_abi::online_processors";
+pub(crate) const SYNC_DISPATCH: &str = "runtime::sync_abi::dispatch";
+pub(crate) const NORMALIZE_HEX: &str = "runtime::bytes_abi::normalize";
+pub(crate) const CLOCK_GETTIME: &str = "runtime::time_abi::clock_gettime";
+pub(crate) const CLOCK_NANOSLEEP: &str = "runtime::time_abi::clock_nanosleep";
+pub(crate) const CLOCK_REQUIRE_READING: &str = "runtime::time_abi::require_reading";
+pub(crate) const CLOCK_REQUIRE_RANGE: &str = "runtime::time_abi::require_range";
 pub(crate) const HOST_TEXT: &str = "stdlib::host::text";
 pub(crate) const C_TEXT: &str = "stdlib::c::text";
 pub(crate) const READ_BUFFER: &str = "stdlib::c::read_buffer";

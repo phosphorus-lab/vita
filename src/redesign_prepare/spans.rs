@@ -138,6 +138,8 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
             remap_expression(else_value, remap);
         }
         ExpressionKind::Parallel { args: values, .. }
+        | ExpressionKind::Time { args: values, .. }
+        | ExpressionKind::Sync { args: values }
         | ExpressionKind::Primitive { args: values, .. }
         | ExpressionKind::Storage { args: values, .. }
         | ExpressionKind::CellRecordNew(values)
@@ -194,6 +196,7 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
         | ExpressionKind::Move(_)
         | ExpressionKind::SharedSlice(_)
         | ExpressionKind::MutableSlice(_)
-        | ExpressionKind::IncrementProven(_) => {}
+        | ExpressionKind::IncrementProven(_)
+        | ExpressionKind::ThreadCount => {}
     }
 }

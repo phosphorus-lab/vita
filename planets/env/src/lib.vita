@@ -1,19 +1,7 @@
-#stdlib::host;
-#stdlib::string;
+#runtime::host::env;
 
 // Return an error for a missing variable, invalid name, or non-UTF-8 value.
-@fn get(name: str) -> Result<str, str> {
-    $reply = host::text("env_lookup", name);
-    $value = string::slice(reply, 1, reply.byte_len());
-    ? string::starts(reply, "1") { return Result::Ok(value); }
-    Result::Err(value)
-}
-
-@fn has(name: str) -> bool { host::text("env_has", name) == "1" }
-
-@fn set(name: str, value: str) -> bool {
-    ? name.contains("\0") { return false; }
-    host::text("env_set", str::format("{name}\0{value}")) == "1"
-}
-
-@fn unset(name: str) -> bool { host::text("env_unset", name) == "1" }
+@fn get(name: str) -> Result<str, str> { env::get(name) }
+@fn has(name: str) -> bool { env::has(name) }
+@fn set(name: str, value: str) -> bool { env::set(name, value) }
+@fn unset(name: str) -> bool { env::unset(name) }

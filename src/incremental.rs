@@ -128,15 +128,16 @@ pub(crate) fn build_artifact(
             let mut objects = Vec::new();
             for (name, ir) in generate()? {
                 let stem = unit_stem(&name);
-                let bundled = (!is_object && name.starts_with("stdlib/"))
-                    .then(|| {
-                        BUNDLED_OBJECTS
-                            .iter()
-                            .filter(|(_, source, _)| *source == ir.as_bytes())
-                            .max_by_key(|(opt, _, _)| *opt == optimization)
-                            .map(|(_, _, object)| *object)
-                    })
-                    .flatten();
+                let bundled = (!is_object
+                    && (name.starts_with("stdlib/") || name.starts_with("runtime/")))
+                .then(|| {
+                    BUNDLED_OBJECTS
+                        .iter()
+                        .filter(|(_, source, _)| *source == ir.as_bytes())
+                        .max_by_key(|(opt, _, _)| *opt == optimization)
+                        .map(|(_, _, object)| *object)
+                })
+                .flatten();
                 let (object, built) = cache.compile(&stem, "ir", ir.as_bytes(), bundled)?;
                 if built && let Some(log) = build_log {
                     let unit = Path::new(&name)

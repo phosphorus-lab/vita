@@ -1,0 +1,10 @@
+[project]
+namespace = "runtime"
+name = "host"
+version = "0.0.1"
+
+[lib]
+source_dir = "src"
+
+[dependencies]
+runtime_core = { workspace = true }

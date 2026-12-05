@@ -1,0 +1,10 @@
+#stdlib::host;
+
+@fn secure_hex(count: usize) -> Result<str, str> {
+    ? count > 1048576 { return Result::Err("random byte count is out of range"); }
+    ? count == 0 { return Result::Ok(""); }
+
+    $reply = host::text("random_secure", str::format("{count}"));
+    ? reply == "0" { return Result::Err("cannot read secure random bytes"); }
+    Result::Ok(str::slice(reply, 1, reply.byte_len()))
+}

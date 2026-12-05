@@ -34,12 +34,65 @@ impl Host {
         }
     }
 
+    pub(super) fn clock_gettime(&self, clock: i32) -> Option<[i64; 3]> {
+        #[cfg(vita_host_stdlib)]
+        {
+            Some(platform::clock_gettime_call(clock))
+        }
+        #[cfg(not(vita_host_stdlib))]
+        {
+            let _ = clock;
+            None
+        }
+    }
+
+    pub(super) fn clock_nanosleep(&self, seconds: i64, nanos: i64) -> Option<[i64; 3]> {
+        #[cfg(vita_host_stdlib)]
+        {
+            Some(platform::clock_nanosleep_call(seconds, nanos))
+        }
+        #[cfg(not(vita_host_stdlib))]
+        {
+            let _ = (seconds, nanos);
+            None
+        }
+    }
+
+    pub(super) fn thread_count(&self) -> Option<u64> {
+        #[cfg(vita_host_stdlib)]
+        {
+            unsafe extern "C" {
+                fn sysconf(name: i32) -> i64;
+            }
+            // glibc's x86-64 Linux _SC_NPROCESSORS_ONLN is 84.
+            Some(unsafe { sysconf(84) } as u64)
+        }
+        #[cfg(not(vita_host_stdlib))]
+        {
+            None
+        }
+    }
+
+    #[cfg(vita_host_stdlib)]
+    pub(super) fn sync_registry(&self) -> usize {
+        self.sync.address()
+    }
+
+    pub(super) fn sync_dispatch(&self, args: [i64; 8]) -> Option<[i64; 4]> {
+        #[cfg(vita_host_stdlib)]
+        {
+            Some(self.sync.dispatch(args))
+        }
+        #[cfg(not(vita_host_stdlib))]
+        {
+            let _ = args;
+            None
+        }
+    }
+
     pub(super) fn text(&self, symbol: &str, input: &str) -> Result<Option<Rc<str>>, String> {
         #[cfg(vita_host_stdlib)]
         {
-            if symbol == "__vita_std_sync" {
-                return self.sync.call(input).map(Some);
-            }
             platform::text(symbol, input, &self.args, &self.sockets)
         }
         #[cfg(not(vita_host_stdlib))]
@@ -56,16 +109,58 @@ mod platform {
     use std::rc::Rc;
     use std::sync::Mutex;
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timespec {
+        seconds: i64,
+        nanos: i64,
+    }
+
+    unsafe extern "C" {
+        fn clock_gettime(clock: c_int, value: *mut Timespec) -> c_int;
+        fn clock_nanosleep(
+            clock: c_int,
+            flags: c_int,
+            request: *const Timespec,
+            remaining: *mut Timespec,
+        ) -> c_int;
+    }
+
+    pub(super) fn clock_gettime_call(clock: i32) -> [i64; 3] {
+        let mut value = Timespec::default();
+        // SAFETY: The output points to initialized, writable x86-64 Linux timespec storage.
+        let status = unsafe { clock_gettime(clock, &mut value) };
+        [i64::from(status), value.seconds, value.nanos]
+    }
+
+    pub(super) fn clock_nanosleep_call(seconds: i64, nanos: i64) -> [i64; 3] {
+        let request = Timespec { seconds, nanos };
+        let mut remaining = Timespec::default();
+        // SAFETY: Both timespecs live for the call and the output is separate and writable.
+        let status = unsafe { clock_nanosleep(1, 0, &request, &mut remaining) };
+        [i64::from(status), remaining.seconds, remaining.nanos]
+    }
+
     type Binding = unsafe extern "C" fn(*const c_char, usize, *mut usize) -> *const c_char;
 
     unsafe extern "C" {
         static mut __vita_host_argc: c_int;
         static mut __vita_host_argv: *const *const c_char;
         fn __vita_host_release();
-        fn __vita_sync_create() -> *mut c_void;
-        fn __vita_sync_swap(registry: *mut c_void) -> *mut c_void;
-        fn __vita_sync_destroy(registry: *mut c_void);
-        fn __vita_std_sync(input: *const c_char, length: usize, out: *mut usize) -> *const c_char;
+        fn __vita_sync_create() -> usize;
+        fn __vita_sync_swap(registry: usize) -> usize;
+        fn __vita_sync_destroy(registry: usize);
+        fn __vita_sync_dispatch(
+            code: i64,
+            handle: i64,
+            argument: i64,
+            third: i64,
+            count: i64,
+            index: i64,
+            next_head: i64,
+            next_count: i64,
+            out: usize,
+        );
         fn __vita_net_swap(registry: *mut c_void) -> *mut c_void;
         fn __vita_net_cleanup(registry: *mut c_void);
     }
@@ -86,7 +181,6 @@ mod platform {
     }
 
     bindings!(
-        __vita_std_thread_count,
         __vita_std_absolute,
         __vita_std_arg,
         __vita_std_argc,
@@ -114,20 +208,10 @@ mod platform {
         __vita_std_replace,
         __vita_std_temp_dir,
         __vita_std_which,
-        __vita_std_bytes_hex_normalize,
-        __vita_std_bytes_zero,
-        __vita_std_bytes_utf8_encode,
-        __vita_std_bytes_utf8_decode,
-        __vita_std_bytes_base64_encode,
-        __vita_std_bytes_base64_decode,
         __vita_std_env_lookup,
         __vita_std_env_has,
         __vita_std_env_set,
         __vita_std_env_unset,
-        __vita_std_time_wall,
-        __vita_std_time_monotonic,
-        __vita_std_time_sleep,
-        __vita_std_time_utc,
         __vita_std_random_secure,
         __vita_std_net_resolve,
         __vita_std_net_tcp_connect,
@@ -142,31 +226,47 @@ mod platform {
         __vita_std_net_close,
     );
 
-    pub(super) struct SyncRegistry(*mut c_void);
-
-    // The C registry protects its handle table and each resource internally.
-    // Scoped workers borrow it, so destruction can only follow their joins.
-    unsafe impl Sync for SyncRegistry {}
-    unsafe impl Send for SyncRegistry {}
+    pub(super) struct SyncRegistry(usize);
 
     impl SyncRegistry {
         pub(super) fn new() -> Self {
             Self(unsafe { __vita_sync_create() })
         }
 
-        pub(super) fn call(&self, input: &str) -> Result<Rc<str>, String> {
-            let mut length = 0;
-            // Both the installed registry pointer and the result scratch are thread-local.
+        pub(super) fn address(&self) -> usize {
+            self.0
+        }
+
+        pub(super) fn dispatch(&self, args: [i64; 8]) -> [i64; 4] {
+            let [
+                code,
+                handle,
+                argument,
+                third,
+                count,
+                index,
+                next_head,
+                next_count,
+            ] = args;
+            let mut out = [0; 4];
+            // SAFETY: The caller owns four output slots and the registry
+            // outlives this call. Installation is local to the calling thread.
             unsafe {
                 let previous = __vita_sync_swap(self.0);
-                let data = __vita_std_sync(input.as_ptr().cast(), input.len(), &mut length);
+                __vita_sync_dispatch(
+                    code,
+                    handle,
+                    argument,
+                    third,
+                    count,
+                    index,
+                    next_head,
+                    next_count,
+                    out.as_mut_ptr().expose_provenance(),
+                );
                 __vita_sync_swap(previous);
-                let result = std::str::from_utf8(std::slice::from_raw_parts(data.cast(), length))
-                    .map(Rc::from)
-                    .map_err(|_| "invalid synchronization result".into());
-                __vita_host_release();
-                result
             }
+            out
         }
     }
 
@@ -179,8 +279,8 @@ mod platform {
     #[derive(Default)]
     pub(super) struct SocketRegistry(*mut c_void);
 
-    // SAFETY: An owned C registry has no thread affinity. The host binding
-    // lock covers all access while it is installed in the C runtime.
+    // SAFETY: An owned socket registry has no thread affinity. The host binding
+    // lock covers each call that installs the registry in the runtime.
     unsafe impl Send for SocketRegistry {}
 
     impl Drop for SocketRegistry {
@@ -191,7 +291,7 @@ mod platform {
     }
 
     // Serialize access to process state and the installed socket registry.
-    // Worker synchronization uses its own registry and thread-local result scratch.
+    // Worker synchronization uses its own registry.
     static LOCK: Mutex<()> = Mutex::new(());
 
     pub(super) fn text(
@@ -222,8 +322,8 @@ mod platform {
             None
         };
         let mut length = 0;
-        // SAFETY: The lock covers the C globals, the input and argv live for
-        // the call, and we copy the trusted C result before releasing it.
+        // SAFETY: The lock covers the runtime globals, the input and argv live for
+        // the call, and we copy the runtime reply before releasing its storage.
         unsafe {
             if let Some(argv) = &argv {
                 __vita_host_argc = args.len() as c_int;

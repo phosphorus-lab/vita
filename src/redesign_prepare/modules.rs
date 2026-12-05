@@ -7,6 +7,18 @@ use std::path::{Path, PathBuf};
 struct Exports(BTreeMap<String, String>);
 type Imports = BTreeMap<String, Exports>;
 
+fn time_abi_intrinsics() -> Exports {
+    Exports(BTreeMap::from([
+        ("clock_gettime".into(), super::CLOCK_GETTIME.into()),
+        ("clock_nanosleep".into(), super::CLOCK_NANOSLEEP.into()),
+        (
+            "require_reading".into(),
+            super::CLOCK_REQUIRE_READING.into(),
+        ),
+        ("require_range".into(), super::CLOCK_REQUIRE_RANGE.into()),
+    ]))
+}
+
 fn ffi_intrinsics() -> [(String, String); 3] {
     [
         ("text".into(), super::C_TEXT.into()),
@@ -327,6 +339,17 @@ enum ModuleIdentity {
     },
 }
 
+// Only files registered by the toolchain build can use private runtime imports.
+const RUNTIME_SOURCES: &[(&str, &str, &str)] =
+    &include!(concat!(env!("OUT_DIR"), "/runtime_sources.rs"));
+
+fn runtime_path(file: &Path) -> Option<&'static Path> {
+    RUNTIME_SOURCES
+        .iter()
+        .find(|(_, disk, _)| file == Path::new(disk))
+        .map(|(name, _, _)| Path::new(name))
+}
+
 struct Loader<'a> {
     stdlib: Option<PathBuf>,
     checkout_planets: Option<BTreeMap<String, PathBuf>>,
@@ -379,7 +402,9 @@ impl<'a> Loader<'a> {
         if let Some(file) = &origin {
             self.visiting.insert(ModuleIdentity::File(file.clone()));
         }
-        let trusted = origin.as_deref().is_some_and(|file| self.is_stdlib(file));
+        let trusted = origin
+            .as_deref()
+            .is_some_and(|file| self.is_stdlib(file) || runtime_path(file).is_some());
         let imports = self.resolve(program, origin.as_deref(), path, 0, trusted)?;
         if let Some(target) = output.and_then(|p| p.canonicalize().ok())
             && self
@@ -456,7 +481,7 @@ impl<'a> Loader<'a> {
             file,
             path,
             depth,
-            file.is_none_or(|file| self.is_stdlib(file)),
+            file.is_none_or(|file| self.is_stdlib(file) || runtime_path(file).is_some()),
         )?;
         self.source.push('\n');
         let offset = self.source.len();
@@ -501,6 +526,9 @@ impl<'a> Loader<'a> {
 
     // Planet ABI names must survive installation outside the source checkout.
     fn standard_path(&self, file: &Path) -> Option<PathBuf> {
+        if let Some(name) = runtime_path(file) {
+            return Some(name.to_owned());
+        }
         let root = self.stdlib.as_ref()?;
         if let Some(planets) = &self.checkout_planets {
             return planets.iter().find_map(|(name, planet)| {
@@ -580,9 +608,65 @@ impl<'a> Loader<'a> {
         depth: usize,
         bundled: bool,
     ) -> Result<Imports, LocatedDiagnostic> {
+        let runtime_origin = match origin {
+            Some(file) => runtime_path(file),
+            None if bundled => Some(document),
+            None => None,
+        };
         let mut map = Imports::new();
         for path in imports(p) {
-            let exports = if let Some(b) = builtin(&path, bundled) {
+            let exports = if path == ["runtime", "time_abi"]
+                && runtime_origin == Some(Path::new("runtime/host/src/time.vita"))
+            {
+                time_abi_intrinsics()
+            } else if path == ["runtime", "bytes_abi"]
+                && runtime_origin == Some(Path::new("runtime/core/src/bytes.vita"))
+            {
+                Exports(BTreeMap::from([(
+                    "normalize".into(),
+                    super::NORMALIZE_HEX.into(),
+                )]))
+            } else if path == ["runtime", "thread_abi"]
+                && runtime_origin == Some(Path::new("runtime/concurrency/src/thread.vita"))
+            {
+                Exports(BTreeMap::from([(
+                    "online_processors".into(),
+                    super::THREAD_COUNT.into(),
+                )]))
+            } else if path == ["runtime", "sync_abi"]
+                && runtime_origin == Some(Path::new("runtime/concurrency/src/sync.vita"))
+            {
+                Exports(BTreeMap::from([(
+                    "dispatch".into(),
+                    super::SYNC_DISPATCH.into(),
+                )]))
+            } else if path.first().is_some_and(|name| name == "runtime") {
+                let entry = match path.as_slice() {
+                    [_, planet, module] if bundled => {
+                        let key = format!("runtime/{planet}/src/{module}.vita");
+                        RUNTIME_SOURCES.iter().find(|(name, _, _)| *name == key)
+                    }
+                    _ => None,
+                };
+                let Some(&(name, disk, source)) = entry else {
+                    return Err(LocatedDiagnostic::at_start(
+                        document,
+                        problem(format!(
+                            "unknown or private runtime module `{}`",
+                            path.join("::")
+                        )),
+                    ));
+                };
+                let module = if (self.checkout_planets.is_some()
+                    || origin.and_then(runtime_path).is_some())
+                    && Path::new(disk).is_file()
+                {
+                    ModuleIdentity::File(PathBuf::from(disk))
+                } else {
+                    ModuleIdentity::Embedded { name, source }
+                };
+                self.read(module, document, depth + 1)?
+            } else if let Some(b) = builtin(&path, bundled) {
                 b
             } else {
                 let name = path.join("::");
@@ -622,6 +706,15 @@ impl<'a> Loader<'a> {
                         problem(format!("import `{name}` requires a module file")),
                     ));
                 };
+                if !bundled
+                    && let ModuleIdentity::File(file) = &module
+                    && runtime_path(file).is_some()
+                {
+                    return Err(LocatedDiagnostic::at_start(
+                        document,
+                        problem(format!("unknown or private runtime module `{name}`")),
+                    ));
+                }
                 let toolchain_module = standard.as_ref() == Some(&module);
                 let mut exports = self.read(module, document, depth + 1)?;
                 if toolchain_module && path == ["stdlib", "ffi"] {
@@ -1001,18 +1094,39 @@ mod tests {
     #[test]
     fn standalone_binary_loads_separate_standard_library_planets() {
         let path = Path::new("demo.vita");
-        let source =
-            r#"#stdlib::{path, math}; print(path::basename("/a/b")); print(math::gcd(12, 8));"#;
+        let source = r#"#stdlib::{path, math, time}; print(path::basename("/a/b")); print(math::gcd(12, 8)); print(time::utc(0) => { Result::Ok(value) => value, Result::Err(_) => "" });"#;
         let mut program = parse(path, source)
             .map_err(|e| e.for_compiler(path))
             .unwrap();
         let mut loader = Loader::new(path, source);
         loader.stdlib = None;
+        loader.checkout_planets = None;
         loader
             .link(&mut program, path, None, None, false)
             .map_err(|e| e.for_compiler(path))
             .unwrap();
         crate::redesign::lower_with_keys(program, &loader.source, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn a_dependency_alias_cannot_expose_a_private_runtime_module() {
+        let scratch = Scratch::new();
+        let app = scratch.planet("app");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/host/src/time.vita");
+        fs::write(
+            app.join("build/imports.map"),
+            format!("clock\t{}\n", path.display()),
+        )
+        .unwrap();
+        let err = prepare_path(
+            &app.join("main.vita"),
+            "#clock; clock::now_ns()",
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("private runtime module"));
     }
 
     #[test]

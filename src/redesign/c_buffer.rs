@@ -14,22 +14,7 @@ impl Checker<'_, '_> {
             ));
         };
         let name = c_symbol_name(name, "text", span)?;
-        if !hosted
-            || !matches!(
-                name,
-                "sync"
-                    | "before"
-                    | "after"
-                    | "starts"
-                    | "ends"
-                    | "slice"
-                    | "find_ascii"
-                    | "find_ascii_control"
-                    | "ascii_byte"
-            )
-        {
-            self.worker_effect(name);
-        }
+        self.worker_effect(name);
         let value = self.scalar(argument, Some(Scalar::Str))?;
         Ok(expression(
             Type::Scalar(Scalar::Str),

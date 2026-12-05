@@ -1,4 +1,4 @@
-#stdlib::{host, string};
+#runtime::core::bytes;
 
 // Canonical lowercase hex keeps arbitrary bytes in the available text
 // storage at two ASCII bytes per byte. Only this planet constructs Buffer.
@@ -7,7 +7,7 @@ enum Buffer { Data(str) }
 @fn empty() -> Buffer { Buffer::Data("") }
 
 @fn new(length: usize) -> Buffer {
-    Buffer::Data(host::text("bytes_zero", str::format("{length}")))
+    Buffer::Data(bytes::zero(length))
 }
 
 fn stored_hex(data: Buffer) -> str {
@@ -24,20 +24,21 @@ fn stored_hex(data: Buffer) -> str {
 @fn error(reason: str) -> Result<Buffer, str> { Result::Err(reason) }
 
 @fn from_hex(hex: str) -> Result<Buffer, str> {
-    $response = host::text("bytes_hex_normalize", hex);
-    ? response == "-" { return Result::Err("invalid hex"); }
-    Result::Ok(Buffer::Data(string::slice(response, 1, response.byte_len())))
+    bytes::normalize(hex) => {
+        Result::Ok(value) => Result::Ok(Buffer::Data(value)),
+        Result::Err(reason) => Result::Err(reason),
+    }
 }
 
 @fn from_utf8(text: str) -> Buffer {
-    Buffer::Data(host::text("bytes_utf8_encode", text))
+    Buffer::Data(bytes::utf8_encode(text))
 }
 
 @fn slice(data: Buffer, from: usize, to: usize) -> Result<Buffer, str> {
     ? from > to || to > len(data) {
         return Result::Err("byte range out of bounds");
     }
-    Result::Ok(Buffer::Data(string::slice(stored_hex(data), from * 2, to * 2)))
+    Result::Ok(Buffer::Data(str::slice(stored_hex(data), from * 2, to * 2)))
 }
 
 @fn concat(left: Buffer, right: Buffer) -> Buffer {
@@ -52,9 +53,9 @@ fn fits(data: Buffer, offset: usize, width: usize) -> bool {
 }
 
 fn nibble(hex: str, offset: usize) -> u64 {
-    $digit = string::slice(hex, offset, offset + 1);
-    $index = string::find_ascii("0123456789abcdef", 0, digit);
-    u64::parse(str::format("{index}")) => {
+    $digit = hex.byte_at(offset);
+    $value = digit <= 57 ? { digit - 48 } ! { digit - 97 + 10 };
+    u64::parse(str::format("{value}")) => {
         Result::Ok(value) => value,
         Result::Err(_) => 0u64,
     }
@@ -66,8 +67,8 @@ fn byte_hex(value: u64) -> str {
     $left = usize::parse(str::format("{high}")) => { Result::Ok(index) => index, Result::Err(_) => 0usize };
     $right = usize::parse(str::format("{low}")) => { Result::Ok(index) => index, Result::Err(_) => 0usize };
     $digits = "0123456789abcdef";
-    $first = string::slice(digits, left, left + 1);
-    $second = string::slice(digits, right, right + 1);
+    $first = str::slice(digits, left, left + 1);
+    $second = str::slice(digits, right, right + 1);
     str::format("{first}{second}")
 }
 
@@ -98,8 +99,8 @@ fn write(data: Buffer, offset: usize, width: usize, value: u64, little: bool) ->
     }
     ? remaining != 0 { return Result::Err("value does not fit in byte width"); }
     $hex = stored_hex(data);
-    $prefix = string::slice(hex, 0, offset * 2);
-    $suffix = string::slice(hex, (offset + width) * 2, hex.byte_len());
+    $prefix = str::slice(hex, 0, offset * 2);
+    $suffix = str::slice(hex, (offset + width) * 2, hex.byte_len());
     Result::Ok(Buffer::Data(str::format("{prefix}{middle}{suffix}")))
 }
 
