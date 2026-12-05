@@ -22,7 +22,14 @@ pub enum Item {
         generics: Vec<String>,
         variants: Vec<Variant>,
     },
+    Class {
+        public: bool,
+        name: String,
+        span: Span,
+        methods: Vec<Function>,
+    },
     Impl {
+        capability: Option<ClassRef>,
         target: Type,
         generics: Vec<String>,
         methods: Vec<Function>,
@@ -37,6 +44,7 @@ pub struct Function {
     pub public: bool,
     pub name: String,
     pub generics: Vec<String>,
+    pub bounds: Vec<(String, ClassRef)>,
     pub params: Vec<Param>,
     pub return_type: Option<Type>,
     pub body: Block,
@@ -45,6 +53,11 @@ pub struct Function {
 pub struct FunctionSource {
     pub name: Span,
     pub header: Span,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassRef {
+    pub path: Vec<String>,
+    pub span: Span,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
@@ -167,6 +180,7 @@ pub enum ExprKind {
         cases: Vec<Case>,
     },
     Record {
+        ty: Option<Type>,
         fields: Vec<(String, Expr)>,
     },
     Lambda {

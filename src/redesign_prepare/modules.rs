@@ -6,11 +6,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
-struct Exports(BTreeMap<String, String>);
+struct Exports {
+    functions: BTreeMap<String, String>,
+    classes: BTreeMap<String, String>,
+}
+impl From<BTreeMap<String, String>> for Exports {
+    fn from(functions: BTreeMap<String, String>) -> Self {
+        Self {
+            functions,
+            classes: BTreeMap::new(),
+        }
+    }
+}
 type Imports = BTreeMap<String, Exports>;
 
 fn time_abi_intrinsics() -> Exports {
-    Exports(BTreeMap::from([
+    Exports::from(BTreeMap::from([
         ("clock_gettime".into(), super::CLOCK_GETTIME.into()),
         ("clock_nanosleep".into(), super::CLOCK_NANOSLEEP.into()),
         (
@@ -35,26 +46,26 @@ fn builtin(path: &[String], bundled: bool) -> Option<Exports> {
         for &(name, _, _, _) in crate::redesign::OCTET_INTRINSICS {
             exports.insert(name.to_owned(), format!("#octets.{name}"));
         }
-        return Some(Exports(exports));
+        return Some(Exports::from(exports));
     }
     if bundled && path == ["stdlib", "storage"] {
-        return Some(Exports(BTreeMap::from([
+        return Some(Exports::from(BTreeMap::from([
             ("copy".into(), super::STORAGE_COPY.into()),
             ("clone".into(), super::STORAGE_CLONE.into()),
             ("same".into(), super::STORAGE_SAME.into()),
         ])));
     }
     if bundled && path == ["stdlib", "host"] {
-        return Some(Exports(BTreeMap::from([(
+        return Some(Exports::from(BTreeMap::from([(
             "text".into(),
             super::HOST_TEXT.into(),
         )])));
     }
     if path == ["stdlib", "c"] {
-        return Some(Exports(BTreeMap::from(ffi_intrinsics())));
+        return Some(Exports::from(BTreeMap::from(ffi_intrinsics())));
     }
     (path == ["stdlib", "io"]).then(|| {
-        Exports(BTreeMap::from([
+        Exports::from(BTreeMap::from([
             ("print".into(), "print".into()),
             ("write".into(), super::WRITE.into()),
             ("writeln".into(), super::WRITELN.into()),
@@ -88,6 +99,7 @@ struct Namespace {
     prefix: String,
     imports: Imports,
     types: BTreeSet<String>,
+    classes: BTreeSet<String>,
     generics: Vec<String>,
     functions: BTreeSet<String>,
     offset: usize,
@@ -104,13 +116,17 @@ impl Namespace {
             prefix,
             imports,
             types: BTreeSet::new(),
+            classes: BTreeSet::new(),
             generics: Vec::new(),
             functions: BTreeSet::new(),
             offset,
         };
         for item in &p.items {
+            if let Item::Class { name, .. } = item {
+                this.classes.insert(name.clone());
+            }
             let name = match item {
-                Item::Struct { name, .. } | Item::Enum { name, .. } => {
+                Item::Struct { name, .. } | Item::Enum { name, .. } | Item::Class { name, .. } => {
                     this.types.insert(name.clone());
                     name
                 }
@@ -127,6 +143,7 @@ impl Namespace {
             }
         }
         let mut exports = BTreeMap::new();
+        let mut public_classes = BTreeMap::new();
         for item in &mut p.items {
             match item {
                 Item::Function(f) => {
@@ -138,6 +155,21 @@ impl Namespace {
                     }
                     this.binding(&mut f.name);
                     this.function(f)?;
+                }
+                Item::Class {
+                    public,
+                    name,
+                    span,
+                    methods,
+                } => {
+                    if *public {
+                        public_classes.insert(name.clone(), format!("{}{name}", this.prefix));
+                    }
+                    this.binding(name);
+                    this.source_span(span);
+                    for method in methods {
+                        this.function(method)?;
+                    }
                 }
                 Item::Struct {
                     name,
@@ -164,12 +196,16 @@ impl Namespace {
                     }
                 }
                 Item::Impl {
+                    capability,
                     target,
                     methods,
                     generics,
                 } => {
                     this.generics.clone_from(generics);
                     this.ty(target)?;
+                    if let Some(class) = capability {
+                        this.class_ref(class)?;
+                    }
                     for f in methods {
                         this.function(f)?;
                     }
@@ -179,7 +215,33 @@ impl Namespace {
             this.generics.clear();
         }
         this.block(&mut p.body)?;
-        Ok(Exports(exports))
+        Ok(Exports {
+            functions: exports,
+            classes: public_classes,
+        })
+    }
+
+    fn class_ref(&mut self, class: &mut ClassRef) -> Result<(), Diagnostic> {
+        self.source_span(&mut class.span);
+        self.class_path(&mut class.path)
+    }
+
+    fn class_path(&self, path: &mut Vec<String>) -> Result<(), Diagnostic> {
+        match path.as_slice() {
+            [_] => self.binding_name(&mut path[0]),
+            [module, name] => {
+                let qualified = self
+                    .imports
+                    .get(module)
+                    .and_then(|exports| exports.classes.get(name))
+                    .ok_or_else(|| {
+                        problem(format!("module `{module}` has no public class `{name}`"))
+                    })?;
+                *path = vec![qualified.clone()];
+            }
+            _ => return Err(problem("invalid class path")),
+        }
+        Ok(())
     }
 
     fn path(&self, path: &mut Vec<String>) -> Result<(), Diagnostic> {
@@ -189,7 +251,7 @@ impl Namespace {
         if let [module, member] = path.as_slice()
             && let Some(exports) = self.imports.get(module)
         {
-            let symbol = exports.0.get(member).ok_or_else(|| {
+            let symbol = exports.functions.get(member).ok_or_else(|| {
                 problem(format!(
                     "module `{module}` has no public function `{member}`"
                 ))
@@ -220,6 +282,24 @@ impl Visit for Namespace {
     }
     fn expr(&mut self, e: &mut Expr) -> Result<(), Diagnostic> {
         self.source_span(&mut e.span);
+        // Class::binding.method() keeps the ordinary receiver/writeback path.
+        if let ExprKind::Call { callee, .. } = &mut e.kind
+            && let ExprKind::Field {
+                receiver: Some(receiver),
+                name,
+            } = &mut callee.kind
+            && let ExprKind::Name(path) = &mut receiver.kind
+            && let Some((binding, prefix)) = path.split_last()
+            && (matches!(prefix, [class] if self.classes.contains(class))
+                || matches!(prefix, [module, class] if self.imports.get(module).is_some_and(|exports| exports.classes.contains_key(class))))
+        {
+            let mut class = prefix.to_vec();
+            self.class_path(&mut class)?;
+            *name = format!("{}::{name}", class.join("::"));
+            let start = receiver.span.end - binding.len();
+            *path = vec![binding.clone()];
+            receiver.span.start = start;
+        }
         if let ExprKind::Name(p) = &mut e.kind {
             self.path(p)?;
         }
@@ -245,6 +325,9 @@ impl Visit for Namespace {
         Ok(())
     }
     fn function(&mut self, function: &mut Function) -> Result<(), Diagnostic> {
+        for (_, class) in &mut function.bounds {
+            self.class_ref(class)?;
+        }
         let outer = self.generics.len();
         self.generics.extend(function.generics.iter().cloned());
         let result = visit::walk_function(self, function);
@@ -257,7 +340,7 @@ impl Visit for Namespace {
             && self
                 .imports
                 .get(module)
-                .and_then(|exports| exports.0.get(member))
+                .and_then(|exports| exports.functions.get(member))
                 .is_some_and(|s| s == "#octets")
         {
             *path = vec!["#octets".to_owned()];
@@ -641,21 +724,21 @@ impl<'a> Loader<'a> {
             } else if path == ["runtime", "bytes_abi"]
                 && runtime_origin == Some(Path::new("runtime/core/src/bytes.vita"))
             {
-                Exports(BTreeMap::from([(
+                Exports::from(BTreeMap::from([(
                     "normalize".into(),
                     super::NORMALIZE_HEX.into(),
                 )]))
             } else if path == ["runtime", "thread_abi"]
                 && runtime_origin == Some(Path::new("runtime/concurrency/src/thread.vita"))
             {
-                Exports(BTreeMap::from([(
+                Exports::from(BTreeMap::from([(
                     "online_processors".into(),
                     super::THREAD_COUNT.into(),
                 )]))
             } else if path == ["runtime", "sync_abi"]
                 && runtime_origin == Some(Path::new("runtime/concurrency/src/sync.vita"))
             {
-                Exports(BTreeMap::from([(
+                Exports::from(BTreeMap::from([(
                     "dispatch".into(),
                     super::SYNC_DISPATCH.into(),
                 )]))
@@ -739,11 +822,11 @@ impl<'a> Loader<'a> {
                 let toolchain_module = standard.as_ref() == Some(&module);
                 let mut exports = self.read(module, document, depth + 1)?;
                 if toolchain_module && path == ["stdlib", "ffi"] {
-                    exports.0.extend(ffi_intrinsics());
+                    exports.functions.extend(ffi_intrinsics());
                 }
                 if toolchain_module && path == ["stdlib", "thread"] {
                     exports
-                        .0
+                        .functions
                         .insert("parallel".into(), "stdlib::thread::parallel".into());
                 }
                 exports
@@ -1146,6 +1229,7 @@ fn is_library(program: &Program) -> bool {
 fn add_check_entry(program: &mut Program) {
     program.items.push(Item::Function(Function {
         source: None,
+        bounds: vec![],
         public: false,
         name: "main".into(),
         generics: vec![],

@@ -1,0 +1,244 @@
+//! Nominal capability contracts are checked before methods lower to ordinary calls.
+use super::{
+    SourceLocations,
+    enums::EnumDefinitions,
+    records::{Records, base_name, method_key},
+};
+use crate::diagnostic::{Diagnostic, Span};
+use crate::ir::Type;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use vita_parser::ast::{self, ClassRef, Function, Item};
+
+#[derive(Default)]
+pub(super) struct Classes {
+    signatures: BTreeMap<String, BTreeMap<String, Function>>,
+    memberships: BTreeSet<(String, String)>,
+    methods: BTreeMap<(String, String), Vec<String>>,
+    pub implementation_methods: BTreeSet<String>,
+}
+
+impl Classes {
+    pub fn collect(items: &mut Vec<Item>, locations: &SourceLocations) -> Result<Self, Diagnostic> {
+        let mut classes = Self::default();
+        let types: BTreeSet<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Struct { name, .. } | Item::Enum { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut remaining = Vec::with_capacity(items.len());
+        for item in std::mem::take(items) {
+            let Item::Class {
+                name,
+                span,
+                methods,
+                ..
+            } = item
+            else {
+                remaining.push(item);
+                continue;
+            };
+            let site = locations.span(span.start);
+            if super::supported_scalar(&name).is_some()
+                || types.contains(&name)
+                || classes.signatures.contains_key(&name)
+            {
+                return Err(Diagnostic::new(
+                    site,
+                    format!("duplicate or reserved class name `{name}`"),
+                ));
+            }
+            let mut signatures = BTreeMap::new();
+            for method in methods {
+                let site = method.source.map_or(site, |s| locations.span(s.name.start));
+                if !method.generics.is_empty() {
+                    return Err(Diagnostic::new(
+                        site,
+                        "generic class method signatures are not supported",
+                    ));
+                }
+                let mut params = BTreeSet::new();
+                for p in &method.params {
+                    if !params.insert(&p.name) || p.ty.is_none() {
+                        return Err(Diagnostic::new(
+                            site,
+                            format!(
+                                "class method `{}::{}` needs distinct, typed parameters",
+                                name, method.name
+                            ),
+                        ));
+                    }
+                }
+                let key = method.name.clone();
+                if signatures.insert(key.clone(), method).is_some() {
+                    return Err(Diagnostic::new(
+                        site,
+                        format!("duplicate class method `{name}::{key}`"),
+                    ));
+                }
+            }
+            classes.signatures.insert(name, signatures);
+        }
+        *items = remaining;
+        for item in items {
+            match item {
+                Item::Impl {
+                    capability,
+                    target,
+                    methods,
+                    ..
+                } => {
+                    if let Some(class) = capability {
+                        let ast::Type::Named { path, .. } = target else {
+                            unreachable!("parser produces a named impl target")
+                        };
+                        classes.check_impl(&path.join("::"), class, methods, locations)?;
+                    }
+                    for m in methods {
+                        classes.validate_bounds(m, locations)?;
+                    }
+                }
+                Item::Function(f) => classes.validate_bounds(f, locations)?,
+                _ => {}
+            }
+        }
+        Ok(classes)
+    }
+
+    fn validate_bounds(&self, f: &Function, locations: &SourceLocations) -> Result<(), Diagnostic> {
+        for (_, bound) in &f.bounds {
+            let class = bound.path.join("::");
+            if !self.signatures.contains_key(&class) {
+                return Err(Diagnostic::new(
+                    locations.span(bound.span.start),
+                    format!("unknown class `{class}`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_impl(
+        &mut self,
+        record: &str,
+        class: &ClassRef,
+        methods: &mut [Function],
+        locations: &SourceLocations,
+    ) -> Result<(), Diagnostic> {
+        let site = locations.span(class.span.start);
+        let class = class.path.join("::");
+        let required = self
+            .signatures
+            .get(&class)
+            .ok_or_else(|| Diagnostic::new(site, format!("unknown class `{class}`")))?;
+        if !self.memberships.insert((record.into(), class.clone())) {
+            return Err(Diagnostic::new(
+                site,
+                format!("duplicate impl `{record}: {class}`"),
+            ));
+        }
+        let mut provided = BTreeSet::new();
+        for method in methods {
+            let name = &method.name;
+            let method_site = method.source.map_or(site, |s| locations.span(s.name.start));
+            let error = |msg: String| Diagnostic::new(method_site, msg);
+            let signature = required
+                .get(name)
+                .ok_or_else(|| error(format!("class `{class}` has no method `{name}`")))?;
+            if !provided.insert(name.clone()) {
+                return Err(error(format!("duplicate method `{class}::{name}`")));
+            }
+            if !method.generics.is_empty() || method.params.len() != signature.params.len() {
+                return Err(error(format!("signature mismatch for `{class}::{name}`")));
+            }
+            for (param, required) in method.params.iter_mut().zip(&signature.params) {
+                if param.ty.is_some() && param.ty != required.ty {
+                    return Err(error(format!(
+                        "parameter type mismatch for `{class}::{name}`"
+                    )));
+                }
+                param.ty.clone_from(&required.ty);
+            }
+            let result = signature.return_type.as_ref().unwrap_or(&ast::Type::Unit);
+            if method.return_type.as_ref().is_some_and(|ty| ty != result) {
+                return Err(error(format!("return type mismatch for `{class}::{name}`")));
+            }
+            method.return_type = Some(result.clone());
+            self.methods
+                .entry((record.into(), name.clone()))
+                .or_default()
+                .push(class.clone());
+            self.implementation_methods
+                .insert(method_key(record, &format!("{class}::{name}")));
+        }
+        if let Some(missing) = required.keys().find(|m| !provided.contains(*m)) {
+            return Err(Diagnostic::new(
+                site,
+                format!("impl `{record}: {class}` is missing method `{missing}`"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_types(
+        &self,
+        records: &Records,
+        enums: &EnumDefinitions,
+        locations: &SourceLocations,
+    ) -> Result<(), Diagnostic> {
+        for methods in self.signatures.values() {
+            for m in methods.values() {
+                let site = m
+                    .source
+                    .map_or_else(super::origin, |s| locations.span(s.name.start));
+                for t in m
+                    .params
+                    .iter()
+                    .filter_map(|p| p.ty.as_ref())
+                    .chain(m.return_type.as_ref())
+                {
+                    enums.resolve(records, t, &HashMap::new(), &mut Vec::new(), site)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_method(&self, class: &str, method: &str) -> bool {
+        self.signatures
+            .get(class)
+            .is_some_and(|methods| methods.contains_key(method))
+    }
+
+    pub fn candidates(&self, record: &str, method: &str) -> &[String] {
+        self.methods
+            .get(&(base_name(record).into(), method.into()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn check_bounds(
+        &self,
+        function: &Function,
+        generics: &HashMap<String, Type>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        for (param, bound) in &function.bounds {
+            let class = bound.path.join("::");
+            let ty = generics.get(param).ok_or_else(|| {
+                Diagnostic::new(
+                    span,
+                    format!("could not infer bounded type parameter `{param}`"),
+                )
+            })?;
+            if !matches!(ty, Type::CellRecord{name,..} | Type::CellNominal(name) if self.memberships.contains(&(base_name(name).into(), class.clone())))
+            {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("type `{ty}` does not implement class `{class}`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}

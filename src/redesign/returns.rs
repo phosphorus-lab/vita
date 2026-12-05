@@ -54,8 +54,7 @@ impl Compiler<'_> {
         }
         probe.remaining = probe.remaining.checked_sub(1)?;
         probe.path.push(index);
-        let mut checker = Checker::new(self, None, false, generics.clone());
-        checker.module = crate::redesign_prepare::module_of(&function.name);
+        let mut checker = Checker::new(self, index, None, false, generics.clone());
         for (param, ty) in function.params.iter().zip(parameters) {
             checker.probe_bind(&param.name, ty.clone());
         }
@@ -77,7 +76,7 @@ enum ProbeGoal {
 fn find_operand<T>(value: &Expr, mut visit: impl FnMut(&Expr) -> Option<T>) -> Option<T> {
     match &value.kind {
         ExprKind::Array(values) => values.iter().find_map(visit),
-        ExprKind::Record { fields } => fields.iter().find_map(|(_, value)| visit(value)),
+        ExprKind::Record { fields, .. } => fields.iter().find_map(|(_, value)| visit(value)),
         ExprKind::Call { callee, args } => visit(callee).or_else(|| args.iter().find_map(visit)),
         ExprKind::Binary { left, right, .. } => visit(left).or_else(|| visit(right)),
         ExprKind::Index { base, index } => visit(base).or_else(|| visit(index)),
@@ -143,8 +142,13 @@ impl Checker<'_, '_> {
     // An unsuccessful candidate may leave scopes or temporaries in its checker.
     // Give each attempt its own locals, while sharing declaration lookup.
     fn probe_leaf(&mut self, value: &Expr) -> Option<Type> {
-        let mut checker = Checker::new(self.compiler, None, false, self.generics.clone());
-        checker.module = self.module;
+        let mut checker = Checker::new(
+            self.compiler,
+            self.declaration,
+            None,
+            false,
+            self.generics.clone(),
+        );
         checker.scopes.clone_from(&self.scopes);
         checker.locals.clone_from(&self.locals);
         checker.expr(value, None).ok().map(|e| source_type(&e.ty))

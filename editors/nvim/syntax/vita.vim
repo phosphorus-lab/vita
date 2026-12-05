@@ -4,7 +4,7 @@ if exists('b:current_syntax')
 endif
 
 syntax case match
-syntax keyword vitaDeclaration struct enum impl
+syntax keyword vitaDeclaration struct enum class impl
 syntax keyword vitaDeclaration fn nextgroup=vitaFunctionName skipwhite skipnl
 syntax match vitaFunctionName /[A-Za-z_][A-Za-z0-9_]*/ contained
 syntax keyword vitaStatement return break continue

@@ -101,10 +101,12 @@ impl Visit for Lift {
                     fields: vec![],
                 });
                 self.items.push(Item::Impl {
+                    capability: None,
                     target,
                     generics: vec![],
                     methods: vec![Function {
                         source: None,
+                        bounds: vec![],
                         name: "invoke".into(),
                         public: false,
                         generics: vec![],
@@ -119,7 +121,7 @@ impl Visit for Lift {
                 e.kind = ExprKind::Call {
                     callee: Box::new(var(&format!("#environment{id}"), e.span)),
                     args: vec![Expr {
-                        kind: ExprKind::Record { fields },
+                        kind: ExprKind::Record { ty: None, fields },
                         span: e.span,
                     }],
                 };

@@ -23,6 +23,11 @@ pub(super) fn validate(program: &Program) -> Result<(), ParseError> {
                     function_roots(method, &mut pending);
                 }
             }
+            Item::Class { methods, .. } => {
+                for method in methods {
+                    function_roots(method, &mut pending);
+                }
+            }
             Item::Struct { fields, .. } => {
                 pending.extend(
                     fields
@@ -142,9 +147,14 @@ pub(super) fn validate(program: &Program) -> Result<(), ParseError> {
                         .iter()
                         .for_each(|case| push(Node::Expression(&case.body)));
                 }
-                ExprKind::Record { fields } => fields
-                    .iter()
-                    .for_each(|(_, value)| push(Node::Expression(value))),
+                ExprKind::Record { ty, fields } => {
+                    if let Some(t) = ty {
+                        push(Node::Type(t));
+                    }
+                    for (_, value) in fields {
+                        push(Node::Expression(value));
+                    }
+                }
                 ExprKind::Lambda { params, body } => {
                     params
                         .iter()

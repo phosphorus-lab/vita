@@ -88,6 +88,7 @@ impl Records {
                 target,
                 generics,
                 mut methods,
+                capability,
             } = item
             else {
                 output.push(item);
@@ -129,8 +130,8 @@ impl Records {
                 method.generics.splice(0..0, generics.iter().cloned());
                 let mut scan = ImplicitReceiver(false);
                 scan.block(&mut method.body)?;
-                let instance = scan.0 || name.starts_with("#closure");
-                if !instance && record_returns(&method).next().is_some() {
+                let instance = capability.is_some() || scan.0 || name.starts_with("#closure");
+                if !instance && record_returns(&method, &target).next().is_some() {
                     if method.return_type.is_none() {
                         method.return_type = Some(target.clone());
                     }
@@ -151,7 +152,11 @@ impl Records {
                             ty: receiver_type,
                         },
                     );
-                    method_key(&name, &method.name)
+                    let name_in_impl = match &capability {
+                        Some(class) => format!("{}::{}", class.path.join("::"), method.name),
+                        None => method.name.clone(),
+                    };
+                    method_key(&name, &name_in_impl)
                 } else {
                     static_key(&name, &method.name)
                 };
@@ -385,7 +390,13 @@ impl Records {
     ) -> Result<Type, Diagnostic> {
         let mut inferred = None;
         for constructor in self.constructors.get(record).into_iter().flatten() {
-            for fields in record_returns(constructor) {
+            for fields in record_returns(
+                constructor,
+                constructor
+                    .return_type
+                    .as_ref()
+                    .expect("constructor result"),
+            ) {
                 if let Some((_, expr)) = fields.iter().find(|(name, _)| name == field)
                     && let Some(ty) = self.infer_expr(enums, active, expr, &constructor.params)?
                 {
@@ -529,11 +540,14 @@ fn nominal(ty: &ast::Type) -> Option<(String, &[ast::Type])> {
     }
 }
 
-fn base_name(name: &str) -> &str {
+pub(super) fn base_name(name: &str) -> &str {
     name.split_once('<').map_or(name, |(base, _)| base)
 }
 
-fn record_returns(function: &Function) -> impl Iterator<Item = &[(String, Expr)]> {
+fn record_returns<'a>(
+    function: &'a Function,
+    target: &'a ast::Type,
+) -> impl Iterator<Item = &'a [(String, Expr)]> {
     function
         .body
         .tail
@@ -549,8 +563,10 @@ fn record_returns(function: &Function) -> impl Iterator<Item = &[(String, Expr)]
                     _ => None,
                 }),
         )
-        .filter_map(|expr| match &expr.kind {
-            ExprKind::Record { fields } => Some(fields.as_slice()),
+        .filter_map(move |expr| match &expr.kind {
+            ExprKind::Record { ty, fields } if ty.as_ref().is_none_or(|t| t == target) => {
+                Some(fields.as_slice())
+            }
             _ => None,
         })
 }

@@ -162,7 +162,10 @@ pub(crate) fn walk_expr(v: &mut (impl Visit + ?Sized), e: &mut Expr) -> Result<(
                 v.expr(&mut c.body)?;
             }
         }
-        ExprKind::Record { fields } => {
+        ExprKind::Record { ty, fields } => {
+            if let Some(t) = ty {
+                v.ty(t)?;
+            }
             for (_, x) in fields {
                 v.expr(x)?;
             }

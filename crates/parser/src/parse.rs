@@ -31,6 +31,7 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
         cursor: 0,
         source,
         nesting: 0,
+        named_records: true,
     }
     .program()?;
     depth::validate(&program)?;
@@ -41,6 +42,7 @@ type Parsed<T> = Result<T, ParseError>;
 
 struct Parser<'a> {
     nesting: usize,
+    named_records: bool,
     tokens: Vec<(Token, Span)>,
     cursor: usize,
     source: &'a str,
@@ -59,7 +61,7 @@ impl Parser<'_> {
         while self.peek().is_some() {
             if self.is("#")
                 || self.is("@")
-                || ["fn", "struct", "enum", "impl"]
+                || ["fn", "struct", "enum", "impl", "class"]
                     .iter()
                     .any(|word| self.is_word(word))
             {
@@ -103,6 +105,25 @@ impl Parser<'_> {
             }
             self.expect(";")?;
             return Ok(Item::Import { paths: vec![path] });
+        }
+        let public = self.eat("@");
+        if self.eat_word("class") {
+            let span = self.span();
+            let name = self.name()?;
+            self.expect("{")?;
+            let mut methods = Vec::new();
+            while !self.eat("}") {
+                methods.push(self.function(false, true)?);
+            }
+            return Ok(Item::Class {
+                public,
+                name,
+                span,
+                methods,
+            });
+        }
+        if public {
+            return Ok(Item::Function(self.function(true, false)?));
         }
         if self.eat_word("struct") {
             let name = self.name()?;
@@ -151,27 +172,44 @@ impl Parser<'_> {
                 })
                 .collect();
             let target = Type::Named { path, args };
+            let capability = self.class_bound()?;
             self.expect("{")?;
             let mut methods = Vec::new();
             while !self.eat("}") {
-                methods.push(self.function()?);
+                let public = self.eat("@");
+                methods.push(self.function(public, false)?);
             }
             return Ok(Item::Impl {
+                capability,
                 target,
                 generics,
                 methods,
             });
         }
-        Ok(Item::Function(self.function()?))
+        Ok(Item::Function(self.function(false, false)?))
     }
 
-    fn function(&mut self) -> Parsed<Function> {
-        let start = self.span().start;
-        let public = self.eat("@");
+    fn function(&mut self, public: bool, signature: bool) -> Parsed<Function> {
+        let start = if public {
+            self.tokens[self.cursor - 1].1.start
+        } else {
+            self.span().start
+        };
         self.expect_word("fn")?;
         let name_span = self.span();
         let name = self.name()?;
-        let generics = self.generics()?;
+        let mut bounds = Vec::new();
+        let generics = if self.eat("<") {
+            self.list(">", |p| {
+                let parameter = p.name()?;
+                if let Some(class) = p.class_bound()? {
+                    bounds.push((parameter.clone(), class));
+                }
+                Ok(parameter)
+            })?
+        } else {
+            Vec::new()
+        };
         self.expect("(")?;
         let params = self.list(")", Self::param)?;
         let return_type = if self.eat("->") {
@@ -183,8 +221,17 @@ impl Parser<'_> {
             start,
             end: self.previous_end(),
         };
-        let body = self.block()?;
+        let body = if signature {
+            self.expect(";")?;
+            Block {
+                statements: vec![],
+                tail: None,
+            }
+        } else {
+            self.block()?
+        };
         Ok(Function {
+            bounds,
             source: Some(FunctionSource {
                 name: name_span,
                 header,
@@ -196,6 +243,17 @@ impl Parser<'_> {
             return_type,
             body,
         })
+    }
+
+    fn class_bound(&mut self) -> Parsed<Option<ClassRef>> {
+        if !self.eat(":") {
+            return Ok(None);
+        }
+        let span = self.span();
+        Ok(Some(ClassRef {
+            path: self.path()?,
+            span,
+        }))
     }
 
     fn generics(&mut self) -> Parsed<Vec<String>> {
@@ -271,8 +329,27 @@ impl Parser<'_> {
             }))
     }
 
+    fn record_context<T>(
+        &mut self,
+        allowed: bool,
+        parse: impl FnOnce(&mut Self) -> Parsed<T>,
+    ) -> Parsed<T> {
+        let previous = std::mem::replace(&mut self.named_records, allowed);
+        let result = parse(self);
+        self.named_records = previous;
+        result
+    }
+
+    fn header_expr(&mut self) -> Parsed<Expr> {
+        self.record_context(false, |p| p.expression(0))
+    }
+
+    fn enclosed_expr(&mut self) -> Parsed<Expr> {
+        self.record_context(true, |p| p.expression(0))
+    }
+
     fn block(&mut self) -> Parsed<Block> {
-        self.nested(|parser| parser.block_inner())
+        self.record_context(true, |p| p.nested(|p| p.block_inner()))
     }
 
     fn block_inner(&mut self) -> Parsed<Block> {
@@ -308,10 +385,10 @@ impl Parser<'_> {
                 value,
             }
         } else if self.eat("?") {
-            let mut branches = vec![(self.expression(0)?, self.block()?)];
+            let mut branches = vec![(self.header_expr()?, self.block()?)];
             while self.eat("!?") {
                 self.check_limit(branches.len(), "conditional chain")?;
-                branches.push((self.expression(0)?, self.block()?));
+                branches.push((self.header_expr()?, self.block()?));
             }
             let fallback = if self.eat("!") {
                 Some(self.block()?)
@@ -329,10 +406,10 @@ impl Parser<'_> {
                 LoopHeader::Each {
                     name,
                     name_span,
-                    iterable: self.expression(0)?,
+                    iterable: self.header_expr()?,
                 }
             } else {
-                LoopHeader::While(self.expression(0)?)
+                LoopHeader::While(self.header_expr()?)
             };
             Stmt::Loop {
                 header,
@@ -430,7 +507,7 @@ impl Parser<'_> {
                     let cases = self.list("}", |parser| {
                         let pattern = parser.pattern()?;
                         parser.expect("=>")?;
-                        let body = parser.expression(0)?;
+                        let body = parser.enclosed_expr()?;
                         Ok(Case { pattern, body })
                     })?;
                     ExprKind::Match {
@@ -501,7 +578,7 @@ impl Parser<'_> {
         let mut chain = 0;
         loop {
             let kind = if self.eat("(") {
-                let mut args = self.list(")", |parser| parser.expression(0))?;
+                let mut args = self.list(")", Self::enclosed_expr)?;
                 if matches!(&expression.kind, ExprKind::Name(path) if path == &["str", "format"]) {
                     args = self.format_arguments(&args, expression.span)?;
                 }
@@ -515,9 +592,9 @@ impl Parser<'_> {
                     name: self.name()?,
                 }
             } else if self.eat("[") {
-                let first = Box::new(self.expression(0)?);
+                let first = Box::new(self.enclosed_expr()?);
                 if self.eat("..") {
-                    let end = Box::new(self.expression(0)?);
+                    let end = Box::new(self.enclosed_expr()?);
                     self.expect("]")?;
                     ExprKind::Slice {
                         base: Box::new(expression),
@@ -637,7 +714,7 @@ impl Parser<'_> {
             if self.eat(")") {
                 ExprKind::Literal(Literal::Unit)
             } else {
-                let mut expression = self.expression(0)?;
+                let mut expression = self.enclosed_expr()?;
                 self.expect(")")?;
                 expression.span = Span {
                     start,
@@ -646,15 +723,10 @@ impl Parser<'_> {
                 return Ok(expression);
             }
         } else if self.eat("[") {
-            ExprKind::Array(self.list("]", |parser| parser.expression(0))?)
+            ExprKind::Array(self.list("]", Self::enclosed_expr)?)
         } else if self.eat(".") {
             if self.eat("{") {
-                let fields = self.list("}", |parser| {
-                    let name = parser.name()?;
-                    parser.expect("=")?;
-                    Ok((name, parser.expression(0)?))
-                })?;
-                ExprKind::Record { fields }
+                self.record_literal(None)?
             } else {
                 ExprKind::Field {
                     receiver: None,
@@ -675,11 +747,41 @@ impl Parser<'_> {
         } else if self.is("{") {
             ExprKind::Block(self.block()?)
         } else if matches!(self.peek(), Some(Token::Identifier(_))) {
-            ExprKind::Name(self.path()?)
+            let path = self.path()?;
+            if self.named_records && self.eat("{") {
+                self.record_literal(Some(Type::Named {
+                    path,
+                    args: Vec::new(),
+                }))?
+            } else if self.named_records && self.is("<") {
+                // A type argument list only commits when followed by a record body.
+                let saved = self.cursor;
+                self.bump();
+                match self.list(">", Self::ty) {
+                    Ok(args) if self.eat("{") => {
+                        self.record_literal(Some(Type::Named { path, args }))?
+                    }
+                    _ => {
+                        self.cursor = saved;
+                        ExprKind::Name(path)
+                    }
+                }
+            } else {
+                ExprKind::Name(path)
+            }
         } else {
             return Err(self.error("expected an expression"));
         };
         Ok(self.expr(start, kind))
+    }
+
+    fn record_literal(&mut self, ty: Option<Type>) -> Parsed<ExprKind> {
+        let fields = self.list("}", |p| {
+            let name = p.name()?;
+            p.expect("=")?;
+            Ok((name, p.enclosed_expr()?))
+        })?;
+        Ok(ExprKind::Record { ty, fields })
     }
 
     fn pattern(&mut self) -> Parsed<Pattern> {

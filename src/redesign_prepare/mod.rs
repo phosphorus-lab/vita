@@ -42,6 +42,12 @@ pub(crate) fn prepare(mut program: Program) -> Result<Program, Diagnostic> {
 
 /// Internal linker names encode the defining file as `#m<ID>.`.
 pub(crate) fn module_of(symbol: &str) -> Option<usize> {
+    // A qualified method can mention a class from a different module.
+    // Method ownership follows the receiver record.
+    let symbol = symbol
+        .strip_prefix("#method:")
+        .and_then(|method| method.split_once(':'))
+        .map_or(symbol, |(record, _)| record);
     symbol.match_indices("#m").find_map(|(i, _)| {
         let (id, _) = symbol[i + 2..].split_once('.')?;
         id.parse().ok()

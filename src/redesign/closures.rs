@@ -20,7 +20,7 @@ impl Checker<'_, '_> {
         };
         let [
             Expr {
-                kind: ExprKind::Record { fields },
+                kind: ExprKind::Record { ty: None, fields },
                 ..
             },
         ] = args

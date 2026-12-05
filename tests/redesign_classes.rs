@@ -1,0 +1,97 @@
+mod redesign_support;
+use redesign_support::{Scratch, assert_output, assert_program};
+
+#[test]
+fn choose_a_class_on_the_instance_and_keep_receiver_writeback() {
+    assert_output(
+        r#"
+        class Reset { fn run(); }
+        class Restore { fn run(); }
+        struct Counter { value:i32 }
+        impl Counter: Reset { fn run() { .value = 0; } }
+        impl Counter: Restore { fn run() { .value = 10; } }
+        fn clear<T: Reset>(x:T) { x.run(); }
+        $counter: Counter = .{value = 50};
+        $alias = counter;
+        Reset::counter.run();
+        print(counter.value); print(alias.value);
+        Restore::counter.run();
+        print(counter.value);
+        clear(&counter);
+        print(counter.value);
+    "#,
+        "0\n50\n10\n0\n",
+    );
+}
+
+#[test]
+fn one_method_resolves_without_a_qualifier_and_generic_impls_are_nominal() {
+    assert_output(
+        r#"
+        class Read { fn number() -> i32; }
+        struct Box<T> { item:T }
+        impl Box<T>: Read { fn number() { 42 } }
+        fn read<T: Read>(v:T) { v.number() }
+        $box: Box<bool> = .{item = true};
+        print(box.number()); print(read(box));
+    "#,
+        "42\n42\n",
+    );
+}
+
+#[test]
+fn reject_ambiguous_calls_incomplete_impls_and_unsatisfied_bounds() {
+    let base = "class A { fn run(); } struct S { n:i32 }";
+    for (extra, message) in [
+        ("impl S:A {} fn main() {}", "missing method `run`"),
+        (
+            "impl S:A { fn run(x:i32) {} } fn main() {}",
+            "signature mismatch",
+        ),
+        (
+            "impl S:A { fn run()->i32 { 1 } } fn main() {}",
+            "return type mismatch",
+        ),
+        ("impl S:A { fn run(){ 1 } } fn main() {}", "expected"),
+        (
+            "impl S:A { fn run(){} } impl S:A { fn run(){} } fn main() {}",
+            "duplicate impl",
+        ),
+        ("impl S:Z {} fn main() {}", "unknown class"),
+        ("fn test<T: Z>(v:T) {} fn main() {}", "unknown class"),
+        (
+            "impl S { fn run(){ .n = 0; } } fn test<T:A>(v:T) {} $s:S=.{n=2}; test(s);",
+            "does not implement class",
+        ),
+        (
+            "class B { fn run(); } impl S:A { fn run(){} } impl S:B { fn run(){} } $s:S=.{n=2}; s.run();",
+            "ambiguous method",
+        ),
+        ("class Bad { fn f(x:Missing); } fn main() {}", "Missing"),
+    ] {
+        let error = vita::redesign::check(&format!("{base}\n{extra}")).unwrap_err();
+        assert!(error.message.contains(message), "{extra}: {error}");
+    }
+}
+
+#[test]
+fn exported_classes_keep_their_identity_across_modules() {
+    let dir = Scratch::new();
+    std::fs::write(
+        dir.0.join("contracts.vita"),
+        "@class Tick { fn tick(n:i32); }",
+    )
+    .unwrap();
+    let source = r#"
+        #contracts;
+        struct Counter { value: i32 }
+        impl Counter: contracts::Tick { fn tick(by) { .value += by; } }
+        $c: Counter = .{value=5};
+        contracts::Tick::c.tick(7);
+        print(c.value);
+    "#;
+    let file = dir.0.join("main.vita");
+    std::fs::write(&file, source).unwrap();
+    let program = vita::compile_redesign_file(&file).unwrap();
+    assert_program(&program, "12\n");
+}

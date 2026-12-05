@@ -1,4 +1,5 @@
 mod c_buffer;
+mod classes;
 mod closures;
 mod enums;
 mod hover;
@@ -62,9 +63,12 @@ fn lower_inner(
     keys: Option<&mut Vec<String>>,
 ) -> Result<ir::Program, Diagnostic> {
     let mut program = crate::redesign_prepare::prepare(program)?;
+    let locations = SourceLocations::from(source);
+    let classes = classes::Classes::collect(&mut program.items, &locations)?;
     let enums = enums::EnumDefinitions::collect(&program.items)?;
     let records = records::Records::collect(&mut program.items, &enums)?;
     enums.validate(&records)?;
+    classes.validate_types(&records, &enums, &locations)?;
     let mut functions = Vec::new();
     let mut names = HashMap::new();
     for item in &program.items {
@@ -102,6 +106,7 @@ fn lower_inner(
         let entry = functions.len();
         functions.push(ast::Function {
             source: None,
+            bounds: vec![],
             public: false,
             name: "main".into(),
             generics: Vec::new(),
@@ -130,6 +135,7 @@ fn lower_inner(
     }
     let mut compiler = Compiler {
         functions: &functions,
+        classes,
         enums,
         records,
         names,
@@ -139,7 +145,7 @@ fn lower_inner(
         workers: Vec::new(),
         stack: crate::stack_budget::StackBudget::current(),
         entry,
-        locations: SourceLocations::from(source),
+        locations,
         hovers: hovers.map(|collector| (source, collector)),
     };
     let entry = compiler.ensure(entry, Vec::new(), HashMap::new(), None, origin())?;
@@ -154,7 +160,11 @@ fn lower_inner(
     }
     for (index, function) in functions.iter().enumerate() {
         if !function.generics.is_empty()
-            || function.name.starts_with("#")
+            || !compiler
+                .classes
+                .implementation_methods
+                .contains(&function.name)
+                && function.name.starts_with("#")
                 && function
                     .params
                     .first()
@@ -219,6 +229,7 @@ struct Compiler<'a> {
     functions: &'a [ast::Function],
     enums: enums::EnumDefinitions,
     records: records::Records,
+    classes: classes::Classes,
     names: HashMap<String, usize>,
     instances: Vec<Instance>,
     active_calls: Vec<usize>,
@@ -260,6 +271,7 @@ impl Compiler<'_> {
         span: Span,
     ) -> Result<usize, Diagnostic> {
         let function = &self.functions[declaration];
+        self.classes.check_bounds(function, &generics, span)?;
         // A recursive edge calls the existing instance with its resolved ABI.
         // Check active declarations first, even if another specialization is cached.
         if let Some(&index) = self
@@ -330,9 +342,7 @@ impl Compiler<'_> {
             body: None,
         });
         self.active_calls.push(index);
-        let module = crate::redesign_prepare::module_of(&function.name);
-        let mut checker = Checker::new(self, result, entry, generics);
-        checker.module = module;
+        let mut checker = Checker::new(self, declaration, result, entry, generics);
         let mut parameter_locals = Vec::new();
         for (parameter, ty) in function.params.iter().zip(parameters) {
             let ty = match ty {
@@ -435,6 +445,7 @@ enum Tail {
 struct Checker<'a, 'b> {
     lowering_depth: usize,
     compiler: &'a mut Compiler<'b>,
+    declaration: usize,
     module: Option<usize>,
     locals: Vec<ir::Local>,
     scopes: Vec<HashMap<String, usize>>,
@@ -448,14 +459,16 @@ struct Checker<'a, 'b> {
 impl<'a, 'b> Checker<'a, 'b> {
     fn new(
         compiler: &'a mut Compiler<'b>,
+        declaration: usize,
         result: Option<Type>,
         entry: bool,
         generics: HashMap<String, Type>,
     ) -> Self {
         Self {
             lowering_depth: 0,
+            module: crate::redesign_prepare::module_of(&compiler.functions[declaration].name),
             compiler,
-            module: None,
+            declaration,
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
             loops: Vec::new(),
@@ -1246,7 +1259,13 @@ impl<'a, 'b> Checker<'a, 'b> {
                     span,
                 )
             }
-            ExprKind::Record { fields } => self.record(fields, expected, span)?,
+            ExprKind::Record { ty, fields } => {
+                let named = ty
+                    .as_ref()
+                    .map(|ty| self.compiler.annotation(ty, &self.generics, span))
+                    .transpose()?;
+                self.record(fields, named.as_ref().or(expected), span)?
+            }
             ExprKind::Lambda { .. } => {
                 return Err(Diagnostic::new(
                     span,
@@ -1610,6 +1629,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                     ));
                 }
                 if let Type::CellRecord { name: record, .. } = &resolved.ty
+                    && self.compiler.classes.candidates(record, name).is_empty()
                     && !self
                         .compiler
                         .names
@@ -1636,7 +1656,24 @@ impl<'a, 'b> Checker<'a, 'b> {
                         span,
                     );
                 }
-                self.method(resolved, name, arguments, expected, span)
+                let mut name = name.clone();
+                // A bound identifies its class even if the concrete argument
+                // implements another class with a method of the same name.
+                if let ir::CellReceiver::Place { local, path } = &resolved.access
+                    && path.is_empty()
+                {
+                    let f = &self.compiler.functions[self.declaration];
+                    if let Some(annotation) = f.params.get(*local).and_then(|p| p.ty.as_ref())
+                        && let Some(parameter) = declared_generic(annotation, &f.generics)
+                        && let Some((_, class)) = f.bounds.iter().find(|(p, _)| p == parameter)
+                    {
+                        let class = class.path.join("::");
+                        if self.compiler.classes.has_method(&class, &name) {
+                            name = format!("{class}::{name}");
+                        }
+                    }
+                }
+                self.method(resolved, &name, arguments, expected, span)
             }
             ExprKind::Name(path) => {
                 if let Some(value) = self.storage_call(path, arguments, span)? {
@@ -1811,7 +1848,23 @@ impl<'a, 'b> Checker<'a, 'b> {
         let Type::CellRecord { name: record, .. } = &receiver.ty else {
             return Err(Diagnostic::new(span, "a method receiver must be a record"));
         };
-        let method = records::method_key(record, name);
+        let inherent = records::method_key(record, name);
+        let candidates = self.compiler.classes.candidates(record, name);
+        let method = match candidates {
+            [] => inherent,
+            [class] if !self.compiler.names.contains_key(&inherent) => {
+                records::method_key(record, &format!("{class}::{name}"))
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    span,
+                    format!(
+                        "ambiguous method `{name}` on `{record}`; qualify the class ({})",
+                        candidates.join(", ")
+                    ),
+                ));
+            }
+        };
         self.invoke(&method, Some(receiver), arguments, expected, span)
     }
 
