@@ -66,7 +66,7 @@ pub fn interpreter_ir() -> String {
     }
     writeln!(
         fragment,
-        "define i64 @__vita_parallel_interpreted(i64 %callback, i64 %context, i64 %values, i64 %registry) {{\n  %task = alloca [5 x i64], align 8\n  %task_address = ptrtoint ptr %task to i64\n  %error = call i64 @__vita_rt_thread_parallel_pair_scoped(i64 %callback, i64 %context, i64 %values, i64 %registry, i64 %task_address)\n  ret i64 %error\n}}"
+        "define i64 @__vita_parallel_interpreted(i64 %callback, i64 %context, i64 %values, i64 %count, i64 %registry) {{\n  %error = call i64 @__vita_rt_thread_parallel_group_scoped(i64 %callback, i64 %context, i64 %values, i64 %count, i64 %registry)\n  ret i64 %error\n}}"
     )
     .unwrap();
     crate::bootstrap::host_object_ir(&fragment)

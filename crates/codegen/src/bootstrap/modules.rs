@@ -374,6 +374,13 @@ pub(crate) static THREAD: Module = Module {
         ("thread_store_integer", &[WORD, I64], Type::Unit),
         ("thread_invoke", &[WORD, WORD, I64], Type::Scalar(I64)),
         ("thread_spawn", &[WORD, WORD], Type::Scalar(I64)),
+        ("allocate", &[WORD], Type::Scalar(WORD)),
+        ("deallocate", &[WORD], Type::Unit),
+        ("thread_group_spawn", &[WORD, WORD], Type::Scalar(I64)),
+        ("sync_lock_init", &[WORD, WORD], Type::Unit),
+        ("sync_lock_destroy", &[WORD], Type::Unit),
+        ("sync_lock", &[WORD], Type::Unit),
+        ("sync_unlock", &[WORD], Type::Unit),
         ("thread_join", &[WORD], Type::Unit),
     ],
 };

@@ -1,12 +1,17 @@
-#stdlib::c;
+#stdlib::{thread, process, io};
 
-// Each call owns one range of odd-candidate indices [low, stop).
-fn main() {
-    $params: usize[] = [0, 0, 0];
-    c::write_buffer("range", &params);
-    $limit = params[0] + 0;
-    $low = params[1] + 0;
-    $stop = params[2] + 0;
+// One i64 job carries the limit, group size and lane. The low six bits
+// encode (size - 1, lane) in two base-eight digits.
+fn count_chunk(job: i64) -> i64 {
+    $encoded = usize::parse(str::format("{job}")).unwrap();
+    $limit = encoded / 64;
+    $workers = (encoded / 8) % 8 + 1;
+    $lane = encoded % 8;
+    $odds = (limit - 1) / 2;
+    $width = odds / workers;
+    $extra = odds % workers;
+    $low = lane * width + lane.min(extra);
+    $stop = low + width + (lane < extra ? { 1usize }! { 0usize });
     $root: usize = 0;
     * (root + 1) * (root + 1) <= limit { root += 1; }
     $base: i32[] = [0 /* sieve-odd base */];
@@ -59,6 +64,23 @@ fn main() {
         }
         low = high;
     }
-    $answer = [count + 0];
-    c::read_buffer("total", answer);
+    i64::parse(str::format("{count}")).unwrap()
+}
+
+fn main() {
+    $limit = i64::parse(process::arg(1)).unwrap();
+    $n = usize::parse(process::arg(2)).unwrap();
+    ? limit < 1 || limit > 100000000 || n < 1 || n > 8 { process::exit(1); }
+
+    $jobs: i64[] = [0, 0, 0, 0, 0, 0, 0, 0];
+    $size = i64::parse(str::format("{n}")).unwrap();
+    $job = limit * 64 + (size - 1) * 8;
+    $i: usize = 0;
+    * i < n { jobs[i] = job + 0; job += 1; i += 1; }
+
+    $counts = thread::parallel(count_chunk, jobs[0..n]);
+    $total: i64 = limit >= 2 ? { 1 }! { 0 };
+    i = 0;
+    * i < n { total += counts[i]; i += 1; }
+    io::writeln(total);
 }

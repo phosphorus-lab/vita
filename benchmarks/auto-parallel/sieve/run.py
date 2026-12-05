@@ -29,15 +29,10 @@ def prime_count(limit):
 
 def build(directory, vitac):
     for name, template in [("original", NATIVE / "sieve-odd/main.vita"),
-                           ("chunk", HERE / "chunk.vita")]:
+                           ("partitioned", HERE / "chunk.vita")]:
         src = directory / f"{name}.vita"
         src.write_text(materialize("sieve-odd", 100_000_000, template.read_text(), odd_segment=32768))
-        args = ["-c", "-o", directory / "chunk.o"] if name == "chunk" else ["-o", directory / name]
-        subprocess.run([vitac, "-O2", "--experimental-auto-parallel", src, *args], check=True)
-    # Give the compiled Vita entry a symbol the pthread harness can call.
-    subprocess.run(["objcopy", "--redefine-sym", "main=vita_sieve_chunk", directory / "chunk.o"], check=True)
-    subprocess.run(["clang", "-O2", "-pthread", HERE / "threads.c", directory / "chunk.o", "-lm",
-                    "-o", directory / "partitioned"], check=True)
+        subprocess.run([vitac, "-O2", "--experimental-auto-parallel", src, "-o", directory / name], check=True)
 
 
 def main():

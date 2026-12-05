@@ -8,23 +8,58 @@ fn thread_start(task: usize) {
     thread_registry_swap(previous);
 }
 
-fn parallel_pair(invoke: usize, worker: usize, values: usize, task: usize) -> i64 {
-    parallel_pair_scoped(invoke, worker, values, thread_registry_current(), task)
+fn group_start(task: usize) {
+    $gate = load_word(task + 40);
+    sync_lock(gate);
+    $ready = load_word(gate + 40);
+    sync_unlock(gate);
+    ? ready != 0 { thread_start(task); }
 }
 
-// The caller keeps its stack task alive through the scoped join.
-fn parallel_pair_scoped(invoke: usize, worker: usize, values: usize, registry: usize, task: usize) -> i64 {
-    store_word(task, invoke);
-    store_word(task + 8, worker);
-    store_word(task + 16, registry);
-    thread_store_integer(task + 24, thread_load_integer(values));
-    $error = thread_spawn(task, task + 32);
-    ? error != 0 { return error; }
-    $second = thread_invoke(invoke, worker, thread_load_integer(values + 8));
-    thread_store_integer(values + 8, second);
-    thread_join(task + 32);
-    thread_store_integer(values, thread_load_integer(task + 24));
-    0
+fn parallel_group(invoke: usize, worker: usize, values: usize, count: usize) -> i64 {
+    parallel_group_scoped(invoke, worker, values, count, thread_registry_current())
+}
+
+// The gate prevents callbacks that depend on one another from running after
+// a partial launch. A single input runs entirely on the calling thread.
+fn parallel_group_scoped(invoke: usize, worker: usize, values: usize, count: usize, registry: usize) -> i64 {
+    $started: usize = 0;
+    $error: i64 = 0;
+    ? count == 1 {
+        thread_store_integer(values, thread_invoke(invoke, worker, thread_load_integer(values)));
+        return 0;
+    }
+    // Linux x86-64 pthread mutex (40 bytes), ready word, then task records.
+    $storage = allocate(48 + (count - 1) * 48);
+    sync_lock_init(storage, 1);
+    sync_lock(storage);
+    * started < count - 1 {
+        $task = storage + 48 + started * 48;
+        store_word(task, invoke);
+        store_word(task + 8, worker);
+        store_word(task + 16, registry);
+        thread_store_integer(task + 24, thread_load_integer(values + started * 8));
+        store_word(task + 40, storage);
+        error = thread_group_spawn(task, task + 32);
+        ? error != 0 { break; }
+        started = started + 1;
+    }
+    ? error == 0 { store_word(storage + 40, 1); }! { store_word(storage + 40, 0); }
+    sync_unlock(storage);
+    ? error == 0 {
+        $last = values + started * 8;
+        thread_store_integer(last, thread_invoke(invoke, worker, thread_load_integer(last)));
+    }
+    $i: usize = 0;
+    * i < started {
+        $task = storage + 48 + i * 48;
+        thread_join(task + 32);
+        thread_store_integer(values + i * 8, thread_load_integer(task + 24));
+        i = i + 1;
+    }
+    sync_lock_destroy(storage);
+    deallocate(storage);
+    error
 }
 
 // The proof guarantees nonempty ranges and that all private counts fit in a word.

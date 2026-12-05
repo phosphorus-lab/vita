@@ -40,34 +40,34 @@ impl From<WorkerFault> for RuntimeError {
 type WorkerResult = Result<i128, WorkerFault>;
 
 #[cfg(vita_host_stdlib)]
-fn run_pair<F>(
+fn run_group<F>(
     run: F,
-    input: [i128; 2],
+    input: Vec<i128>,
     host: Option<&host_cli::Host>,
     span: Span,
-) -> Result<[i128; 2], RuntimeError>
+) -> Result<Vec<i128>, RuntimeError>
 where
     F: Fn(i128) -> WorkerResult + Sync,
 {
     use std::{ffi::c_void, panic, sync::Mutex};
 
-    struct Pair<F> {
+    struct Group<F> {
         run: F,
-        input: [i128; 2],
-        output: Mutex<[Option<std::thread::Result<WorkerResult>>; 2]>,
+        input: Vec<i128>,
+        output: Mutex<Vec<Option<std::thread::Result<WorkerResult>>>>,
     }
 
     unsafe extern "C" fn invoke<F>(context: *const c_void, index: i64) -> i64
     where
         F: Fn(i128) -> WorkerResult + Sync,
     {
-        // SAFETY: run_pair owns this context through the scoped join. The
-        // callback accepts only the two independent selectors passed to it.
-        let pair = unsafe { &*context.cast::<Pair<F>>() };
+        // SAFETY: run_group owns this context through the scoped join. The
+        // callback accepts only the independent selectors passed to it.
+        let group = unsafe { &*context.cast::<Group<F>>() };
         let index = index as usize;
         let outcome =
-            panic::catch_unwind(panic::AssertUnwindSafe(|| (pair.run)(pair.input[index])));
-        pair.output.lock().expect("Vita worker output lock")[index] = Some(outcome);
+            panic::catch_unwind(panic::AssertUnwindSafe(|| (group.run)(group.input[index])));
+        group.output.lock().expect("Vita worker output lock")[index] = Some(outcome);
         0
     }
 
@@ -76,24 +76,27 @@ where
             callback: usize,
             context: usize,
             values: usize,
+            count: usize,
             registry: usize,
         ) -> i64;
     }
-    let pair = Pair {
+    let count = input.len();
+    let group = Group {
         run,
         input,
-        output: Mutex::new([None, None]),
+        output: Mutex::new((0..count).map(|_| None).collect()),
     };
-    let mut selectors = [0i64, 1];
+    let mut selectors: Vec<i64> = (0..count as i64).collect();
     // SAFETY: The Vita runtime invokes each selector once on a scoped worker.
-    // It joins the spawned worker before returning any successful result,
-    // returns a spawn failure before invoking either callback, and terminates
+    // It joins every spawned worker before returning,
+    // returns a spawn failure before invoking any callback, and terminates
     // on an unexpected join failure. No callback panics through the ABI.
     let error = unsafe {
         __vita_parallel_interpreted(
             (invoke::<F> as *const ()).expose_provenance(),
-            std::ptr::from_ref(&pair).expose_provenance(),
+            std::ptr::from_ref(&group).expose_provenance(),
             selectors.as_mut_ptr().expose_provenance(),
+            count,
             host.map_or(0, host_cli::Host::sync_registry),
         )
     };
@@ -104,36 +107,69 @@ where
             span,
         });
     }
-    let [first, second] = pair.output.into_inner().expect("Vita worker output lock");
-    let first = first
-        .expect("first Vita worker called")
-        .expect("Vita interpreter worker panicked");
-    let second = second
-        .expect("second Vita worker called")
-        .expect("Vita interpreter worker panicked");
-    Ok([first?, second?])
+    group
+        .output
+        .into_inner()
+        .expect("Vita worker output lock")
+        .into_iter()
+        .map(|item| {
+            item.expect("worker called")
+                .expect("Vita interpreter worker panicked")
+                .map_err(Into::into)
+        })
+        .collect()
 }
 
 #[cfg(not(vita_host_stdlib))]
-fn run_pair<F>(
+fn run_group<F>(
     run: F,
-    [first, second]: [i128; 2],
+    inputs: Vec<i128>,
     _: Option<&host_cli::Host>,
     span: Span,
-) -> Result<[i128; 2], RuntimeError>
+) -> Result<Vec<i128>, RuntimeError>
 where
     F: Fn(i128) -> WorkerResult + Sync,
 {
+    let gate = (
+        std::sync::Mutex::new(None::<bool>),
+        std::sync::Condvar::new(),
+    );
     std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .spawn_scoped(scope, || run(first))
-            .map_err(|e| RuntimeError::CText {
-                message: format!("could not start worker: {e}"),
-                span,
-            })?;
-        let second = run(second);
-        let first = worker.join().expect("Vita interpreter worker panicked");
-        Ok([first?, second?])
+        let gate = &gate;
+        let run = &run;
+        let (last, others) = inputs.split_last().expect("checked nonempty group");
+        let mut handles = Vec::with_capacity(others.len());
+        for &input in others {
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let start = gate
+                    .1
+                    .wait_while(gate.0.lock().unwrap(), |v| v.is_none())
+                    .unwrap();
+                let enabled = start.unwrap();
+                drop(start);
+                enabled.then(|| run(input))
+            });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    *gate.0.lock().unwrap() = Some(false);
+                    gate.1.notify_all();
+                    return Err(RuntimeError::CText {
+                        message: format!("could not start worker: {e}"),
+                        span,
+                    });
+                }
+            }
+        }
+        *gate.0.lock().unwrap() = Some(true);
+        gate.1.notify_all();
+        let last = run(*last);
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("worker panicked").expect("started worker"))
+            .chain(std::iter::once(last))
+            .map(|r| r.map_err(Into::into))
+            .collect()
     })
 }
 
@@ -141,10 +177,12 @@ impl Interpreter<'_, '_> {
     pub(super) fn parallel(
         &mut self,
         function: usize,
-        first: i128,
-        second: i128,
+        inputs: Vec<i128>,
         span: Span,
     ) -> Result<Value, RuntimeError> {
+        if inputs.is_empty() {
+            return Ok(i64_array([]));
+        }
         let program = self.program;
         let host = self.cli_host;
         let budget = std::sync::atomic::AtomicU64::new(self.fuel);
@@ -171,9 +209,9 @@ impl Interpreter<'_, '_> {
             };
             Ok::<_, WorkerFault>(value.borrow().integer())
         };
-        let [first, second] = run_pair(run, [first, second], host, span)?;
+        let results = run_group(run, inputs, host, span)?;
         self.fuel = budget.into_inner();
-        let values = [first, second]
+        let values = results
             .into_iter()
             .map(|n| Value::Cell(Rc::new(RefCell::new(Value::Integer(n))), false))
             .collect();

@@ -560,7 +560,7 @@ pub enum StorageOp {
 
 #[derive(Clone, Debug)]
 pub enum ExpressionKind {
-    /// Run the named worker on two independent scalar inputs and join both.
+    /// Run the named worker on independent scalar inputs and join all calls.
     Parallel {
         function: usize,
         args: Vec<Expression>,

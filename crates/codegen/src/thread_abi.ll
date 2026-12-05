@@ -43,3 +43,17 @@ define internal void @__vita_thread_spawn_failure() noreturn {
   call void @__vita_sync_host_failure(ptr @.vita.thread.spawn, i64 34)
   unreachable
 }
+
+define internal ptr @__vita_thread_group_adapter(ptr %task) {
+  %address = ptrtoint ptr %task to i64
+  call void @__vita_rt_thread_group_start(i64 %address)
+  ret ptr null
+}
+
+define internal i64 @__vita_raw_thread_group_spawn(i64 %task, i64 %slot) {
+  %opaque = inttoptr i64 %task to ptr
+  %thread = inttoptr i64 %slot to ptr
+  %result = call i32 @pthread_create(ptr %thread, ptr null, ptr @__vita_thread_group_adapter, ptr %opaque)
+  %error = sext i32 %result to i64
+  ret i64 %error
+}

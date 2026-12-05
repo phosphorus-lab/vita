@@ -394,3 +394,84 @@ fn worker_faults_keep_source_locations_and_obey_interpreter_fuel() {
         Err(vita::interpreter::RuntimeError::FuelExhausted(_))
     ));
 }
+
+#[test]
+fn worker_groups_snapshot_slices_and_return_results_in_input_order() {
+    assert_modes(
+        r#"
+        #stdlib::thread;
+        fn change(n: i64) -> i64 { &n += 1; n }
+        $jobs: i64[] = [0, 8, -2, 5, 3, 11, 4, 6, 9, 0];
+        $out = thread::parallel(change, jobs[1..9]);
+        $i: usize = 0;
+        * i < out.len() { print(out[i]); i += 1; }
+        print(jobs[1]);
+        print(thread::parallel(change, jobs[3..3]).len());
+        print(thread::parallel(change, [41])[0]);
+        print(thread::parallel(change, 1, 2, 3)[2]);
+    "#,
+        "9\n-1\n6\n4\n12\n5\n7\n10\n8\n0\n42\n4\n",
+    );
+}
+
+#[test]
+fn partial_group_launch_joins_without_invoking_callbacks() {
+    let dir = Scratch::new();
+    std::fs::write(dir.0.join("fail.vita"),
+        "#stdlib::thread; fn fail(n:i64) -> i64 { 1i64 / (n - n) } thread::parallel(fail, [1, 2, 3]);").unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .current_dir(&dir.0)
+            .args(["emit-llvm", "fail.vita", "-o", "main.ll"])
+            .output()
+            .unwrap(),
+    );
+    std::fs::write(
+        dir.0.join("fail-launch.ll"),
+        r#"
+@started = internal global i1 false
+@msg = private constant [7 x i8] c"joined\0A"
+declare i32 @__real_pthread_create(ptr, ptr, ptr, ptr)
+declare i32 @__real_pthread_join(i64, ptr)
+declare i64 @write(i32, ptr, i64)
+define i32 @__wrap_pthread_create(ptr %tid, ptr %attr, ptr %fn, ptr %arg) {
+  %second = load i1, ptr @started
+  br i1 %second, label %deny, label %spawn
+deny:
+  ret i32 11
+spawn:
+  store i1 true, ptr @started
+  %status = call i32 @__real_pthread_create(ptr %tid, ptr %attr, ptr %fn, ptr %arg)
+  ret i32 %status
+}
+define i32 @__wrap_pthread_join(i64 %tid, ptr %value) {
+  %status = call i32 @__real_pthread_join(i64 %tid, ptr %value)
+  call i64 @write(i32 2, ptr @msg, i64 7)
+  ret i32 %status
+}
+"#,
+    )
+    .unwrap();
+    success(
+        Command::new("clang")
+            .current_dir(&dir.0)
+            .args([
+                "-O2",
+                "main.ll",
+                "fail-launch.ll",
+                "-Wl,--wrap=pthread_create,--wrap=pthread_join",
+                "-pthread",
+                "-lm",
+                "-o",
+                "app",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let result = Command::new(dir.0.join("app")).output().unwrap();
+    assert!(!result.status.success());
+    assert_eq!(
+        result.stderr,
+        b"joined\nvita: could not start Vita worker\n"
+    );
+}

@@ -2953,10 +2953,24 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.globals.threads = true;
                 self.globals.cell_arrays = true;
                 let worker = self.function_reference(*function);
-                let first = self.expression(&args[0])?;
-                let second = self.expression(&args[1])?;
+                if let [source] = args.as_slice() {
+                    let group = self.expression(source)?;
+                    let map = self.cell_pointer(&group);
+                    let result = self.value(format!(
+                        "call ptr @__vita_thread_array(ptr {worker}, ptr {map})"
+                    ));
+                    self.release_reference(&map, &source.ty);
+                    return Some(self.wrap_cell(&result));
+                }
+                let len = args.len();
+                let values = self.primitive_slot(format!("[{len} x i64]"));
+                for (i, arg) in args.iter().enumerate() {
+                    let value = self.expression(arg)?;
+                    let slot = self.value(format!("getelementptr i64, ptr {values}, i64 {i}"));
+                    self.line(format!("store i64 {value}, ptr {slot}"));
+                }
                 let result = self.value(format!(
-                    "call ptr @__vita_thread_pair(ptr {worker}, i64 {first}, i64 {second})"
+                    "call ptr @__vita_thread_group(ptr {worker}, ptr {values}, i64 {len})"
                 ));
                 self.wrap_cell(&result)
             }

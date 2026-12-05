@@ -31,20 +31,28 @@ impl fmt::Display for Certificate {
 /// Start with every eligible local and discard candidates that the rewrite
 /// cannot represent by value. Removing a candidate may expose further aliases.
 pub fn propose(program: &Program) -> Option<Certificate> {
-    let function = program.functions.get(program.entry)?;
-    if !function.parameters.is_empty()
-        || function.receiver
-        || !matches!(function.result, Type::Unit | Type::Scalar(_))
+    propose_for(program, program.entry)
+}
+
+fn propose_for(program: &Program, index: usize) -> Option<Certificate> {
+    let function = program.functions.get(index)?;
+    if function.receiver
+        || !matches!(
+            function.result,
+            Type::Unit | Type::Scalar(_) | Type::Cell(_)
+        )
     {
         return None;
     }
     let mut certificate = Certificate {
-        function: program.entry,
+        function: index,
         locals: function
             .locals
             .iter()
             .enumerate()
-            .filter_map(|(index, local)| eligible(local).then_some(index))
+            .filter_map(|(index, local)| {
+                (eligible(local) && !function.parameters.contains(&index)).then_some(index)
+            })
             .collect(),
     };
     while !certificate.locals.is_empty() {
@@ -72,31 +80,33 @@ pub fn verify(program: &Program, certificate: &Certificate) -> bool {
 
 pub fn optimize(program: &Program) -> (Program, Vec<Certificate>) {
     let mut result = program.clone();
-    if let Some(certificate) = propose(program)
-        && let Some(function) = verified_function(program, &certificate)
-    {
-        result.functions[certificate.function] = function;
-        (result, vec![certificate])
-    } else {
-        (result, Vec::new())
+    let mut certificates = Vec::new();
+    for index in 0..program.functions.len() {
+        if let Some(certificate) = propose_for(program, index)
+            && let Some(function) = verified_function(program, &certificate)
+        {
+            result.functions[index] = function;
+            certificates.push(certificate);
+        }
     }
+    (result, certificates)
 }
 
 fn verified_function(program: &Program, certificate: &Certificate) -> Option<Function> {
-    if certificate.function != program.entry
-        || certificate.locals.is_empty()
-        || !certificate.locals.windows(2).all(|pair| pair[0] < pair[1])
+    if certificate.locals.is_empty() || !certificate.locals.windows(2).all(|pair| pair[0] < pair[1])
     {
         return None;
     }
     let function = program.functions.get(certificate.function)?;
-    if !function.parameters.is_empty()
-        || function.receiver
-        || !matches!(function.result, Type::Unit | Type::Scalar(_))
-        || certificate
-            .locals
-            .iter()
-            .any(|&local| !function.locals.get(local).is_some_and(eligible))
+    if function.receiver
+        || !matches!(
+            function.result,
+            Type::Unit | Type::Scalar(_) | Type::Cell(_)
+        )
+        || certificate.locals.iter().any(|&local| {
+            function.parameters.contains(&local)
+                || !function.locals.get(local).is_some_and(eligible)
+        })
     {
         return None;
     }

@@ -9,7 +9,7 @@ target/release/vitac -O2 --experimental-auto-parallel benchmarks/auto-parallel/c
 /tmp/count-auto 100000000 32749
 ```
 
-The proof recognizes this shape in Checked IR after scalar promotion. The current promotion pass handles entry-function locals. Names, bounds, initial counts, comparison operators and arithmetic expressions can vary.
+The proof recognizes this shape in Checked IR after scalar promotion. The promotion pass handles eligible nonescaping locals and preserves parameter and return ABIs. Names, bounds, initial counts, comparison operators and arithmetic expressions can vary.
 
 ```vita
 * i < end {

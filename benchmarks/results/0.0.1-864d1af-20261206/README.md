@@ -13,4 +13,4 @@ Eight threads gave a **4.42×** speedup over one thread of the partitioned kerne
 
 The experimental benchmark explicitly partitions the range with a C pthread launcher and a native Vita sieve kernel. Each worker initializes its own small base-prime table, crossing positions and segment buffer. Automatic read-only array counts are a separate compiler feature. The small dense count inside this benchmark retains its sequential vectorizable lowering.
 
-[Source and reproduction](../../auto-parallel/sieve/README.md) · [Raw times in seconds](sieve-ranges.json)
+[Source and reproduction](https://github.com/phosphorus-lab/vita/tree/864d1af/benchmarks/auto-parallel/sieve) · [Raw times in seconds](sieve-ranges.json)

@@ -29,13 +29,6 @@ impl DenseArray {
 pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usize, DenseArray> {
     let mut arrays = BTreeMap::new();
     let mut initializers = BTreeMap::new();
-    // The language prevents calls back into the entry function. A callable
-    // function, including a worker, can be entered recursively.
-    let budget = if is_entry {
-        ENTRY_STACK_BUDGET
-    } else {
-        CALLABLE_STACK_BUDGET
-    };
     // Only a top-level literal initialization can introduce a candidate. Any
     // later whole-array assignment, even another literal, rejects the slot.
     for (ordinal, statement) in function.body.statements.iter().enumerate() {
@@ -64,7 +57,7 @@ pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usiz
         let ExpressionKind::CellArrayNew(elements) = &value.kind else {
             continue;
         };
-        if elements.is_empty() || elements.len() > budget {
+        if elements.is_empty() || elements.len() > ENTRY_STACK_BUDGET {
             continue;
         }
         let values = elements.iter().map(|element| literal(element, scalar));
@@ -85,6 +78,7 @@ pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usiz
         let mut audit = Audit {
             arrays,
             captures: Vec::new(),
+            leaf: function.locals.iter().all(|local| local.drop.is_none()),
         };
         for (ordinal, statement) in function.body.statements.iter().enumerate() {
             if let Statement::Initialize { local, .. } = statement
@@ -96,7 +90,13 @@ pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usiz
         }
         // Select in slot order. Use physical width after the write audit:
         // no later phase can enlarge the chosen representation.
-        let mut remaining = budget;
+        // A leaf cannot re-enter Vita, so the larger frame cannot accumulate
+        // through recursion. Keep the small budget for other callables.
+        let mut remaining = if is_entry || audit.leaf {
+            ENTRY_STACK_BUDGET
+        } else {
+            CALLABLE_STACK_BUDGET
+        };
         audit.arrays.retain(|_, array| {
             let bytes = array.values.len() * (array.storage_bits() as usize / 8);
             if bytes > remaining {
@@ -169,6 +169,7 @@ fn direct_local(array: &Expression) -> Option<usize> {
 struct Audit {
     arrays: BTreeMap<usize, DenseArray>,
     captures: Vec<usize>,
+    leaf: bool,
 }
 
 impl Audit {
@@ -343,6 +344,12 @@ impl Audit {
 
     fn expression(&mut self, expression: &Expression) {
         use ExpressionKind::*;
+        if matches!(
+            expression.kind,
+            Call { .. } | Parallel { .. } | CTextCall { .. } | CellMethodCall { .. }
+        ) {
+            self.leaf = false;
+        }
         match &expression.kind {
             Local(local)
             | Move(local)

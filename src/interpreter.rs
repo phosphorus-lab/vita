@@ -1297,9 +1297,21 @@ impl Interpreter<'_, '_> {
                 result
             }
             ExpressionKind::Parallel { function, args } => {
-                let first = self.expression(&args[0], locals)?.integer();
-                let second = self.expression(&args[1], locals)?.integer();
-                self.parallel(*function, first, second, span)?
+                let mut inputs = Vec::with_capacity(args.len());
+                for arg in args {
+                    match self.expression(arg, locals)? {
+                        Value::CellMap(map, _) => {
+                            for item in map.borrow().iter() {
+                                let Value::Cell(cell, _) = item else {
+                                    unreachable!("checked i64 array")
+                                };
+                                inputs.push(cell.borrow().integer());
+                            }
+                        }
+                        scalar => inputs.push(scalar.integer()),
+                    }
+                }
+                self.parallel(*function, inputs, span)?
             }
             ExpressionKind::Call {
                 function,

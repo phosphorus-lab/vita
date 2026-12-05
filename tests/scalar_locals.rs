@@ -150,3 +150,34 @@ fn forged_mixed_certificates_cannot_promote_cells_aliased_by_arrays() {
     assert_program(&program, "10\n10\n3\n");
     assert_program(&optimized, "10\n10\n3\n");
 }
+
+#[test]
+fn callable_promotion_preserves_parameter_identity_and_returned_cells() {
+    let original = redesign::check(
+        r#"
+        fn hold(x: i32) -> i32 {
+            $count: usize = 0;
+            * count < 3 { count += 1; }
+            &x += 1;
+            x
+        }
+        $a = 6;
+        $out = hold(&a);
+        &out += 2;
+        print(a); print(out);
+    "#,
+    )
+    .unwrap();
+    let (optimized, proofs) = scalar_locals::optimize(&original);
+    let cert = proofs
+        .iter()
+        .find(|c| c.function != original.entry)
+        .unwrap();
+    let p = original.functions[cert.function].parameters[0];
+    let mut forged = cert.clone();
+    forged.locals.push(p);
+    forged.locals.sort_unstable();
+    assert!(!scalar_locals::verify(&original, &forged));
+    assert_program(&original, "9\n9\n");
+    assert_program(&optimized, "9\n9\n");
+}
