@@ -1,0 +1,90 @@
+#stdlib::{io, process};
+
+fn main() {
+    $limit = usize::parse(process::arg(1)).unwrap();
+    ? limit == 0 || limit > 100000000 { process::exit(1); }
+    ? limit == 1 { io::writeln(0); return; }
+    $root: usize = 0;
+    * (root + 1) * (root + 1) <= limit { root += 1; }
+    $base: i32[] = [0 /* sieve-wheel base */];
+    $primes: usize[] = [0 /* sieve-wheel primes */];
+    $next: usize[] = [0 /* sieve-wheel next */];
+    $prime_count: usize = 0;
+    // The gaps are measured in odd positions, so a gap of 3 advances by 6.
+    $residues: usize[] = [1, 7, 11, 13, 17, 19, 23, 29];
+    $gaps: usize[] = [3, 2, 1, 2, 1, 2, 3, 1];
+    $p: usize = 3;
+    * p <= root {
+        ? base[(p - 3) / 2] == 0 {
+            ? p > 11 {
+                $phase: usize = 0;
+                * residues[phase] != p % 30 { phase += 1; }
+                primes[prime_count] = p + 0;
+                // Store the next odd index and cofactor phase in the same word.
+                next[prime_count] = ((p * p - 3) / 2) * 8 + phase;
+                prime_count += 1;
+            }
+            $multiple = p * p;
+            * multiple <= root {
+                base[(multiple - 3) / 2] = 1;
+                multiple += 2 * p;
+            }
+        }
+        p += 2;
+    }
+    // Reuse the base sieve as a mask for multiples of 3, 5, 7 and 11.
+    $i: usize = 0;
+    * i < 1155 {
+        $odd = 2 * i + 3;
+        $flag = 0;
+        ? odd % 3 == 0 || odd % 5 == 0 || odd % 7 == 0 || odd % 11 == 0 { flag = 1; }
+        base[i] = flag + 0;
+        i += 1;
+    }
+    $odds = (limit - 1) / 2;
+    $count: usize = 1;
+    $low: usize = 0;
+    $active: usize = 0;
+    // The mask also excludes the small primes themselves.
+    $small: usize = 3;
+    * small <= 11 && small <= limit {
+        ? small != 9 { count += 1; }
+        small += 2;
+    }
+    $flags: i32[] = [0 /* sieve-wheel flags */];
+    * low < odds {
+        $length = (odds - low).min(5775);
+        $high = low + length;
+        * active < prime_count && next[active] / 8 < high { active += 1; }
+        i = 0;
+        * i < length {
+            $chunk = (length - i).min(1155);
+            $j: usize = 0;
+            * j < chunk {
+                flags[i + j] = base[j] + 0;
+                j += 1;
+            }
+            i += chunk;
+        }
+        p = 0;
+        * p < active {
+            i = next[p] / 8 - low;
+            $phase = next[p] % 8;
+            $prime = primes[p] + 0;
+            * i < length {
+                flags[i] = 1;
+                i += prime * gaps[phase];
+                phase = (phase + 1) % 8;
+            }
+            next[p] = (low + i) * 8 + phase;
+            p += 1;
+        }
+        i = 0;
+        * i < length {
+            ? flags[i] == 0 { count += 1; }
+            i += 1;
+        }
+        low = high;
+    }
+    io::writeln(count);
+}

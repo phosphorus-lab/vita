@@ -23,7 +23,7 @@ SIZES = {"string": 12_000_000, "alias": 4_000_000, "fib": 38, "tree": 19,
 SMALL = {"string": 1000, "alias": 1000, "fib": 12, "tree": 6,
          "mandelbrot": 16, "sieve": 100, "matmul": 8, "quicksort": 32}
 # Schedule the numerator and denominator together when the PMU multiplexes counters.
-EXTRA = {"sieve-odd": 100_000_000}
+EXTRA = {"sieve-odd": 100_000_000, "sieve-wheel": 100_000_000}
 EVENTS = "{cycles:u,instructions:u},{cache-references:u,cache-misses:u},{branches:u,branch-misses:u},page-faults"
 C_FLAGS = ["-std=c11", "-O2", "-ffp-contract=off"]
 RUST_FLAGS = ["--edition=2021", "-C", "opt-level=2", "-C", "overflow-checks=yes"]
@@ -41,13 +41,25 @@ def compile_case(work, case, n, args):
     src = HERE / case
     work.mkdir()
     vita_source = src / "main.vita"
-    if case in ("matmul", "sieve", "sieve-odd", "quicksort"):
+    c_source = src / "main.c"
+    rust_source = src / "main.rs"
+    if case == "sieve-odd" and args.odd_segment != 6144:
+        # Keep the checked-in comparators independently runnable at their default.
+        # Change the same array dimension and loop bound in all three programs.
+        for original in (c_source, rust_source):
+            code = original.read_text()
+            if code.count("6144") != 1:
+                raise ValueError(f"expected one segment constant in {original}")
+            (work / original.name).write_text(code.replace("6144", str(args.odd_segment)))
+        c_source = work / c_source.name
+        rust_source = work / rust_source.name
+    if case in ("matmul", "sieve", "sieve-odd", "sieve-wheel", "quicksort"):
         from materialize import materialize
         vita_source = work / "main.vita"
-        vita_source.write_text(materialize(case, n, (src / "main.vita").read_text()))
+        vita_source.write_text(materialize(case, n, (src / "main.vita").read_text(), odd_segment=args.odd_segment))
     binaries = {lang: work / lang for lang in ("c", "rust", "vita")}
-    commands = [[args.cc, *C_FLAGS, src / "main.c", "-lm", "-o", binaries["c"]],
-                [args.rustc, *RUST_FLAGS, src / "main.rs", "-o", binaries["rust"]],
+    commands = [[args.cc, *C_FLAGS, c_source, "-lm", "-o", binaries["c"]],
+                [args.rustc, *RUST_FLAGS, rust_source, "-o", binaries["rust"]],
                 [args.vitac, "-O2", vita_source, "-o", binaries["vita"]]]
     for command in commands:
         subprocess.run(command, check=True)
@@ -138,6 +150,8 @@ def markdown(report):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--case", action="append", metavar="NAME[=SIZE]", help=", ".join([*SIZES, *EXTRA]))
+    p.add_argument("--odd-segment", type=int, default=6144, metavar="ELEMENTS",
+                   help="segment capacity in all three sieve-odd implementations (default 6144)")
     p.add_argument("--verify-only", action="store_true", help="compile and compare checksums at small sizes by default")
     p.add_argument("--output", type=Path, help="new directory for versioned results (required for timing)")
     p.add_argument("--vitac", default=str(ROOT / "target/release/vitac"))
@@ -150,6 +164,8 @@ def main():
     p.add_argument("--perf-runs", type=int, default=10)
     p.add_argument("--cpu", type=int, help="pin runner and child processes to this logical CPU")
     args = p.parse_args()
+    if not 1 <= args.odd_segment <= 65536:
+        p.error("odd segment must contain 1 to 65536 elements")
     if args.runs < 2 or args.warmup < 0 or args.perf_runs < 0:
         p.error("need at least two runs and nonnegative warmup/perf counts")
     if args.verify_only and args.output:
@@ -161,9 +177,11 @@ def main():
         case, sep, raw = spec.partition("=")
         if case not in (SIZES | EXTRA) or case in sizes or (sep and not raw.isdecimal()):
             p.error(f"invalid or duplicate workload: {spec}")
-        sizes[case] = int(raw) if raw else ((SMALL | {"sieve-odd": 1000}) if args.verify_only else (SIZES | EXTRA))[case]
+        sizes[case] = int(raw) if raw else ((SMALL | {key: 1000 for key in EXTRA}) if args.verify_only else (SIZES | EXTRA))[case]
         if sizes[case] < 1:
             p.error("size must be positive")
+    if args.odd_segment != 6144 and "sieve-odd" not in sizes:
+        p.error("--odd-segment requires --case sieve-odd")
     os.environ["LC_ALL"] = "C"
     if args.cpu is not None:
         os.sched_setaffinity(0, {args.cpu})
@@ -208,6 +226,8 @@ def main():
                 "sources_sha256": {p.name: digest(p) for p in sorted((HERE / case).glob("main.*"))},
                 "languages": {},
             }
+            if case == "sieve-odd":
+                report["cases"][case]["segment_elements"] = args.odd_segment
         if args.verify_only:
             return
         args.output.mkdir(parents=True, exist_ok=False)
