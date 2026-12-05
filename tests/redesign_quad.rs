@@ -17,3 +17,11 @@ fn quad_infinity_and_unordered_comparisons_agree() {
     );
     assert_error("$x: f128 = 1.0e99999f128; x");
 }
+
+#[test]
+fn quad_comparison_orders_negative_values_and_equates_signed_zero() {
+    assert_output(
+        "print(-2.0f128 < -1.0f128); print(-1.0f128 < 0.0f128); print(-0.0f128 == 0.0f128); print(-0.0f128 < 1.0f128); print(-0.0f128 < 0.0f128);",
+        "true\ntrue\ntrue\ntrue\nfalse\n",
+    );
+}
