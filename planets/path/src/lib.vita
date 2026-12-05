@@ -1,0 +1,110 @@
+#stdlib::process;
+#stdlib::string;
+
+struct LastComponent {
+    from: usize,
+    to: usize,
+    parent_end: usize,
+}
+
+fn last_component(path: str) -> LastComponent {
+    $length = path.byte_len();
+    $last: LastComponent = .{ from = 0, to = 0, parent_end = 0 };
+    $start: usize = 0;
+    * start < length {
+        $end = string::find_ascii(path, start, "/");
+        ? end > start {
+            last = .{ from = start, to = end, parent_end = last.to };
+        }
+        ? end == length { break; }
+        start = end + 1;
+    }
+    last
+}
+
+@fn parent(path: str) -> str {
+    $last = last_component(path);
+    ? last.parent_end > 0 { return string::slice(path, 0, last.parent_end); }
+    ? string::starts(path, "/") { return "/"; }
+    "."
+}
+
+@fn basename(path: str) -> str {
+    $last = last_component(path);
+    ? last.to > last.from { return string::slice(path, last.from, last.to); }
+    ? string::starts(path, "/") { return "/"; }
+    "."
+}
+
+// Both inputs are canonical absolute paths.
+@fn relative(base: str, path: str) -> str {
+    ? !string::starts(base, "/") || !string::starts(path, "/") || base.contains("\0") || path.contains("\0") {
+        process::error("relative path computation requires two absolute paths");
+        process::exit(1);
+    }
+
+    $base_length = base.byte_len();
+    $path_length = path.byte_len();
+    $start: usize = 1;
+    * start < base_length && start < path_length {
+        $base_end = string::find_ascii(base, start, "/");
+        $path_end = string::find_ascii(path, start, "/");
+        ? string::slice(base, start, base_end) != string::slice(path, start, path_end) { break; }
+        ? base_end == base_length && path_end == path_length { return "."; }
+        start = base_end + 1;
+    }
+
+    $result = "";
+    $next = start;
+    * next < base_length {
+        ? result == "" { result = ".."; } ! { result = str::format("{result}/.."); }
+        $end = string::find_ascii(base, next, "/");
+        ? end == base_length { break; }
+        next = end + 1;
+    }
+    ? start < path_length {
+        $tail = string::slice(path, start, path_length);
+        ? result == "" { return tail; }
+        return str::format("{result}/{tail}");
+    }
+    ? result == "" { return "."; }
+    result
+}
+
+@fn is_absolute(path: str) -> bool { string::starts(path, "/") }
+
+// Join two Linux paths without consulting the filesystem.
+@fn join(base: str, tail: str) -> str {
+    ? base == "" || is_absolute(tail) { return tail; }
+    ? tail == "" { return base; }
+    ? string::ends(base, "/") { return str::format("{base}{tail}"); }
+    str::format("{base}/{tail}")
+}
+
+fn extension_start(name: str) -> usize {
+    $length = name.byte_len();
+    ? name == ".." { return length; }
+    $last = length;
+    $offset: usize = 1;
+    * offset < length {
+        $dot = string::find_ascii(name, offset, ".");
+        ? dot == length { break; }
+        last = dot;
+        offset = dot + 1;
+    }
+    last
+}
+
+// The final extension of the last path component, without its dot.
+@fn extension(path: str) -> str {
+    $name = basename(path);
+    $dot = extension_start(name);
+    ? dot == name.byte_len() { return ""; }
+    string::slice(name, dot + 1, name.byte_len())
+}
+
+// The last path component without its final extension.
+@fn stem(path: str) -> str {
+    $name = basename(path);
+    string::slice(name, 0, extension_start(name))
+}

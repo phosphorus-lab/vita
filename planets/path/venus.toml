@@ -1,0 +1,11 @@
+[project]
+namespace = "stdlib"
+name = "path"
+version = "0.0.1"
+
+[lib]
+source_dir = "src"
+
+[dependencies]
+process = { workspace = true }
+string = { workspace = true }
