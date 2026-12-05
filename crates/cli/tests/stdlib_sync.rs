@@ -53,6 +53,17 @@ fn assert_modes(source: &str, expected: &str) {
 }
 
 #[test]
+fn worker_and_synchronization_abis_are_private_to_the_runtime() {
+    for source in [
+        "#runtime::sync_abi; sync_abi::dispatch(0, 0, 0, 0, 0, 0, 0, 0);",
+        "#runtime::thread_abi; thread_abi::online_processors();",
+    ] {
+        let result = vita::redesign::check(source);
+        assert!(result.unwrap_err().to_string().contains("private runtime"));
+    }
+}
+
+#[test]
 fn synchronized_values_and_channels_preserve_values_and_validate_handles() {
     assert_modes(
         r#"
@@ -93,8 +104,16 @@ fn synchronized_values_and_channels_preserve_values_and_validate_handles() {
         report(sync::mutex_add(mutex, 3));
         report(sync::mutex_swap(mutex, 9));
         report(sync::mutex_get(mutex));
+        report(sync::mutex_set(mutex, -9223372036854775808));
+        report(sync::mutex_add(mutex, -1));
+        report(sync::mutex_get(mutex));
+        report(sync::mutex_add(mutex, 9223372036854775807));
+        report(sync::mutex_add(mutex, 1));
+        report(sync::atomic_store(atomic, 0));
+        report(sync::atomic_add(atomic, -9223372036854775808));
 
         report(sync::channel(0));
+        report(sync::channel(2305843009213693952));
         $channel = handle(sync::channel(2));
         report(sync::try_receive(channel));
         report(sync::send(channel, 100));
@@ -118,7 +137,9 @@ fn synchronized_values_and_channels_preserve_values_and_validate_handles() {
         concat!(
             "9223372036854775807\nsynchronized integer overflow\n9223372036854775807\n",
             "false\ntrue\n-5\n3\n13\nwrong synchronization handle kind\n",
-            "-5\n2\n5\n5\n9\ninvalid channel capacity\n",
+            "-5\n2\n5\n5\n9\n-9223372036854775808\nsynchronized integer overflow\n",
+            "-9223372036854775808\n-1\n0\n0\n-9223372036854775808\n",
+            "invalid channel capacity\ninvalid channel capacity\n",
             "channel empty\n0\n0\nchannel full\n100\n0\n101\n102\nchannel empty\n",
             "0\ninvalid synchronization handle\ninvalid synchronization handle\ntrue\n0\n0\n0\n",
         ),
@@ -215,14 +236,54 @@ fn worker_pairs_share_atomic_mutex_and_channel_handles() {
 }
 
 #[test]
+fn closing_a_channel_can_race_with_a_receive() {
+    assert_modes(
+        r#"
+        #stdlib::{sync, thread};
+
+        fn value(result: Result<i64, str>) -> i64 {
+            result => {
+                Result::Ok(n) => n,
+                Result::Err(_) => -1i64,
+            }
+        }
+
+        fn worker(argument: i64) -> i64 {
+            $handle = argument / 2;
+            ? argument % 2 == 0 { return value(sync::close(handle)); }
+            $received = sync::try_receive(handle);
+            received => {
+                Result::Ok(n) => n,
+                Result::Err(error) => error == "invalid synchronization handle" ? { -1 } ! { -2 },
+            }
+        }
+
+        $count: i64 = 0;
+        * count < 32 {
+            $queue = value(sync::channel(1));
+            ? value(sync::send(queue, 7)) != 0 { break; }
+            $input = queue * 2;
+            $output = thread::parallel(worker, input, input + 1);
+            ? output[0] != 0 || (output[1] != -1 && output[1] != 7) { break; }
+            ? value(sync::send(queue, 9)) != -1 { break; }
+            count += 1;
+        }
+        print(count);
+        "#,
+        "32\n",
+    );
+}
+
+#[test]
 fn worker_inputs_are_snapshots_and_unsafe_effects_are_rejected() {
     assert_modes(
         r#"#stdlib::thread;
         fn change(n: i64) -> i64 { &n += 1; n }
+        print(thread::available() > 0);
         $n: i64 = 7;
         $v = thread::parallel(change, n, 10);
         print(n); print(v[0]); print(v[1]);"#,
-        "7\n8\n11\n",
+        "true\n7\n8\n11\n",
     );
     for (program, message) in [
         (

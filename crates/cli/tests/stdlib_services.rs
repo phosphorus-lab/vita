@@ -1,4 +1,6 @@
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::process::{Command, Output};
 
 #[path = "../../../tests/redesign_support/mod.rs"]
@@ -39,6 +41,20 @@ fn hosted_services_agree_in_all_modes() {
         require(env::unset("VITA_SERVICE_TEST"));
         require(!env::has("VITA_SERVICE_TEST"));
         require(!env::set("INVALID=KEY", "value"));
+        require(!env::has(""));
+        require(!env::unset("a\0b"));
+        require(!env::set("VITA_SERVICE_TEST", "value\0suffix"));
+        require(env::set("VITA_SERVICE_TEST", "é世🦀"));
+        require(text(env::get("VITA_SERVICE_TEST")) == "é世🦀");
+        env::get("a=b") => {
+            Result::Ok(_) => process::exit(9),
+            Result::Err(reason) => require(reason == "invalid environment variable name"),
+        };
+        require(env::has("VITA_SERVICE_INVALID_UTF8"));
+        env::get("VITA_SERVICE_INVALID_UTF8") => {
+            Result::Ok(_) => process::exit(10),
+            Result::Err(reason) => require(reason == "environment value is not valid UTF-8"),
+        };
 
         require(time::now_ns() > 0);
         require(text(time::utc(0)) == "1970-01-01T00:00:00Z");
@@ -51,9 +67,14 @@ fn hosted_services_agree_in_all_modes() {
         require(random::next(1) == 48271);
         require(random::next(random::next(1)) == 182605794);
         require(text(random::secure_hex(16)).byte_len() == 32);
+        require(text(random::secure_hex(65536)).byte_len() == 131072);
         require(text(random::secure_hex(0)) == "");
-        random::secure(16) => {
-            Result::Ok(data) => require(bytes::to_hex(data).byte_len() == 32),
+        random::secure_hex(1048577) => {
+            Result::Ok(_) => process::exit(11),
+            Result::Err(reason) => require(reason == "random byte count is out of range"),
+        };
+        random::secure(65536) => {
+            Result::Ok(data) => require(bytes::len(data) == 65536),
             Result::Err(_) => process::exit(5),
         };
 
@@ -63,7 +84,15 @@ fn hosted_services_agree_in_all_modes() {
         $listener = number(net::tcp_listen("127.0.0.1", 0));
         $client = number(net::tcp_connect("127.0.0.1", number(net::local_port(listener))));
         $server = number(net::tcp_accept(listener));
-        require(number(net::tcp_send_hex(client, "00ffabcd")) == 4);
+        net::tcp_send_hex(0, "zzz") => {
+            Result::Ok(_) => process::exit(12),
+            Result::Err(reason) => require(reason == "invalid TCP stream handle"),
+        };
+        net::tcp_send_hex(client, "zz") => {
+            Result::Ok(_) => process::exit(13),
+            Result::Err(reason) => require(reason == "invalid or oversized hex payload"),
+        };
+        require(number(net::tcp_send_hex(client, "00FFaBcD")) == 4);
         $received = text(net::tcp_recv_hex(server, 4));
         * received.byte_len() < 8 {
             $remaining = 8usize - received.byte_len();
@@ -92,12 +121,23 @@ fn hosted_services_agree_in_all_modes() {
         net::udp_recv_hex(udp, 2) => { Result::Ok(_) => process::exit(8), Result::Err(_) => {} };
         require(number(net::udp_send_hex(sender, "127.0.0.1", port, "")) == 0);
         require(text(net::udp_recv_hex(udp, 1)) == "");
+
+        // A 48 KiB datagram exercises both hex directions under the default fuel.
+        $large_payload = "00ff80";
+        $doublings: i32 = 0;
+        * doublings < 14 {
+            large_payload = str::format("{large_payload}{large_payload}");
+            doublings += 1;
+        }
+        require(number(net::udp_send_hex(sender, "127.0.0.1", port, large_payload)) == 49152);
+        require(text(net::udp_recv_hex(udp, 49152)) == large_payload);
         require(net::close(sender));
         require(net::close(udp));
         "#,
     )
     .unwrap();
     let vitac = env!("CARGO_BIN_EXE_vitac");
+    let invalid_utf8 = OsString::from_vec(vec![0xff]);
     for optimization in ["-O0", "-O2"] {
         let binary = work.0.join("program");
         assert_success(
@@ -112,6 +152,7 @@ fn hosted_services_agree_in_all_modes() {
         assert_success(
             Command::new(binary)
                 .env_remove("VITA_SERVICE_TEST")
+                .env("VITA_SERVICE_INVALID_UTF8", &invalid_utf8)
                 .output()
                 .unwrap(),
         );
@@ -131,6 +172,7 @@ fn hosted_services_agree_in_all_modes() {
     assert_success(
         Command::new(split_binary)
             .env_remove("VITA_SERVICE_TEST")
+            .env("VITA_SERVICE_INVALID_UTF8", &invalid_utf8)
             .output()
             .unwrap(),
     );
@@ -139,6 +181,7 @@ fn hosted_services_agree_in_all_modes() {
             .arg("run")
             .arg(&program)
             .env_remove("VITA_SERVICE_TEST")
+            .env("VITA_SERVICE_INVALID_UTF8", &invalid_utf8)
             .output()
             .unwrap(),
     );
