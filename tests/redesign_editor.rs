@@ -284,3 +284,17 @@ fn editor_uses_the_open_planets_checkout_for_private_and_sibling_imports() {
             .contains("storage")
     );
 }
+
+#[test]
+fn private_octets_cannot_escape_as_the_program_result() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("planets/bytes/src/lib.vita");
+    let analysis =
+        analyze_redesign_buffer(&path, "#stdlib::octets; octets::zero(1)", &HashMap::new());
+    assert!(
+        analysis
+            .diagnostic
+            .unwrap()
+            .message
+            .contains("main cannot return private binary storage")
+    );
+}

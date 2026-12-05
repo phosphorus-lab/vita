@@ -1,28 +1,50 @@
-// bytes::to_hex supplies two lowercase ASCII digits per byte.
-fn nibble(hex: str, at: usize) -> usize {
-    $n = hex.byte_at(at);
-    n <= 57 ? { n - 48 }! { n - 97 + 10 }
+#stdlib::bytes;
+
+fn byte(data, at: usize) -> u64 {
+    bytes::read_u8(data, at) => { Result::Ok(value) => value, Result::Err(_) => 0u64 }
 }
 
-fn byte(hex: str, at: usize) -> usize {
-    nibble(hex, at) * 16 + nibble(hex, at + 1)
-}
-
-fn letter(index: usize) -> char {
+fn letter(index: u64) -> char {
     $alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    char::from_ascii(alphabet.byte_at(index))
+    // Vita's text indices use usize, while buffer reads return u64.
+    $offset = usize::parse(str::format("{index}")) => {
+        Result::Ok(value) => value,
+        Result::Err(_) => 0usize,
+    };
+    char::from_ascii(alphabet.byte_at(offset))
 }
 
-fn encode_group(hex: str, at: usize) -> str {
-    $remaining = hex.byte_len() - at;
-    $a = byte(hex, at);
-    $b = remaining >= 4 ? { byte(hex, at + 2) }! { 0usize };
-    $c = remaining >= 6 ? { byte(hex, at + 4) }! { 0usize };
+fn encode_group(data, at: usize, remaining: usize) -> str {
+    $a = byte(data, at);
+    $b = remaining >= 2 ? { byte(data, at + 1) }! { 0u64 };
+    $c = remaining >= 3 ? { byte(data, at + 2) }! { 0u64 };
     $one = letter(a / 4);
     $two = letter((a % 4) * 16 + b / 16);
-    $three = remaining >= 4 ? { letter((b % 16) * 4 + c / 64) }! { '=' };
-    $four = remaining >= 6 ? { letter(c % 64) }! { '=' };
+    $three = remaining >= 2 ? { letter((b % 16) * 4 + c / 64) }! { '=' };
+    $four = remaining >= 3 ? { letter(c % 64) }! { '=' };
     str::format("{one}{two}{three}{four}")
+}
+
+fn encode_groups(data, length: usize, begin: usize, end: usize) -> str {
+    ? end - begin > 16 {
+        $mid = begin + (end - begin) / 2;
+        $left = encode_groups(data, length, begin, mid);
+        $right = encode_groups(data, length, mid, end);
+        return str::format("{left}{right}");
+    }
+    $output = "";
+    * begin < end {
+        $at = begin * 3;
+        $piece = encode_group(data, at, length - at);
+        output = str::format("{output}{piece}");
+        begin += 1;
+    }
+    output
+}
+
+@fn encode(data) -> str {
+    $length = bytes::len(data);
+    encode_groups(data, length, 0, (length + 2) / 3)
 }
 
 fn sextet(n: usize) -> usize {
@@ -34,59 +56,68 @@ fn sextet(n: usize) -> usize {
     64
 }
 
-fn hex_byte(n: usize) -> str {
-    $alphabet = "0123456789abcdef";
-    $high = n / 16;
-    $low = n % 16;
-    $a = char::from_ascii(alphabet.byte_at(high));
-    $b = char::from_ascii(alphabet.byte_at(low));
-    str::format("{a}{b}")
+fn append_byte(data, byte: usize) {
+    $value = u64::parse(str::format("{byte}")) => {
+        Result::Ok(value) => value,
+        Result::Err(_) => 0u64,
+    };
+    bytes::from_byte(value) => {
+        Result::Ok(piece) => bytes::concat(data, piece),
+        Result::Err(_) => data,
+    }
 }
 
-// "-" cannot occur in decoded hex. Reject misplaced padding and nonzero pad bits.
-fn decode_group(text: str, at: usize) -> str {
+// Padding is permitted only in the final group, with all unused bits zero.
+fn decode_group(data, text: str, at: usize) {
     $a = sextet(text.byte_at(at));
     $b = sextet(text.byte_at(at + 1));
-    ? a == 64 || b == 64 { return "-"; }
+    ? a == 64 || b == 64 { return bytes::error("invalid base64"); }
     $third = text.byte_at(at + 2);
     $fourth = text.byte_at(at + 3);
     $last = at + 4 == text.byte_len();
-    $one = hex_byte(a * 4 + b / 16);
+    $one = append_byte(data, a * 4 + b / 16);
     ? third == 61 {
-        return last && fourth == 61 && b % 16 == 0 ? { one }! { "-" };
+        ? last && fourth == 61 && b % 16 == 0 { return Result::Ok(one); }
+        return bytes::error("invalid base64");
     }
     $c = sextet(third);
-    ? c == 64 { return "-"; }
-    $two = hex_byte((b % 16) * 16 + c / 4);
+    ? c == 64 { return bytes::error("invalid base64"); }
+    $two = append_byte(one, (b % 16) * 16 + c / 4);
     ? fourth == 61 {
-        return last && c % 4 == 0 ? { str::format("{one}{two}") }! { "-" };
+        ? last && c % 4 == 0 { return Result::Ok(two); }
+        return bytes::error("invalid base64");
     }
     $d = sextet(fourth);
-    ? d == 64 { return "-"; }
-    $three = hex_byte((c % 4) * 64 + d);
-    str::format("{one}{two}{three}")
+    ? d == 64 { return bytes::error("invalid base64"); }
+    Result::Ok(append_byte(two, (c % 4) * 64 + d))
 }
 
-// Join bounded chunks in a balanced tree rather than copying the entire prefix per group.
-fn groups(input: str, begin: usize, end: usize, decoding: bool) -> str {
+// Only bounded chunks copy their prefixes. Larger chunks join in a balanced tree.
+fn decode_groups(text: str, begin: usize, end: usize) {
     ? end - begin > 16 {
         $mid = begin + (end - begin) / 2;
-        $left = groups(input, begin, mid, decoding);
-        ? left == "-" { return "-"; }
-        $right = groups(input, mid, end, decoding);
-        ? right == "-" { return "-"; }
-        return str::format("{left}{right}");
+        $left = decode_groups(text, begin, mid) => {
+            Result::Ok(value) => value,
+            Result::Err(reason) => { return bytes::error(reason); },
+        };
+        $right = decode_groups(text, mid, end) => {
+            Result::Ok(value) => value,
+            Result::Err(reason) => { return bytes::error(reason); },
+        };
+        return Result::Ok(bytes::concat(left, right));
     }
-    $output = "";
-    $i = begin;
-    * i < end {
-        $piece = decoding ? { decode_group(input, i * 4) }! { encode_group(input, i * 6) };
-        ? piece == "-" { return "-"; }
-        output = str::format("{output}{piece}");
-        i += 1;
+    $output = bytes::empty();
+    * begin < end {
+        output = decode_group(output, text, begin * 4) => {
+            Result::Ok(value) => value,
+            Result::Err(reason) => { return bytes::error(reason); },
+        };
+        begin += 1;
     }
-    output
+    Result::Ok(output)
 }
 
-@fn encode(hex: str) -> str { groups(hex, 0, (hex.byte_len() + 5) / 6, false) }
-@fn decode(text: str) -> str { groups(text, 0, text.byte_len() / 4, true) }
+@fn decode(text: str) {
+    ? text.byte_len() % 4 != 0 { return bytes::error("invalid base64"); }
+    decode_groups(text, 0, text.byte_len() / 4)
+}

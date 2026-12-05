@@ -1,0 +1,112 @@
+// An owned descriptor shares the text storage header. The contents may be
+// arbitrary bytes and only cross into strings after UTF-8 validation.
+fn buffer(size: usize) -> usize {
+    $header = octets_allocate(size);
+    store_word(header, 1);
+    header + 8
+}
+
+fn copy(source: usize, length: usize) -> i128 {
+    ? length == 0 { return 0; }
+    $output = buffer(length);
+    copy_bytes(output, source, length);
+    make_text(output, length)
+}
+
+fn zero(length: usize) -> i128 {
+    ? length == 0 { return 0; }
+    $output = buffer(length);
+    octets_zero_fill(output, length);
+    make_text(output, length)
+}
+
+fn nibble(byte: usize) -> usize {
+    ? byte >= 48 && byte <= 57 { return byte - 48; }
+    ? byte >= 65 && byte <= 70 { return byte - 55; }
+    ? byte >= 97 && byte <= 102 { return byte - 87; }
+    16
+}
+
+fn from_hex(source: usize, length: usize) -> i128 {
+    ? length == 0 || length % 2 != 0 { return 0; }
+    $size = length / 2;
+    $output = buffer(size);
+    $result = make_text(output, size);
+    $index: usize = 0;
+    * index < size {
+        $first = nibble(octets_load(source + index * 2));
+        $second = nibble(octets_load(source + index * 2 + 1));
+        ? first == 16 || second == 16 {
+            octets_release(result);
+            return 0;
+        }
+        octets_store(output + index, first * 16 + second);
+        index = index + 1;
+    }
+    result
+}
+
+fn digit(value: usize) -> usize {
+    ? value < 10 { return value + 48; }
+    value + 87
+}
+
+fn to_hex(source: usize, length: usize) -> i128 {
+    ? length == 0 { return 0; }
+    $size = length * 2;
+    $output = buffer(size);
+    $index: usize = 0;
+    * index < length {
+        $byte = octets_load(source + index);
+        octets_store(output + index * 2, digit(byte / 16));
+        octets_store(output + index * 2 + 1, digit(byte % 16));
+        index = index + 1;
+    }
+    make_text(output, size)
+}
+
+// Read most-significant byte first and write least-significant byte first.
+fn read(source: usize, length: usize, offset: usize, width: usize, little: bool) -> usize {
+    ? width == 0 || width > 8 || offset > length || width > length - offset { return 0; }
+    $value: usize = 0;
+    $index: usize = 0;
+    * index < width {
+        $byte_index = index;
+        ? little { byte_index = width - 1 - index; }
+        $byte = octets_load(source + offset + byte_index);
+        value = value * 256 + byte;
+        index = index + 1;
+    }
+    value
+}
+
+fn write(source: usize, length: usize, offset: usize, width: usize, value: usize, little: bool) -> i128 {
+    ? width == 0 || width > 8 || offset > length || width > length - offset { return 0; }
+    $output = buffer(length);
+    copy_bytes(output, source, length);
+    $remaining = value;
+    $index: usize = 0;
+    * index < width {
+        $byte_index = index;
+        ? !little { byte_index = width - 1 - index; }
+        octets_store(output + offset + byte_index, remaining % 256);
+        remaining = remaining / 256;
+        index = index + 1;
+    }
+    make_text(output, length)
+}
+
+fn slice(source: usize, length: usize, from: usize, to: usize) -> i128 {
+    ? from >= to || to > length { return 0; }
+    copy(source + from, to - from)
+}
+
+fn concat(left: usize, left_size: usize, right: usize, right_size: usize) -> i128 {
+    ? left_size == 0 { return copy(right, right_size); }
+    ? right_size == 0 { return copy(left, left_size); }
+    $size = left_size + right_size;
+    $output = buffer(size);
+    copy_bytes(output, left, left_size);
+    copy_bytes(output + left_size, right, right_size);
+    make_text(output, size)
+}

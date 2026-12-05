@@ -8,6 +8,7 @@ mod host;
 mod host_services;
 pub mod network;
 pub use host_services::host_services_object_ir;
+mod octets;
 mod primitives;
 mod scalars;
 mod sync;
@@ -312,7 +313,7 @@ fn emit_module(
     if globals.read_input || globals.primitive_parse {
         output.push_str(include_str!("scalar_result.ll"));
     }
-    if globals.read_input || !globals.c_text_symbols.is_empty() {
+    if globals.octet_runtime || globals.read_input || !globals.c_text_symbols.is_empty() {
         output.push_str(include_str!("utf8.ll"));
     }
     if globals.read_input {
@@ -333,6 +334,9 @@ fn emit_module(
     }
     if globals.primitive_runtime {
         primitives::emit_runtime(&mut output);
+    }
+    if globals.octet_runtime {
+        octets::emit_runtime(&mut output);
     }
     primitives::emit_sqrt_declarations(&mut output, globals.primitive_sqrt);
     if globals.text_scalar {
@@ -464,7 +468,7 @@ fn may_replace_map(expression: &Expression) -> bool {
 
 fn contains_text(ty: &Type) -> bool {
     match ty {
-        Type::Scalar(Scalar::Str) | Type::Cell(Scalar::Str) => true,
+        Type::Scalar(scalar) | Type::Cell(scalar) => scalar.managed_bytes(),
         Type::CellNominal(_) => true,
         Type::CellArray(element, _) => contains_text(element),
         Type::CellRecord { fields, .. } => fields.iter().any(|(_, ty)| contains_text(ty)),
@@ -473,13 +477,17 @@ fn contains_text(ty: &Type) -> bool {
             .any(|(_, ty)| ty.as_ref().is_some_and(contains_text)),
         Type::Enum { variants, .. } => variants
             .iter()
-            .any(|(_, fields)| fields.contains(&Scalar::Str)),
+            .any(|(_, fields)| fields.iter().any(|scalar| scalar.managed_bytes())),
         _ => false,
     }
 }
 
 fn owns_local(ty: &Type) -> bool {
-    is_owned_cell(ty) || *ty == Type::Scalar(Scalar::Str)
+    is_owned_cell(ty) || is_managed_bytes(ty)
+}
+
+fn is_managed_bytes(ty: &Type) -> bool {
+    matches!(ty, Type::Scalar(scalar) if scalar.managed_bytes())
 }
 
 fn abi_result(function: &Function) -> String {
@@ -530,6 +538,7 @@ struct Globals {
     clock_nanosleep: bool,
     read_input: bool,
     primitive_runtime: bool,
+    octet_runtime: bool,
     primitive_parse: bool,
     primitive_sqrt: [bool; 3],
     print_i128: bool,
@@ -570,6 +579,7 @@ impl Globals {
                 self.print_char = true;
                 Some("@__vita_print_char")
             }
+            Scalar::Octets => unreachable!("checked print operand"),
             Scalar::Str => {
                 self.text_scalar = true;
                 Some("@__vita_print_str")
@@ -756,7 +766,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     "store {{ ptr, i1 }} zeroinitializer, ptr %slot.{local}"
                 ));
             }
-            if info.ty == Type::Scalar(Scalar::Str) {
+            if is_managed_bytes(&info.ty) {
                 self.line(format!("store i128 0, ptr %slot.{local}"));
             }
             if info.drop.is_some() {
@@ -840,7 +850,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     }
 
     fn release_slot(&mut self, local: usize) {
-        if self.function.locals[local].ty == Type::Scalar(Scalar::Str) {
+        if is_managed_bytes(&self.function.locals[local].ty) {
             let value = self.value(format!("load i128, ptr %slot.{local}"));
             self.release_text(&value);
             self.line(format!("store i128 0, ptr %slot.{local}"));
@@ -886,7 +896,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         if is_owned_cell(layout) {
             let pointer = self.cell_pointer(value);
             self.track_reference(&pointer, layout);
-        } else if *layout == Type::Scalar(Scalar::Str) {
+        } else if is_managed_bytes(layout) {
             self.globals.text_storage = true;
             self.temporaries.push(Temporary::Text(value.to_owned()));
         }
@@ -1553,7 +1563,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                             .unwrap_or_else(|| emitter.array_cell(parent, index));
                         if let Type::Cell(scalar) = value.ty {
                             let data = emitter.read_cell_data(&new, scalar.bits());
-                            if scalar == Scalar::Str {
+                            if scalar.managed_bytes() {
                                 emitter.retain_text(&data);
                             }
                             let data = emitter.widen_cell_data(data, scalar.bits());
@@ -1672,7 +1682,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let result = self.expression(value)?;
                 if is_owned_cell(&value.ty) {
                     self.release_cell(&result, &value.ty);
-                } else if value.ty == Type::Scalar(Scalar::Str) {
+                } else if is_managed_bytes(&value.ty) {
                     self.release_text(&result);
                 }
             }
@@ -2179,7 +2189,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 } else {
                     let value =
                         self.value(format!("load {}, ptr %slot.{local}", ty(&expression.ty)));
-                    if expression.ty == Type::Scalar(Scalar::Str) {
+                    if is_managed_bytes(&expression.ty) {
                         self.retain_text(&value);
                     }
                     value
@@ -2194,7 +2204,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.globals.cells = true;
                 let value = self.expression(payload)?;
                 let data = self.widen_cell_data(value, payload.ty.scalar().unwrap().bits());
-                let text = payload.ty == Type::Scalar(Scalar::Str);
+                let text = is_managed_bytes(&payload.ty);
                 let cell = self.value(format!("call ptr @__vita_cell_new(i128 {data}, i1 {text})"));
                 self.value(format!(
                     "insertvalue {{ ptr, i1 }} zeroinitializer, ptr {cell}, 0"
@@ -2209,7 +2219,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let reference = self.expression(cell)?;
                 let pointer = self.cell_pointer(&reference);
                 let result = self.read_cell_data(&pointer, expression.ty.scalar().unwrap().bits());
-                if expression.ty == Type::Scalar(Scalar::Str) {
+                if is_managed_bytes(&expression.ty) {
                     self.retain_text(&result);
                 }
                 self.release_reference(&pointer, &cell.ty);
@@ -2541,6 +2551,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.track_value(&left_value, &left.ty);
                 let right_value = self.expression(right)?;
                 let scalar = left.ty.scalar().unwrap();
+                assert!(scalar != Scalar::Octets, "checked comparison operand");
                 if scalar == Scalar::Str {
                     self.globals.text_scalar = true;
                     let equals = self.value(format!(

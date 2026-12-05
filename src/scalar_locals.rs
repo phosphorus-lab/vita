@@ -5,7 +5,7 @@
 //! and its aliases can independently copy that value and ordinary writes still
 //! change only the selected binding. Checked operations and control flow remain
 //! in their original evaluation order.
-use crate::ir::{Block, Expression, ExpressionKind, Function, Program, Scalar, Statement, Type};
+use crate::ir::{Block, Expression, ExpressionKind, Function, Program, Statement, Type};
 use std::fmt;
 
 pub const RULE: &str = "scalar-locals/v1";
@@ -92,7 +92,7 @@ fn verified_function(program: &Program, certificate: &Certificate) -> Option<Fun
 
 fn by_value(ty: &Type) -> Option<Type> {
     match ty {
-        Type::Scalar(scalar) | Type::Cell(scalar) if *scalar != Scalar::Str => {
+        Type::Scalar(scalar) | Type::Cell(scalar) if !scalar.managed_bytes() => {
             Some(Type::Scalar(*scalar))
         }
         Type::Unit => Some(Type::Unit),

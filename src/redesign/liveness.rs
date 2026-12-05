@@ -17,7 +17,7 @@ pub(super) fn prune(function: &mut Function) {
         .filter_map(|(id, local)| {
             matches!(
                 local.ty,
-                Type::Scalar(Scalar::Str)
+                Type::Scalar(Scalar::Str | Scalar::Octets)
                     | Type::Cell(_)
                     | Type::CellArray(..)
                     | Type::CellRecord { .. }

@@ -1,5 +1,29 @@
 use super::*;
-use ir::PrimitiveOp;
+use ir::{OctetOp, PrimitiveOp};
+const U64: Scalar = Scalar::Integer {
+    bits: 64,
+    signed: false,
+};
+pub(crate) const OCTET_INTRINSICS: &[(&str, OctetOp, &[Scalar], Scalar)] = {
+    use Scalar::{Bool, Octets, Str, Usize};
+    &[
+        ("zero", OctetOp::Zero, &[Usize], Octets),
+        ("from_text", OctetOp::FromText, &[Str], Octets),
+        ("from_hex", OctetOp::FromHex, &[Str], Octets),
+        ("to_hex", OctetOp::ToHex, &[Octets], Str),
+        ("len", OctetOp::Len, &[Octets], Usize),
+        ("read", OctetOp::Read, &[Octets, Usize, Usize, Bool], U64),
+        (
+            "write",
+            OctetOp::Write,
+            &[Octets, Usize, Usize, U64, Bool],
+            Octets,
+        ),
+        ("slice", OctetOp::Slice, &[Octets, Usize, Usize], Octets),
+        ("concat", OctetOp::Concat, &[Octets, Octets], Octets),
+        ("to_text", OctetOp::ToText, &[Octets], Str),
+    ]
+};
 
 impl Checker<'_, '_> {
     pub(super) fn primitive_call(
@@ -8,6 +32,30 @@ impl Checker<'_, '_> {
         arguments: &[Expr],
         span: Span,
     ) -> Result<Option<Expression>, Diagnostic> {
+        if let [symbol] = path
+            && let Some(name) = symbol.strip_prefix("#octets.")
+            && let Some(&(_, op, params, result)) = OCTET_INTRINSICS.iter().find(|p| p.0 == name)
+        {
+            if params.len() != arguments.len() {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("wrong argument count for octets::{name}"),
+                ));
+            }
+            let args = arguments
+                .iter()
+                .zip(params)
+                .map(|(arg, ty)| self.scalar(arg, Some(*ty)))
+                .collect::<Result<_, _>>()?;
+            return Ok(Some(expression(
+                Type::Scalar(result),
+                IrExpr::Primitive {
+                    op: PrimitiveOp::Octets(op),
+                    args,
+                },
+                span,
+            )));
+        }
         if path == [crate::redesign_prepare::NORMALIZE_HEX] {
             let [argument] = arguments else {
                 return Err(Diagnostic::new(span, "hex normalization expects one str"));
@@ -83,7 +131,14 @@ impl Checker<'_, '_> {
             }
             let mut args = Vec::with_capacity(arguments.len());
             for argument in arguments {
-                args.push(self.scalar(argument, None)?);
+                let value = self.scalar(argument, None)?;
+                if value.ty.scalar() == Some(Scalar::Octets) {
+                    return Err(Diagnostic::new(
+                        span,
+                        "format binary data with bytes::to_hex",
+                    ));
+                }
+                args.push(value);
             }
             return Ok(Some(expression(
                 Type::Scalar(Scalar::Str),

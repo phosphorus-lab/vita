@@ -61,6 +61,7 @@ const MODULES: &[&Module] = &[
     &HOST_SERVICES,
     &MEMORY,
     &NETWORK,
+    &OCTETS,
     &PRIMITIVES,
     &PROCESS,
     &QUAD,
@@ -76,6 +77,21 @@ pub(crate) static BYTES: Module = Module {
     bindings: &[
         ("hex_load_byte", &[WORD], Type::Scalar(WORD)),
         ("hex_store_byte", &[WORD, WORD], Type::Unit),
+    ],
+};
+
+pub(crate) static OCTETS: Module = Module {
+    name: "octets",
+    source: include_str!("../../../../runtime/bootstrap/octets.vita"),
+    bindings: &[
+        ("octets_allocate", &[WORD], Type::Scalar(WORD)),
+        ("octets_load", &[WORD], Type::Scalar(WORD)),
+        ("octets_store", &[WORD, WORD], Type::Unit),
+        ("octets_zero_fill", &[WORD, WORD], Type::Unit),
+        ("copy_bytes", &[WORD, WORD, WORD], Type::Unit),
+        ("store_word", &[WORD, WORD], Type::Unit),
+        ("make_text", &[WORD, WORD], Type::Scalar(WIDE)),
+        ("octets_release", &[WIDE], Type::Unit),
     ],
 };
 

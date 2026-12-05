@@ -35,6 +35,7 @@ fn kind(scalar: Scalar) -> u32 {
         Scalar::Bool => 5,
         Scalar::Char => 6,
         Scalar::Str => 7,
+        Scalar::Octets => unreachable!("checked format/parse operand"),
         Scalar::Float(_) => unreachable!("checked float width"),
     }
 }
@@ -62,6 +63,7 @@ impl Emitter<'_, '_> {
             values.push(value);
         }
         let result = match op {
+            PrimitiveOp::Octets(op) => self.octet_operation(op, &values, expression.span),
             PrimitiveOp::Format => self.primitive_format(args, &values),
             PrimitiveOp::Parse(scalar) => self.primitive_parse(&values[0], scalar),
             PrimitiveOp::Abs => {

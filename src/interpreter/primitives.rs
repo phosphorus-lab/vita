@@ -12,6 +12,9 @@ pub(super) fn evaluate(
     span: Span,
 ) -> Result<Value, RuntimeError> {
     use PrimitiveOp::*;
+    if let Octets(op) = op {
+        return super::octets::evaluate(op, values, span);
+    }
     Ok(match (op, values) {
         (Format, values) => {
             let mut text = String::new();

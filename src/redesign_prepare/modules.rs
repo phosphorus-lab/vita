@@ -29,6 +29,13 @@ fn ffi_intrinsics() -> [(String, String); 3] {
 }
 
 fn builtin(path: &[String], bundled: bool) -> Option<Exports> {
+    if bundled && path == ["stdlib", "octets"] {
+        let mut exports = BTreeMap::from([("Storage".into(), "#octets".into())]);
+        for &(name, _, _, _) in crate::redesign::OCTET_INTRINSICS {
+            exports.insert(name.to_owned(), format!("#octets.{name}"));
+        }
+        return Some(Exports(exports));
+    }
     if bundled && path == ["stdlib", "storage"] {
         return Some(Exports(BTreeMap::from([
             ("copy".into(), super::STORAGE_COPY.into()),
@@ -244,6 +251,16 @@ impl Visit for Namespace {
         result
     }
     fn ty(&mut self, t: &mut Type) -> Result<(), Diagnostic> {
+        if let Type::Named { path, .. } = t
+            && let [module, member] = path.as_slice()
+            && self
+                .imports
+                .get(module)
+                .and_then(|exports| exports.0.get(member))
+                .is_some_and(|s| s == "#octets")
+        {
+            *path = vec!["#octets".to_owned()];
+        }
         if let Type::Named { path, args } = t
             && !matches!(path.as_slice(), [name] if args.is_empty() && self.generics.contains(name))
             && path.first().is_some_and(|n| self.types.contains(n))

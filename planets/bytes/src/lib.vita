@@ -1,50 +1,39 @@
-#runtime::core::bytes;
+#stdlib::octets;
 
-// Canonical lowercase hex keeps arbitrary bytes in the available text
-// storage at two ASCII bytes per byte. Only this planet constructs Buffer.
-enum Buffer { Data(str) }
+// Immutable packed storage. Ordinary Vita bindings share the buffer.
+enum Buffer { Data(octets::Storage) }
 
-@fn empty() -> Buffer { Buffer::Data("") }
+fn storage(data: Buffer) -> octets::Storage { data => { Buffer::Data(raw) => raw } }
 
-@fn new(length: usize) -> Buffer {
-    Buffer::Data(bytes::zero(length))
-}
-
-fn stored_hex(data: Buffer) -> str {
-    data => { Buffer::Data(hex) => hex }
-}
-
-@fn to_hex(data: Buffer) -> str {
-    $hex = stored_hex(data);
-    str::format("{hex}")
-}
-
-@fn len(data: Buffer) -> usize { stored_hex(data).byte_len() / 2 }
-
+@fn empty() -> Buffer { new(0) }
+@fn new(length: usize) -> Buffer { Buffer::Data(octets::zero(length)) }
+@fn len(data: Buffer) -> usize { octets::len(storage(data)) }
+@fn to_hex(data: Buffer) -> str { octets::to_hex(storage(data)) }
 @fn error(reason: str) -> Result<Buffer, str> { Result::Err(reason) }
 
 @fn from_hex(hex: str) -> Result<Buffer, str> {
-    bytes::normalize(hex) => {
-        Result::Ok(value) => Result::Ok(Buffer::Data(value)),
-        Result::Err(reason) => Result::Err(reason),
-    }
+    ? hex.byte_len() % 2 != 0 { return error("invalid hex"); }
+    $raw = octets::from_hex(hex);
+    ? octets::len(raw) != hex.byte_len() / 2 { return error("invalid hex"); }
+    Result::Ok(Buffer::Data(raw))
 }
 
-@fn from_utf8(text: str) -> Buffer {
-    Buffer::Data(bytes::utf8_encode(text))
+@fn from_utf8(text: str) -> Buffer { Buffer::Data(octets::from_text(text)) }
+
+@fn to_utf8(data: Buffer) -> Result<str, str> {
+    $raw = storage(data);
+    $text = octets::to_text(raw);
+    ? text.byte_len() == 0 && octets::len(raw) != 0 { return Result::Err("invalid UTF-8"); }
+    Result::Ok(text)
 }
 
 @fn slice(data: Buffer, from: usize, to: usize) -> Result<Buffer, str> {
-    ? from > to || to > len(data) {
-        return Result::Err("byte range out of bounds");
-    }
-    Result::Ok(Buffer::Data(str::slice(stored_hex(data), from * 2, to * 2)))
+    ? from > to || to > len(data) { return error("byte range out of bounds"); }
+    Result::Ok(Buffer::Data(octets::slice(storage(data), from, to)))
 }
 
 @fn concat(left: Buffer, right: Buffer) -> Buffer {
-    $first = stored_hex(left);
-    $second = stored_hex(right);
-    Buffer::Data(str::format("{first}{second}"))
+    Buffer::Data(octets::concat(storage(left), storage(right)))
 }
 
 fn fits(data: Buffer, offset: usize, width: usize) -> bool {
@@ -52,62 +41,20 @@ fn fits(data: Buffer, offset: usize, width: usize) -> bool {
     offset <= length && width <= length - offset
 }
 
-fn nibble(hex: str, offset: usize) -> u64 {
-    $digit = hex.byte_at(offset);
-    $value = digit <= 57 ? { digit - 48 } ! { digit - 97 + 10 };
-    u64::parse(str::format("{value}")) => {
-        Result::Ok(value) => value,
-        Result::Err(_) => 0u64,
-    }
-}
-
-fn byte_hex(value: u64) -> str {
-    $high = value / 16;
-    $low = value % 16;
-    $left = usize::parse(str::format("{high}")) => { Result::Ok(index) => index, Result::Err(_) => 0usize };
-    $right = usize::parse(str::format("{low}")) => { Result::Ok(index) => index, Result::Err(_) => 0usize };
-    $digits = "0123456789abcdef";
-    $first = str::slice(digits, left, left + 1);
-    $second = str::slice(digits, right, right + 1);
-    str::format("{first}{second}")
-}
-
 fn read(data: Buffer, offset: usize, width: usize, little: bool) -> Result<u64, str> {
     ? !fits(data, offset, width) { return Result::Err("byte range out of bounds"); }
-    $hex = stored_hex(data);
-    $index: usize = 0;
-    $value: u64 = 0;
-    * index < width {
-        $position = little ? { width - 1 - index } ! { index };
-        $start = (offset + position) * 2;
-        value = value * 256 + nibble(hex, start) * 16 + nibble(hex, start + 1);
-        index += 1;
-    }
-    Result::Ok(value)
+    Result::Ok(octets::read(storage(data), offset, width, little))
 }
 
 fn write(data: Buffer, offset: usize, width: usize, value: u64, little: bool) -> Result<Buffer, str> {
-    ? !fits(data, offset, width) { return Result::Err("byte range out of bounds"); }
-    $remaining = value;
-    $middle = "";
-    $index: usize = 0;
-    * index < width {
-        $pair = byte_hex(remaining % 256);
-        middle = little ? { str::format("{middle}{pair}") } ! { str::format("{pair}{middle}") };
-        remaining = remaining / 256;
-        index += 1;
+    ? !fits(data, offset, width) { return error("byte range out of bounds"); }
+    ? (width == 1 && value > 255) || (width == 2 && value > 65535) || (width == 4 && value > 4294967295) {
+        return error("value does not fit in byte width");
     }
-    ? remaining != 0 { return Result::Err("value does not fit in byte width"); }
-    $hex = stored_hex(data);
-    $prefix = str::slice(hex, 0, offset * 2);
-    $suffix = str::slice(hex, (offset + width) * 2, hex.byte_len());
-    Result::Ok(Buffer::Data(str::format("{prefix}{middle}{suffix}")))
+    Result::Ok(Buffer::Data(octets::write(storage(data), offset, width, value, little)))
 }
 
-@fn from_byte(value: u64) -> Result<Buffer, str> {
-    ? value > 255 { return Result::Err("value does not fit in byte width"); }
-    Result::Ok(Buffer::Data(byte_hex(value)))
-}
+@fn from_byte(value: u64) -> Result<Buffer, str> { write(new(1), 0, 1, value, false) }
 
 @fn read_u8(data: Buffer, offset: usize) -> Result<u64, str> { read(data, offset, 1, false) }
 @fn read_u16_le(data: Buffer, offset: usize) -> Result<u64, str> { read(data, offset, 2, true) }

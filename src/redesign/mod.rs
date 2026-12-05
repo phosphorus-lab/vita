@@ -5,6 +5,7 @@ mod hover;
 pub use hover::HoverInfo;
 mod liveness;
 mod primitives;
+pub(crate) use primitives::OCTET_INTRINSICS;
 mod records;
 mod returns;
 mod scalars;
@@ -142,6 +143,15 @@ fn lower_inner(
         hovers: hovers.map(|collector| (source, collector)),
     };
     let entry = compiler.ensure(entry, Vec::new(), HashMap::new(), None, origin())?;
+    if matches!(
+        compiler.instances[entry].result,
+        Some(Type::Scalar(Scalar::Octets) | Type::Cell(Scalar::Octets))
+    ) {
+        return Err(Diagnostic::new(
+            origin(),
+            "main cannot return private binary storage",
+        ));
+    }
     for (index, function) in functions.iter().enumerate() {
         if !function.generics.is_empty()
             || function.name.starts_with("#")
@@ -730,6 +740,12 @@ impl<'a, 'b> Checker<'a, 'b> {
                 ));
             }
         };
+        if value.ty.scalar() == Some(Scalar::Octets) {
+            return Err(Diagnostic::new(
+                span,
+                "format binary data with bytes::to_hex",
+            ));
+        }
         self.worker_effect("console output");
         Ok(Some(Statement::Print { value, newline }))
     }
@@ -2010,6 +2026,12 @@ impl<'a, 'b> Checker<'a, 'b> {
                 let scalar = right.ty.scalar().unwrap();
                 (left, right, scalar)
             };
+        if scalar == Scalar::Octets {
+            return Err(Diagnostic::new(
+                span,
+                "binary storage does not support scalar operators",
+            ));
+        }
         if operation.arithmetic() {
             require_arithmetic(scalar, operation, span)?;
         }
@@ -2045,6 +2067,7 @@ fn supported_scalar(name: &str) -> Option<Scalar> {
         "f128" => Some(Scalar::Float(128)),
         "char" => Some(Scalar::Char),
         "str" => Some(Scalar::Str),
+        "#octets" => Some(Scalar::Octets),
         "i128" => Some(Scalar::Integer {
             bits: 128,
             signed: true,

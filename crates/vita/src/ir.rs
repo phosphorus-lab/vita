@@ -18,7 +18,12 @@ pub enum Scalar {
     Char,
     Float(u32),
     Str,
-    Integer { bits: u32, signed: bool },
+    /// Immutable binary storage used by the standard bytes planet.
+    Octets,
+    Integer {
+        bits: u32,
+        signed: bool,
+    },
     Usize,
     Isize,
 }
@@ -45,10 +50,14 @@ impl Scalar {
             Self::Bool => 1,
             Self::Char => 32,
             Self::Float(bits) => bits,
-            Self::Str => 128,
+            Self::Str | Self::Octets => 128,
             Self::Integer { bits, .. } => bits,
             Self::Usize | Self::Isize => 64,
         }
+    }
+
+    pub fn managed_bytes(self) -> bool {
+        matches!(self, Self::Str | Self::Octets)
     }
 
     pub fn integer(self) -> bool {
@@ -65,7 +74,7 @@ impl Scalar {
 
     pub fn bounds(self) -> (i128, i128) {
         assert!(
-            !matches!(self, Self::Float(_) | Self::Str),
+            !matches!(self, Self::Float(_) | Self::Str | Self::Octets),
             "scalar has no integer bounds"
         );
         if self.bits() == 128 && self.signed() {
@@ -91,6 +100,7 @@ impl fmt::Display for Scalar {
             Self::Char => write!(formatter, "char"),
             Self::Float(bits) => write!(formatter, "f{bits}"),
             Self::Str => write!(formatter, "str"),
+            Self::Octets => formatter.write_str("bytes::Buffer storage"),
             Self::Usize => write!(formatter, "usize"),
             Self::Isize => write!(formatter, "isize"),
             Self::Integer { bits, signed } => {
@@ -470,6 +480,7 @@ pub enum PrimitiveOp {
     CharFromAscii,
     CharFromScalar,
     NormalizeHex,
+    Octets(OctetOp),
     TextSlice,
     TextCheckOffset,
     Trim,
@@ -478,6 +489,20 @@ pub enum PrimitiveOp {
     ByteAt,
     CharCount,
     Format,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OctetOp {
+    Zero,
+    FromText,
+    FromHex,
+    ToHex,
+    Len,
+    Read,
+    Write,
+    Slice,
+    Concat,
+    ToText,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

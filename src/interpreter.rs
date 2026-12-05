@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 mod c_buffer;
 mod host_cli;
+mod octets;
 mod primitives;
 mod storage;
 mod sync;
@@ -96,6 +97,7 @@ pub enum Value {
     F64(f64),
     F128(i128),
     Text(Rc<str>),
+    Octets(Rc<[u8]>),
     Boolean(bool),
     Unit,
     Cell(Cell, bool),
@@ -116,6 +118,7 @@ impl fmt::Display for Value {
             Self::F64(value) => format_float(formatter, *value, 16),
             Self::F128(bits) => formatter.write_str(&crate::quad::format(*bits)),
             Self::Text(value) => write!(formatter, "{value}"),
+            Self::Octets(_) => formatter.write_str("<binary storage>"),
             Self::Boolean(value) => write!(formatter, "{value}"),
             Self::Unit => write!(formatter, "()"),
             Self::Cell(..) | Self::CellMap(..) | Self::Array(_) | Self::Slice(_) => {
