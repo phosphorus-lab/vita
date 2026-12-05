@@ -26,6 +26,8 @@ Vita uses `-O2` and keeps its checked arithmetic and array bounds. C uses Clang 
 
 Vita’s current array syntax requires literals to initialize the numeric workspaces. Before compilation, `materialize.py` expands the fixed-size sieve buffers, independent matrix rows and quicksort pages of 64 independent 256-element blocks. Each binary still initializes its working data at runtime. Rebuild for each matrix dimension or quicksort capacity.
 
+An additional `--case sieve-odd=100000000` comparison stores only odd candidates and carries each prime’s next crossing position between segments. Its C, Rust and Vita sources use the same algorithm. Compare its times within that variant; the original `sieve` also scans even candidates.
+
 For large-input checks without collecting repeated timings:
 
 ```sh

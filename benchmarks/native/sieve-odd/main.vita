@@ -1,0 +1,60 @@
+#stdlib::{io, process};
+
+fn main() {
+    $limit = usize::parse(process::arg(1)).unwrap();
+    ? limit == 0 || limit > 100000000 { process::exit(1); }
+    ? limit == 1 { io::writeln(0); return; }
+    $root: usize = 0;
+    * (root + 1) * (root + 1) <= limit { root += 1; }
+    $base: i32[] = [0 /* sieve-odd base */];
+    $primes: usize[] = [0 /* sieve-odd primes */];
+    $next: usize[] = [0 /* sieve-odd next */];
+    $prime_count: usize = 0;
+    $p: usize = 3;
+    * p <= root {
+        ? base[(p - 3) / 2] == 0 {
+            // Record the candidate’s numeric value for subsequent segments.
+            primes[prime_count] = p + 0;
+            next[prime_count] = (p * p - 3) / 2;
+            prime_count += 1;
+            $multiple = p * p;
+            * multiple <= root {
+                base[(multiple - 3) / 2] = 1;
+                multiple += 2 * p;
+            }
+        }
+        p += 2;
+    }
+    $odds = (limit - 1) / 2;
+    $count: usize = 1;
+    $low: usize = 0;
+    $active: usize = 0;
+    $flags: i32[] = [0 /* sieve-odd flags */];
+    * low < odds {
+        $length = (odds - low).min(6144);
+        $high = low + length;
+        * active < prime_count && next[active] < high { active += 1; }
+        $i: usize = 0;
+        * i < length {
+            flags[i] = 0;
+            i += 1;
+        }
+        p = 0;
+        * p < active {
+            i = next[p] - low;
+            * i < length {
+                flags[i] = 1;
+                i += primes[p];
+            }
+            next[p] = low + i;
+            p += 1;
+        }
+        i = 0;
+        * i < length {
+            ? flags[i] == 0 { count += 1; }
+            i += 1;
+        }
+        low = high;
+    }
+    io::writeln(count);
+}

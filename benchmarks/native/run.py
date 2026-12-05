@@ -23,6 +23,7 @@ SIZES = {"string": 12_000_000, "alias": 4_000_000, "fib": 38, "tree": 19,
 SMALL = {"string": 1000, "alias": 1000, "fib": 12, "tree": 6,
          "mandelbrot": 16, "sieve": 100, "matmul": 8, "quicksort": 32}
 # Schedule the numerator and denominator together when the PMU multiplexes counters.
+EXTRA = {"sieve-odd": 100_000_000}
 EVENTS = "{cycles:u,instructions:u},{cache-references:u,cache-misses:u},{branches:u,branch-misses:u},page-faults"
 C_FLAGS = ["-std=c11", "-O2", "-ffp-contract=off"]
 RUST_FLAGS = ["--edition=2021", "-C", "opt-level=2", "-C", "overflow-checks=yes"]
@@ -40,7 +41,7 @@ def compile_case(work, case, n, args):
     src = HERE / case
     work.mkdir()
     vita_source = src / "main.vita"
-    if case in ("matmul", "sieve", "quicksort"):
+    if case in ("matmul", "sieve", "sieve-odd", "quicksort"):
         from materialize import materialize
         vita_source = work / "main.vita"
         vita_source.write_text(materialize(case, n, (src / "main.vita").read_text()))
@@ -136,7 +137,7 @@ def markdown(report):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--case", action="append", metavar="NAME[=SIZE]", help=", ".join(SIZES))
+    p.add_argument("--case", action="append", metavar="NAME[=SIZE]", help=", ".join([*SIZES, *EXTRA]))
     p.add_argument("--verify-only", action="store_true", help="compile and compare checksums at small sizes by default")
     p.add_argument("--output", type=Path, help="new directory for versioned results (required for timing)")
     p.add_argument("--vitac", default=str(ROOT / "target/release/vitac"))
@@ -158,9 +159,9 @@ def main():
     sizes = {}
     for spec in args.case or SIZES:
         case, sep, raw = spec.partition("=")
-        if case not in SIZES or case in sizes or (sep and not raw.isdecimal()):
+        if case not in (SIZES | EXTRA) or case in sizes or (sep and not raw.isdecimal()):
             p.error(f"invalid or duplicate workload: {spec}")
-        sizes[case] = int(raw) if raw else (SMALL if args.verify_only else SIZES)[case]
+        sizes[case] = int(raw) if raw else ((SMALL | {"sieve-odd": 1000}) if args.verify_only else (SIZES | EXTRA))[case]
         if sizes[case] < 1:
             p.error("size must be positive")
     os.environ["LC_ALL"] = "C"
