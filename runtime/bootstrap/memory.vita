@@ -1,0 +1,47 @@
+// Scalar cell layout on x86-64: count, 16-byte payload, owns-text flag.
+fn cell_new(value: i128, text: bool) -> usize {
+    $cell = allocate(32);
+    store_word(cell, 1);
+    store_wide(cell + 8, value);
+    store_flag(cell + 24, text);
+    cell
+}
+
+fn cell_retain(cell: usize) {
+    store_word(cell, load_word(cell) + 1);
+}
+
+fn cell_drop_value(cell: usize) {
+    ? load_flag(cell + 24) { release_text(load_wide(cell + 8)); }
+}
+
+fn cell_release(cell: usize) {
+    ? cell == 0 { return; }
+    $refs = load_word(cell);
+    ? refs == 1 {
+        cell_drop_value(cell);
+        deallocate(cell);
+        return;
+    }
+    store_word(cell, refs - 1);
+}
+
+fn cell_write(cell: usize, value: i128) {
+    cell_drop_value(cell);
+    store_wide(cell + 8, value);
+}
+
+fn cell_update(cell: usize, shared: bool, value: i128) -> usize {
+    ? shared || load_word(cell) == 1 {
+        cell_write(cell, value);
+        return cell;
+    }
+    $copy = cell_new(value, load_flag(cell + 24));
+    cell_release(cell);
+    copy
+}
+
+fn cell_update_path(cell: usize, value: i128) -> usize {
+    ? cell == 0 { return cell_new(value, false); }
+    cell_update(cell, false, value)
+}

@@ -1,0 +1,25 @@
+// The top bit of a string descriptor marks an owned buffer. Its reference
+// count lives in the word immediately before the first UTF-8 byte.
+fn copy(source: usize, length: usize) -> i128 {
+    $header = allocate(length + 8);
+    store_word(header, 1);
+    $dest = header + 8;
+    copy_bytes(dest, source, length);
+    make_text(dest, length)
+}
+
+fn retain(value: i128) {
+    ? value < 0 {
+        $header = text_address(value) - 8;
+        store_word(header, load_word(header) + 1);
+    }
+}
+
+fn release(value: i128) {
+    ? value < 0 {
+        $header = text_address(value) - 8;
+        $count = load_word(header);
+        ? count == 1 { deallocate(header); return; }
+        store_word(header, count - 1);
+    }
+}

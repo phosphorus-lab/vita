@@ -1,0 +1,18 @@
+// Validate every byte before the caller can publish the result.
+fn normalize_hex(source: usize, size: usize, output: usize) -> bool {
+    ? size % 2 != 0 { return false; }
+    $i: usize = 0;
+    * i < size {
+        $byte = hex_load_byte(source + i);
+        ? byte >= 65 && byte <= 70 {
+            byte = byte + 32;
+        } ! {
+            ? !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)) {
+                return false;
+            }
+        }
+        hex_store_byte(output + i, byte);
+        i = i + 1;
+    }
+    true
+}

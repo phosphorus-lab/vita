@@ -1,0 +1,33 @@
+// The platform's IEEE instructions and decimal conversions are ABI leaves.
+// The runtime validates parse results and implements IEEE comparison policy.
+fn magnitude(bits: i128) -> i128 {
+    ? bits < 0 { return bits + 170141183460469231731687303715884105727 + 1; }
+    bits
+}
+
+fn parse(text: usize, output: usize) -> bool {
+    $end = quad_from_text(text, output);
+    end != text && quad_load_byte(end) == 0 &&
+        magnitude(quad_load_wide(output)) < 170135991163610696904058773219554885632
+}
+
+fn calculate(op: usize, left: i128, right: i128) -> i128 {
+    ? op == 0 { return quad_add(left, right); }
+    ? op == 1 { return quad_sub(left, right); }
+    ? op == 2 { return quad_mul(left, right); }
+    quad_div(left, right)
+}
+
+fn compare(left: i128, right: i128) -> i32 {
+    $a = magnitude(left);
+    $b = magnitude(right);
+    ? a > 170135991163610696904058773219554885632 ||
+        b > 170135991163610696904058773219554885632 { return 2; }
+    ? left == right || (a == 0 && b == 0) { return 0; }
+    ? left < 0 && right < 0 {
+        ? a > b { return -1; }
+        return 1;
+    }
+    ? left < right { return -1; }
+    1
+}

@@ -1,0 +1,301 @@
+// Managed text uses a length with an ownership bit above its 63 length bits.
+// The compiler supplies scalar loads, stores, allocation, and target float ABI.
+fn length(descriptor: usize) -> usize { descriptor % 9223372036854775808 }
+
+fn new_text(size: usize) -> usize {
+    ? size >= 9223372036854775808 { primitive_allocation_failure(); }
+    $base = allocate(size + 8);
+    store_word(base, 1);
+    base + 8
+}
+
+fn digit(byte: usize) -> bool { byte >= 48 && byte <= 57 }
+
+fn digits(address: usize, count: usize, start: usize) -> usize {
+    $index = start;
+    * index < count && digit(load_byte(address + index)) { index = index + 1; }
+    index
+}
+
+fn sign(address: usize, count: usize, index: usize) -> usize {
+    ? index < count {
+        $byte = load_byte(address + index);
+        ? byte == 43 || byte == 45 { return index + 1; }
+    }
+    index
+}
+
+fn decimal(address: usize, count: usize) -> bool {
+    $begin = sign(address, count, 0);
+    $index = digits(address, count, begin);
+    $total = index - begin;
+    ? index < count && load_byte(address + index) == 46 {
+        begin = index + 1;
+        index = digits(address, count, begin);
+        total = total + index - begin;
+    }
+    ? total == 0 { return false; }
+    ? index < count {
+        $byte = load_byte(address + index);
+        ? byte != 101 && byte != 69 { return false; }
+        begin = sign(address, count, index + 1);
+        index = digits(address, count, begin);
+        ? index == begin { return false; }
+    }
+    index == count
+}
+
+fn integer_limit(bits: usize, signed_type: bool, negative: bool) -> i128 {
+    ? !signed_type {
+        ? bits == 32 { return -4294967295; }
+        return -18446744073709551615;
+    }
+    $minimum: i128 = -170141183460469231731687303715884105727 - 1;
+    ? bits == 32 { minimum = -2147483648; }
+    ? bits == 64 { minimum = -9223372036854775808; }
+    ? !negative { minimum = minimum + 1; }
+    minimum
+}
+
+fn parse_integer(address: usize, count: usize, bits: usize, signed_type: bool, output: usize) -> bool {
+    ? count == 0 { return false; }
+    $negative = load_byte(address) == 45;
+    ? negative && !signed_type { return false; }
+    $index = sign(address, count, 0);
+    ? index == count { return false; }
+    $limit = integer_limit(bits, signed_type, negative);
+    $cutoff = limit / 10;
+    $last = 0 - limit % 10;
+    // Accumulating negatively keeps the minimum signed i128 representable.
+    $value: i128 = 0;
+    * index < count {
+        $byte = load_byte(address + index);
+        ? !digit(byte) { return false; }
+        $d = widen_word(byte - 48);
+        ? value < cutoff || (value == cutoff && d > last) { return false; }
+        value = value * 10 - d;
+        index = index + 1;
+    }
+    ? !negative { value = 0 - value; }
+    store_wide(output, value);
+    true
+}
+
+// The low representation bits are the signless IEEE magnitude. An exponent
+// of all ones marks infinity when the fraction is zero, otherwise NaN.
+fn float_class(raw: i128, kind: usize) -> usize {
+    $absolute = raw;
+    $infinity: i128 = 170135991163610696904058773219554885632;
+    ? kind == 2 {
+        absolute = raw % 2147483648;
+        infinity = 2139095040;
+    }
+    ? kind == 3 {
+        absolute = raw % 9223372036854775808;
+        infinity = 9218868437227405312;
+    }
+    ? kind == 4 && raw < 0 {
+        absolute = raw + 170141183460469231731687303715884105727 + 1;
+    }
+    ? absolute < infinity { return 0; }
+    ? absolute == infinity { return 1; }
+    2
+}
+
+fn parse(address: usize, descriptor: usize, kind: usize, bits: usize, output: usize) -> bool {
+    $count = length(descriptor);
+    store_wide(output, 0);
+    ? kind == 0 || kind == 1 {
+        return parse_integer(address, count, bits, kind == 1, output);
+    }
+    ? kind == 5 {
+        ? count == 4 && load_byte(address) == 116 && load_byte(address + 1) == 114 &&
+            load_byte(address + 2) == 117 && load_byte(address + 3) == 101 {
+            store_wide(output, 1);
+            return true;
+        }
+        return count == 5 && load_byte(address) == 102 && load_byte(address + 1) == 97 &&
+            load_byte(address + 2) == 108 && load_byte(address + 3) == 115 && load_byte(address + 4) == 101;
+    }
+    ? !decimal(address, count) { return false; }
+    $input = allocate(count + 1);
+    primitive_copy_bytes(input, address, count);
+    store_byte(input + count, 0);
+    $end = parse_float(input, kind, output);
+    $success = end == input + count && float_class(load_wide(output), kind) == 0;
+    deallocate(input);
+    success
+}
+
+// Unicode White_Space, independent of the host locale.
+fn whitespace(c: usize) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 ||
+        (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 ||
+        c == 8287 || c == 12288
+}
+
+fn continuation(byte: usize) -> bool { byte >= 128 && byte < 192 }
+
+fn trim(address: usize, descriptor: usize) -> i128 {
+    $count = length(descriptor);
+    $start: usize = 0;
+    $end: usize = 0;
+    $index: usize = 0;
+    * index < count {
+        $position = index;
+        $first = load_byte(address + index);
+        $c = first;
+        index = index + 1;
+        ? first >= 192 {
+            $extra: usize = 1;
+            $prefix: usize = 32;
+            ? first >= 240 { extra = 3; prefix = 8; }
+            ? first >= 224 && first < 240 { extra = 2; prefix = 16; }
+            c = first % prefix;
+            * extra > 0 {
+                c = c * 64 + load_byte(address + index) % 64;
+                index = index + 1;
+                extra = extra - 1;
+            }
+        }
+        ? !whitespace(c) {
+            ? end == 0 { start = position; }
+            end = index;
+        }
+    }
+    $size = end - start;
+    $text = new_text(size);
+    primitive_copy_bytes(text, address + start, size);
+    text_descriptor(text, size)
+}
+
+fn char_count(address: usize, descriptor: usize) -> usize {
+    $count = length(descriptor);
+    $index: usize = 0;
+    $result: usize = 0;
+    * index < count {
+        ? !continuation(load_byte(address + index)) { result = result + 1; }
+        index = index + 1;
+    }
+    result
+}
+
+fn contains(address: usize, descriptor: usize, needle: usize, needle_descriptor: usize) -> bool {
+    $count = length(descriptor);
+    $size = length(needle_descriptor);
+    ? size == 0 { return true; }
+    ? size > count { return false; }
+    $index: usize = 0;
+    * index <= count - size {
+        $offset: usize = 0;
+        * offset < size && load_byte(address + index + offset) == load_byte(needle + offset) {
+            offset = offset + 1;
+        }
+        ? offset == size { return true; }
+        index = index + 1;
+    }
+    false
+}
+
+fn utf8(output: usize, value: usize) -> usize {
+    ? value < 128 {
+        store_byte(output, value);
+        return 1;
+    }
+    $prefix: usize = 192;
+    $size: usize = 2;
+    ? value >= 65536 { prefix = 240; size = 4; }
+    ? value >= 2048 && value < 65536 { prefix = 224; size = 3; }
+    $index = size - 1;
+    $rest = value;
+    * index > 0 {
+        store_byte(output + index, 128 + rest % 64);
+        rest = rest / 64;
+        index = index - 1;
+    }
+    store_byte(output, prefix + rest);
+    size
+}
+
+fn render_integer(output: usize, value: i128) -> usize {
+    $negative = value < 0;
+    $rest = value;
+    ? !negative { rest = 0 - rest; }
+    $size: usize = 0;
+    ? negative { store_byte(output, 45); size = 1; }
+    $start = size;
+    * true {
+        store_byte(output + size, 48 + narrow_word(0 - rest % 10));
+        size = size + 1;
+        rest = rest / 10;
+        ? rest == 0 { break; }
+    }
+    $left = start;
+    $right = size - 1;
+    * left < right {
+        $byte = load_byte(output + left);
+        store_byte(output + left, load_byte(output + right));
+        store_byte(output + right, byte);
+        left = left + 1;
+        right = right - 1;
+    }
+    size
+}
+
+fn render(output: usize, raw: i128, kind: usize) -> usize {
+    ? kind == 5 {
+        ? raw != 0 {
+            store_byte(output, 116);
+            store_byte(output + 1, 114);
+            store_byte(output + 2, 117);
+            store_byte(output + 3, 101);
+            return 4;
+        }
+        store_byte(output, 102);
+        store_byte(output + 1, 97);
+        store_byte(output + 2, 108);
+        store_byte(output + 3, 115);
+        store_byte(output + 4, 101);
+        return 5;
+    }
+    ? kind == 6 { return utf8(output, narrow_word(raw)); }
+    ? kind >= 2 && kind <= 4 {
+        ? float_class(raw, kind) == 2 {
+            store_byte(output, 110);
+            store_byte(output + 1, 97);
+            store_byte(output + 2, 110);
+            return 3;
+        }
+        return format_float(output, raw, kind);
+    }
+    render_integer(output, raw)
+}
+
+fn format(parts: usize, count: usize) -> i128 {
+    $capacity: usize = 0;
+    $index: usize = 0;
+    * index < count {
+        $part = parts + index * 24;
+        $bound: usize = 64;
+        ? load_word(part + 16) == 7 { bound = length(load_word(part + 8)); }
+        ? bound >= 9223372036854775808 - capacity { primitive_allocation_failure(); }
+        capacity = capacity + bound;
+        index = index + 1;
+    }
+    $output = new_text(capacity);
+    $size: usize = 0;
+    index = 0;
+    * index < count {
+        $part = parts + index * 24;
+        $kind = load_word(part + 16);
+        ? kind == 7 {
+            $length = length(load_word(part + 8));
+            primitive_copy_bytes(output + size, load_word(part), length);
+            size = size + length;
+        } ! {
+            size = size + render(output + size, load_wide(part), kind);
+        }
+        index = index + 1;
+    }
+    text_descriptor(output, size)
+}

@@ -1,0 +1,43 @@
+// Gather a logical array into a native buffer. Keep a snapshot across writable
+// callbacks so only changed elements participate in Vita's sharing rules.
+fn call_buffer(callback: usize, array: usize, shared: bool, width: usize, writable: bool) -> usize {
+    $length = array_length(array);
+    ? !writable && width == 4 {
+        $packed = packed_read(array);
+        ? packed != 0 {
+            invoke(callback, packed, length);
+            return array;
+        }
+    }
+    ? length > 9223372036854775807usize / width { allocation_failed(); }
+    $bytes = length * width;
+    $size = bytes;
+    ? size == 0 { size = 1; }
+    $buffer = allocate(size);
+    $index: usize = 0;
+    * index < length {
+        store_element(buffer + index * width, width, array_value(array, index, width));
+        index = index + 1;
+    }
+    ? !writable {
+        invoke(callback, buffer, length);
+        deallocate(buffer);
+        return array;
+    }
+    $snapshot = allocate(size);
+    copy_bytes(snapshot, buffer, bytes);
+    invoke(callback, buffer, length);
+    $result = array;
+    index = 0;
+    * index < length {
+        $offset = index * width;
+        $next = load_element(buffer + offset, width);
+        ? load_element(snapshot + offset, width) != next {
+            result = commit(result, shared, index, next);
+        }
+        index = index + 1;
+    }
+    deallocate(snapshot);
+    deallocate(buffer);
+    result
+}
