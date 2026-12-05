@@ -24,7 +24,7 @@ Choose a logical CPU available on your machine, or omit `--cpu`. Timing needs Py
 
 Vita uses `-O2` and keeps its checked arithmetic and array bounds. C uses Clang `-O2 -ffp-contract=off`, native arrays and the checks in each source. Rust uses `-C opt-level=2 -C overflow-checks=yes` and safe indexing. Compilers may optimize operations that have no observable effect. Array layout, allocation strategy and standard-library costs are part of what these tests measure. For a narrower look at detachment costs and malloc counts, use the [packed-array microbenchmark](../packed-array-sharing.py).
 
-Vita’s current array syntax requires literals to initialize the numeric workspaces. Before compilation, `materialize.py` expands the fixed-size sieve buffers, independent matrix rows and 256-element quicksort blocks. Each binary still initializes its working data at runtime. Rebuild for each matrix dimension or quicksort capacity.
+Vita’s current array syntax requires literals to initialize the numeric workspaces. Before compilation, `materialize.py` expands the fixed-size sieve buffers, independent matrix rows and quicksort pages of 64 independent 256-element blocks. Each binary still initializes its working data at runtime. Rebuild for each matrix dimension or quicksort capacity.
 
 For large-input checks without collecting repeated timings:
 

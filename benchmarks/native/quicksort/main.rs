@@ -1,20 +1,20 @@
-fn sort(data: &mut [[usize; 256]], mut lo: usize, mut hi: usize) {
+fn sort(data: &mut [[[usize; 256]; 64]], mut lo: usize, mut hi: usize) {
     while hi - lo > 1 {
         let pivot_index = lo + (hi - lo) / 2;
         let last = hi - 1;
-        let pivot = data[pivot_index / 256][pivot_index % 256];
-        data[pivot_index / 256][pivot_index % 256] = data[last / 256][last % 256];
+        let pivot = data[pivot_index / 16384][(pivot_index / 256) % 64][pivot_index % 256];
+        data[pivot_index / 16384][(pivot_index / 256) % 64][pivot_index % 256] = data[last / 16384][(last / 256) % 64][last % 256];
         let mut at = lo;
         for i in lo..last {
-            let value = data[i / 256][i % 256];
+            let value = data[i / 16384][(i / 256) % 64][i % 256];
             if value < pivot {
-                data[i / 256][i % 256] = data[at / 256][at % 256];
-                data[at / 256][at % 256] = value;
+                data[i / 16384][(i / 256) % 64][i % 256] = data[at / 16384][(at / 256) % 64][at % 256];
+                data[at / 16384][(at / 256) % 64][at % 256] = value;
                 at += 1;
             }
         }
-        data[last / 256][last % 256] = data[at / 256][at % 256];
-        data[at / 256][at % 256] = pivot;
+        data[last / 16384][(last / 256) % 64][last % 256] = data[at / 16384][(at / 256) % 64][at % 256];
+        data[at / 16384][(at / 256) % 64][at % 256] = pivot;
 
         // Recurse on the smaller partition to bound stack depth.
         if at - lo < hi - at - 1 {
@@ -30,18 +30,18 @@ fn sort(data: &mut [[usize; 256]], mut lo: usize, mut hi: usize) {
 fn main() {
     let size: usize = std::env::args().nth(1).unwrap().parse().unwrap();
     assert!((1..=10_000_000).contains(&size));
-    let mut data = vec![[0; 256]; size.div_ceil(256)];
+    let mut data = vec![[[0; 256]; 64]; size.div_ceil(16384)];
 
     let mut state = 1;
     for i in 0..size {
         state = (state * 48271) % 2147483647;
-        data[i / 256][i % 256] = state;
+        data[i / 16384][(i / 256) % 64][i % 256] = state;
     }
 
     sort(&mut data, 0, size);
     let mut checksum = 0;
     for i in 0..size {
-        checksum = (checksum + (i + 1) * data[i / 256][i % 256]) % 1000000007;
+        checksum = (checksum + (i + 1) * data[i / 16384][(i / 256) % 64][i % 256]) % 1000000007;
     }
     println!("{checksum}");
 }

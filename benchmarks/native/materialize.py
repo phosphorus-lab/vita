@@ -18,6 +18,6 @@ def materialize(case: str, size: int, source: str) -> str:
         return source.replace("[0.0 /* row */]", "[" + "0.0," * size + "]").replace(
             "[row() /* rows */]", "[" + "row()," * size + "]"
         )
-    return source.replace("[0 /* block */]", "[" + "0," * 256 + "]").replace(
-        "[block() /* blocks */]", "[" + "block()," * ((size + 255) // 256) + "]"
-    )
+    return (source.replace("[0 /* block */]", "[" + "0," * 256 + "]")
+            .replace("[block() /* page */]", "[" + "block()," * 64 + "]")
+            .replace("[page() /* pages */]", "[" + "page()," * ((size + 16383) // 16384) + "]"))
