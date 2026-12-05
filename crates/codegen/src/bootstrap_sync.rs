@@ -1,78 +1,33 @@
-use crate::bootstrap::{WORD, lower};
 use std::{fmt::Write, sync::OnceLock};
-use vita_core::ir::{Scalar, Type};
-
-const I64: Scalar = Scalar::Integer {
-    bits: 64,
-    signed: true,
-};
 
 fn sync() -> &'static str {
     static IR: OnceLock<String> = OnceLock::new();
     IR.get_or_init(|| {
-        lower(
-            include_str!("../../../runtime/bootstrap/sync.vita"),
-            "sync",
-            &[
-                ("sync_allocate", &[WORD], Type::Scalar(WORD)),
-                ("deallocate", &[WORD], Type::Unit),
-                ("load_word", &[WORD], Type::Scalar(WORD)),
-                ("store_word", &[WORD, WORD], Type::Unit),
-                ("sync_tls_get", &[], Type::Scalar(WORD)),
-                ("sync_tls_set", &[WORD], Type::Unit),
-                ("sync_load_integer", &[WORD], Type::Scalar(I64)),
-                ("sync_store_integer", &[WORD, I64], Type::Unit),
-                ("sync_unsigned", &[I64], Type::Scalar(WORD)),
-                ("sync_lock_init", &[WORD, WORD], Type::Unit),
-                ("sync_lock_destroy", &[WORD], Type::Unit),
-                ("sync_lock", &[WORD], Type::Unit),
-                ("sync_unlock", &[WORD], Type::Unit),
-                ("sync_invalid_transition", &[], Type::Unit),
-                ("sync_atomic_load", &[WORD], Type::Scalar(I64)),
-                ("sync_atomic_store", &[WORD, I64], Type::Unit),
-                (
-                    "sync_atomic_cas",
-                    &[WORD, I64, I64],
-                    Type::Scalar(Scalar::Bool),
-                ),
-            ],
-        )
-        .replace("@__vita_raw_sync_load_integer(", "@__vita_raw_load_word(")
-        .replace("@__vita_raw_sync_store_integer(", "@__vita_raw_store_word(")
+        crate::bootstrap::modules::SYNC
+            .lower()
+            .replace("@__vita_raw_sync_load_integer(", "@__vita_raw_load_word(")
+            .replace("@__vita_raw_sync_store_integer(", "@__vita_raw_store_word(")
     })
 }
 
 fn thread() -> &'static str {
     static IR: OnceLock<String> = OnceLock::new();
     IR.get_or_init(|| {
-        lower(
-            include_str!("../../../runtime/bootstrap/thread.vita"),
-            "thread",
-            &[
-                ("load_word", &[WORD], Type::Scalar(WORD)),
-                ("store_word", &[WORD, WORD], Type::Unit),
-                ("thread_registry_current", &[], Type::Scalar(WORD)),
-                ("thread_registry_swap", &[WORD], Type::Scalar(WORD)),
-                ("thread_load_integer", &[WORD], Type::Scalar(I64)),
-                ("thread_store_integer", &[WORD, I64], Type::Unit),
-                ("thread_invoke", &[WORD, WORD, I64], Type::Scalar(I64)),
-                ("thread_spawn", &[WORD, WORD], Type::Scalar(I64)),
-                ("thread_join", &[WORD], Type::Unit),
-            ],
-        )
-        .replace(
-            "@__vita_raw_thread_registry_current(",
-            "@__vita_rt_sync_sync_current(",
-        )
-        .replace(
-            "@__vita_raw_thread_registry_swap(",
-            "@__vita_rt_sync_sync_swap(",
-        )
-        .replace("@__vita_raw_thread_load_integer(", "@__vita_raw_load_word(")
-        .replace(
-            "@__vita_raw_thread_store_integer(",
-            "@__vita_raw_store_word(",
-        )
+        crate::bootstrap::modules::THREAD
+            .lower()
+            .replace(
+                "@__vita_raw_thread_registry_current(",
+                "@__vita_rt_sync_sync_current(",
+            )
+            .replace(
+                "@__vita_raw_thread_registry_swap(",
+                "@__vita_rt_sync_sync_swap(",
+            )
+            .replace("@__vita_raw_thread_load_integer(", "@__vita_raw_load_word(")
+            .replace(
+                "@__vita_raw_thread_store_integer(",
+                "@__vita_raw_store_word(",
+            )
     })
 }
 

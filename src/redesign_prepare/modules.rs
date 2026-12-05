@@ -1020,6 +1020,36 @@ pub(crate) fn analyze(
     overlays: &HashMap<PathBuf, String>,
     hovers: &mut Vec<crate::redesign::HoverInfo>,
 ) -> Result<(), crate::EditorDiagnostic> {
+    if let Some(module) = crate::llvm::bootstrap::modules::for_path(path) {
+        // Bootstrap diagnostics and local types come from the same by-value checker as native codegen.
+        let starts: Vec<_> = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        let hovers = std::cell::RefCell::new(hovers);
+        return module
+            .check(source, &|name, span, ty| {
+                if let Some(line) = starts.get(span.line.saturating_sub(1)) {
+                    let start = line + span.column.saturating_sub(1);
+                    let end = start + name.len();
+                    if source.get(start..end) == Some(name) {
+                        hovers.borrow_mut().push(crate::redesign::HoverInfo {
+                            start,
+                            end,
+                            ty: ty.to_string(),
+                        });
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|diagnostic| {
+                LocatedDiagnostic {
+                    path: path.to_owned(),
+                    span: diagnostic_range(source, diagnostic.span),
+                    diagnostic,
+                }
+                .into()
+            });
+    }
     let mut program = parse(path, source)?;
     let mut loader = Loader::new(path, source);
     loader.overlays = overlays

@@ -144,6 +144,13 @@ fn resolve(
 }
 
 pub fn check(module: syntax::Module) -> Result<ir::Program, Diagnostic> {
+    check_with_local_types(module, &|_, _, _| {})
+}
+
+pub(crate) fn check_with_local_types(
+    module: syntax::Module,
+    observe: &dyn Fn(&str, Span, &Type),
+) -> Result<ir::Program, Diagnostic> {
     let structs = structs(&module.structs)?;
     let enums = enums(&module.enums, &structs)?;
     let mut functions = module.functions;
@@ -269,6 +276,7 @@ pub fn check(module: syntax::Module) -> Result<ir::Program, Diagnostic> {
             };
             let result = instantiate(&function.result, &bindings);
             let mut checker = Checker {
+                observe,
                 signatures: &signatures,
                 names: &names,
                 structs: &structs,
@@ -395,6 +403,7 @@ fn reject_cycles(
 }
 
 struct Checker<'context> {
+    observe: &'context dyn Fn(&str, Span, &Type),
     signatures: &'context [Signature],
     names: &'context HashMap<String, usize>,
     structs: &'context [ir::StructDefinition],
@@ -515,11 +524,16 @@ impl Checker<'_> {
     }
 
     fn lookup(&self, name: &str, span: Span) -> Result<usize, Diagnostic> {
-        self.scopes
+        let local = self
+            .scopes
             .iter()
             .rev()
             .find_map(|scope| scope.get(name).copied())
-            .ok_or_else(|| Diagnostic::new(span, format!("unknown or out-of-scope local `{name}`")))
+            .ok_or_else(|| {
+                Diagnostic::new(span, format!("unknown or out-of-scope local `{name}`"))
+            })?;
+        (self.observe)(name, span, &self.locals[local].ty);
+        Ok(local)
     }
 
     fn mutable_storage(&self, local: usize) -> bool {
@@ -624,6 +638,7 @@ impl Checker<'_> {
             ));
         }
         let index = self.locals.len();
+        (self.observe)(name, span, &ty);
         scope.insert(name.to_string(), index);
         self.moved.resize(self.locals.len() + 1, false);
         self.depths.push(self.loops.len());

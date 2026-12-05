@@ -281,6 +281,15 @@ fn execute_inner(
         .build(Path::new(source_path), &source)
         .map_err(problem);
     }
+    if command == "check"
+        && frontend == Frontend::Redesign
+        && let Some(module) = crate::llvm::bootstrap::modules::for_path(Path::new(source_path))
+    {
+        module
+            .check(&source, &|_, _, _| {})
+            .map_err(|e| problem(format!("{source_path}:{e}")))?;
+        return Ok(());
+    }
     let program = match frontend {
         Frontend::Foundation => crate::compile(&source),
         Frontend::Redesign => crate::redesign_prepare::compile_path(

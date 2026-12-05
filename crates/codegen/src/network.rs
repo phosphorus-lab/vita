@@ -1,54 +1,12 @@
+use crate::bootstrap::host_object_ir;
 use std::fmt::Write;
 use std::sync::OnceLock;
-
-use vita_core::ir::{Scalar, Type};
-
-use crate::bootstrap::{WORD, host_object_ir, lower};
-
-const LONG: Scalar = Scalar::Integer {
-    bits: 64,
-    signed: true,
-};
 
 pub(super) fn native_bridge() -> &'static str {
     static IR: OnceLock<String> = OnceLock::new();
     IR.get_or_init(|| {
         let mut ir = include_str!("network_abi.ll").to_owned();
-        ir.push_str(&lower(
-            include_str!("../../../runtime/bootstrap/network.vita"),
-            "network",
-            &[
-                ("allocate", &[WORD], Type::Scalar(WORD)),
-                ("deallocate", &[WORD], Type::Unit),
-                ("load_word", &[WORD], Type::Scalar(WORD)),
-                ("store_word", &[WORD, WORD], Type::Unit),
-                ("copy_bytes", &[WORD, WORD, WORD], Type::Unit),
-                ("net_registry", &[], Type::Scalar(WORD)),
-                ("net_retain", &[WORD], Type::Unit),
-                ("net_strlen", &[WORD], Type::Scalar(WORD)),
-                ("net_entropy", &[WORD], Type::Scalar(Scalar::Bool)),
-                ("net_byte", &[WORD], Type::Scalar(WORD)),
-                ("net_store_byte", &[WORD, WORD], Type::Unit),
-                ("net_load_int", &[WORD], Type::Scalar(WORD)),
-                ("net_signed", &[WORD], Type::Scalar(LONG)),
-                ("net_unsigned", &[LONG], Type::Scalar(WORD)),
-                ("net_getaddrinfo", &[WORD, WORD, WORD, WORD], Type::Scalar(WORD)),
-                ("net_freeaddrinfo", &[WORD], Type::Unit),
-                ("net_nameinfo", &[WORD, WORD, WORD], Type::Scalar(Scalar::Bool)),
-                ("net_socket", &[WORD, WORD, WORD], Type::Scalar(LONG)),
-                ("net_reuse", &[LONG], Type::Unit),
-                ("net_bind", &[LONG, WORD, WORD], Type::Scalar(LONG)),
-                ("net_connect", &[LONG, WORD, WORD], Type::Scalar(LONG)),
-                ("net_listen", &[LONG, WORD], Type::Scalar(LONG)),
-                ("net_accept", &[LONG, WORD], Type::Scalar(LONG)),
-                ("net_errno", &[], Type::Scalar(LONG)),
-                ("net_getsockname", &[LONG, WORD], Type::Scalar(Scalar::Bool)),
-                ("net_send", &[LONG, WORD, WORD, WORD], Type::Scalar(LONG)),
-                ("net_sendto", &[LONG, WORD, WORD, WORD, WORD, WORD], Type::Scalar(LONG)),
-                ("net_recv", &[LONG, WORD, WORD, WORD], Type::Scalar(LONG)),
-                ("net_close_fd", &[LONG], Type::Scalar(LONG)),
-            ],
-        ));
+        ir.push_str(&crate::bootstrap::modules::NETWORK.lower());
         for name in ["bind", "connect"] {
             writeln!(
                 ir,

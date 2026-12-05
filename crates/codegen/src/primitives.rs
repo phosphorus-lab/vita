@@ -1,8 +1,5 @@
 use std::fmt::Write;
 use std::sync::OnceLock;
-use vita_core::ir::Type;
-
-use super::bootstrap::{WIDE, WORD};
 
 use vita_core::ir::PrimitiveOp;
 
@@ -47,29 +44,7 @@ pub(super) fn emit_runtime(output: &mut String) {
     output.push_str(include_str!("primitive_abi.ll"));
     output.push_str(super::host_services::hex_kernel());
     output.push_str(include_str!("hex_native.ll"));
-    output.push_str(IR.get_or_init(|| {
-        super::bootstrap::lower(
-            include_str!("../../../runtime/bootstrap/primitives.vita"),
-            "primitives",
-            &[
-                ("allocate", &[WORD], Type::Scalar(WORD)),
-                ("deallocate", &[WORD], Type::Unit),
-                ("load_word", &[WORD], Type::Scalar(WORD)),
-                ("store_word", &[WORD, WORD], Type::Unit),
-                ("load_wide", &[WORD], Type::Scalar(WIDE)),
-                ("store_wide", &[WORD, WIDE], Type::Unit),
-                ("load_byte", &[WORD], Type::Scalar(WORD)),
-                ("store_byte", &[WORD, WORD], Type::Unit),
-                ("narrow_word", &[WIDE], Type::Scalar(WORD)),
-                ("widen_word", &[WORD], Type::Scalar(WIDE)),
-                ("text_descriptor", &[WORD, WORD], Type::Scalar(WIDE)),
-                ("primitive_copy_bytes", &[WORD, WORD, WORD], Type::Unit),
-                ("primitive_allocation_failure", &[], Type::Unit),
-                ("parse_float", &[WORD, WORD, WORD], Type::Scalar(WORD)),
-                ("format_float", &[WORD, WIDE, WORD], Type::Scalar(WORD)),
-            ],
-        )
-    }));
+    output.push_str(IR.get_or_init(|| crate::bootstrap::modules::PRIMITIVES.lower()));
 }
 
 impl Emitter<'_, '_> {

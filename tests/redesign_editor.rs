@@ -152,3 +152,54 @@ fn venus_imports_follow_each_project_and_share_editor_overlays() {
             .contains("both a local module and a Venus dependency")
     );
 }
+
+#[test]
+fn bootstrap_sources_check_with_their_native_abi() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/bootstrap");
+    for entry in dir.read_dir().unwrap() {
+        let file = entry.unwrap().path();
+        if file.extension().is_some_and(|ext| ext == "vita") {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let result = analyze_redesign_buffer(&file, &text, &HashMap::new());
+            assert!(
+                result.diagnostic.is_none(),
+                "{}: {:?}",
+                file.display(),
+                result.diagnostic
+            );
+        }
+    }
+    let host = dir.join("host_services.vita");
+    let source = "// 🌱\nfn n(a: usize) -> i64 { $count = entropy_read(a, a); count }";
+    let result = analyze_redesign_buffer(&host, source, &HashMap::new());
+    assert!(result.diagnostic.is_none());
+    assert!(
+        result
+            .hovers
+            .iter()
+            .any(|h| h.start == source.rfind("count").unwrap() && h.ty == "i64")
+    );
+
+    let typo = source.replace("entropy_read", "entropy_typo");
+    let error = analyze_redesign_buffer(&host, &typo, &HashMap::new())
+        .diagnostic
+        .unwrap();
+    assert_eq!(&typo[error.start..error.end], "entropy_typo");
+    assert!(error.message.contains("entropy_typo"));
+    let bad = source.replace("entropy_read(a, a)", "entropy_read(true, a)");
+    assert!(
+        analyze_redesign_buffer(&host, &bad, &HashMap::new())
+            .diagnostic
+            .is_some()
+    );
+
+    for outside in [
+        dir.join("memory.vita"),
+        dir.parent().unwrap().join("example.vita"),
+    ] {
+        let error = analyze_redesign_buffer(&outside, source, &HashMap::new())
+            .diagnostic
+            .unwrap();
+        assert!(error.message.contains("entropy_read"), "{error:?}");
+    }
+}

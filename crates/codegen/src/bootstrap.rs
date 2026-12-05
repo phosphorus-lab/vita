@@ -1,3 +1,4 @@
+pub mod modules;
 // Runtime code is compiled once by the same by-value Checked IR emitter used
 // for foundation functions. It cannot allocate a Vita cell to implement one.
 use super::{Emitter, Globals, encode_text};
@@ -60,60 +61,16 @@ pub(super) const WIDE: Scalar = Scalar::Integer {
 pub(super) fn memory() -> &'static str {
     use std::sync::OnceLock;
     static IR: OnceLock<String> = OnceLock::new();
-    IR.get_or_init(|| {
-        lower(
-            include_str!("../../../runtime/bootstrap/memory.vita"),
-            "memory",
-            &[
-                ("allocate", &[WORD], Type::Scalar(WORD)),
-                ("deallocate", &[WORD], Type::Unit),
-                ("load_word", &[WORD], Type::Scalar(WORD)),
-                ("store_word", &[WORD, WORD], Type::Unit),
-                ("load_wide", &[WORD], Type::Scalar(WIDE)),
-                ("store_wide", &[WORD, WIDE], Type::Unit),
-                ("load_flag", &[WORD], Type::Scalar(Scalar::Bool)),
-                ("store_flag", &[WORD, Scalar::Bool], Type::Unit),
-                ("release_text", &[WIDE], Type::Unit),
-            ],
-        )
-    })
+    IR.get_or_init(|| crate::bootstrap::modules::MEMORY.lower())
 }
 
 pub(super) fn text_storage() -> &'static str {
     static IR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    IR.get_or_init(|| {
-        lower(
-            include_str!("../../../runtime/bootstrap/text.vita"),
-            "text",
-            &[
-                ("allocate", &[WORD], Type::Scalar(WORD)),
-                ("deallocate", &[WORD], Type::Unit),
-                ("load_word", &[WORD], Type::Scalar(WORD)),
-                ("store_word", &[WORD, WORD], Type::Unit),
-                ("copy_bytes", &[WORD, WORD, WORD], Type::Unit),
-                ("text_address", &[WIDE], Type::Scalar(WORD)),
-                ("make_text", &[WORD, WORD], Type::Scalar(WIDE)),
-            ],
-        )
-    })
+    IR.get_or_init(|| crate::bootstrap::modules::TEXT.lower())
 }
 
 pub fn stack_object_ir() -> String {
-    let int = Scalar::Integer {
-        bits: 32,
-        signed: true,
-    };
-    let body = lower(
-        include_str!("../../../runtime/bootstrap/stack.vita"),
-        "stack",
-        &[
-            ("current_thread", &[], Type::Scalar(WORD)),
-            ("thread_attributes", &[WORD, WORD], Type::Scalar(int)),
-            ("attribute_stack", &[WORD, WORD, WORD], Type::Scalar(int)),
-            ("destroy_attributes", &[WORD], Type::Unit),
-            ("load_word", &[WORD], Type::Scalar(WORD)),
-        ],
-    );
+    let body = crate::bootstrap::modules::STACK.lower();
     format!(
         "target triple = \"{}\"\n{}\n{body}",
         crate::TARGET,
@@ -125,19 +82,7 @@ pub fn stack_object_ir() -> String {
 /// target floating types out of the Rust caller.
 pub fn quad_object_ir() -> String {
     let mut ir = include_str!("quad_abi.ll").to_owned();
-    ir.push_str(&lower(
-        include_str!("../../../runtime/bootstrap/quad.vita"),
-        "quad",
-        &[
-            ("quad_load_byte", &[WORD], Type::Scalar(WORD)),
-            ("quad_load_wide", &[WORD], Type::Scalar(WIDE)),
-            ("quad_from_text", &[WORD, WORD], Type::Scalar(WORD)),
-            ("quad_add", &[WIDE, WIDE], Type::Scalar(WIDE)),
-            ("quad_sub", &[WIDE, WIDE], Type::Scalar(WIDE)),
-            ("quad_mul", &[WIDE, WIDE], Type::Scalar(WIDE)),
-            ("quad_div", &[WIDE, WIDE], Type::Scalar(WIDE)),
-        ],
-    ));
+    ir.push_str(&crate::bootstrap::modules::QUAD.lower());
     for (name, opcode) in [
         ("add", "fadd"),
         ("sub", "fsub"),

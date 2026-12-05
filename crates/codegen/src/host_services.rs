@@ -1,73 +1,9 @@
 use std::sync::OnceLock;
 
-use vita_core::ir::{Scalar, Type};
-
-use crate::bootstrap::{WORD, lower};
-
 pub(super) fn native_bridge() -> &'static str {
     static IR: OnceLock<String> = OnceLock::new();
     IR.get_or_init(|| {
-        let int = Scalar::Integer {
-            bits: 32,
-            signed: true,
-        };
-        let long = Scalar::Integer {
-            bits: 64,
-            signed: true,
-        };
-        let bool_type = Scalar::Bool;
-        let body = lower(
-            include_str!("../../../runtime/bootstrap/host_services.vita"),
-            "host_services",
-            &[
-                ("entropy_read", &[WORD, WORD], Type::Scalar(long)),
-                ("write_bytes", &[int, WORD, WORD], Type::Scalar(long)),
-                ("close_file", &[int], Type::Scalar(int)),
-                ("last_error", &[], Type::Scalar(int)),
-                ("as_word", &[long], Type::Scalar(WORD)),
-                ("read_byte", &[WORD], Type::Scalar(WORD)),
-                ("replacement_mode", &[WORD], Type::Scalar(int)),
-                ("set_mode", &[int, int], Type::Scalar(int)),
-                ("discard_file", &[WORD], Type::Unit),
-                ("rename_file", &[WORD, WORD], Type::Scalar(int)),
-                ("try_allocate", &[WORD], Type::Scalar(WORD)),
-                ("deallocate", &[WORD], Type::Unit),
-                ("copy_bytes", &[WORD, WORD, WORD], Type::Unit),
-                ("write_byte", &[WORD, WORD], Type::Unit),
-                ("reply", &[WORD, WORD, WORD], Type::Scalar(WORD)),
-                ("retain_buffer", &[WORD], Type::Unit),
-                ("host_fail", &[WORD], Type::Unit),
-                ("host_error", &[WORD, WORD, int], Type::Unit),
-                ("host_report", &[WORD, WORD, int], Type::Unit),
-                ("signed_word", &[WORD], Type::Scalar(long)),
-                ("cstr_length", &[WORD], Type::Scalar(WORD)),
-                ("current_directory", &[], Type::Scalar(WORD)),
-                ("resolve_path", &[WORD], Type::Scalar(WORD)),
-                ("stat_mode", &[WORD], Type::Scalar(int)),
-                ("fstat_mode", &[int], Type::Scalar(int)),
-                ("mkdir_os", &[WORD], Type::Scalar(int)),
-                ("open_file", &[WORD, int, int], Type::Scalar(int)),
-                ("reallocate", &[WORD, WORD], Type::Scalar(WORD)),
-                ("read_bytes", &[int, WORD, WORD], Type::Scalar(long)),
-                ("tempfile", &[WORD], Type::Scalar(int)),
-                ("tempdir", &[WORD], Type::Scalar(WORD)),
-                ("rmdir_os", &[WORD], Type::Scalar(int)),
-                ("unlink_os", &[WORD], Type::Scalar(int)),
-                ("directory_locked", &[], Type::Scalar(bool_type)),
-                ("mark_directory_locked", &[], Type::Unit),
-                ("lock_file", &[int], Type::Scalar(int)),
-                ("rename_noreplace", &[WORD, WORD], Type::Scalar(int)),
-                ("arg_count", &[], Type::Scalar(long)),
-                ("arg_value", &[long], Type::Scalar(WORD)),
-                ("format_int", &[WORD, long], Type::Scalar(WORD)),
-                ("get_env", &[WORD], Type::Scalar(WORD)),
-                ("executable_os", &[WORD], Type::Scalar(bool_type)),
-                ("set_env", &[WORD, WORD], Type::Scalar(int)),
-                ("unset_env", &[WORD], Type::Scalar(int)),
-                ("print_stderr", &[WORD, WORD], Type::Unit),
-                ("exit_os", &[long], Type::Unit),
-            ],
-        );
+        let body = crate::bootstrap::modules::HOST_SERVICES.lower();
         let mut ir = format!("{}\n{body}", include_str!("host_services_abi.ll"));
         for name in [
             "cwd",
@@ -124,14 +60,7 @@ pub(super) fn native_bridge() -> &'static str {
 pub(super) fn hex_kernel() -> &'static str {
     static IR: OnceLock<String> = OnceLock::new();
     IR.get_or_init(|| {
-        let body = lower(
-            include_str!("../../../runtime/bootstrap/bytes.vita"),
-            "bytes",
-            &[
-                ("hex_load_byte", &[WORD], Type::Scalar(WORD)),
-                ("hex_store_byte", &[WORD, WORD], Type::Unit),
-            ],
-        );
+        let body = crate::bootstrap::modules::BYTES.lower();
         format!("{}\n{body}", include_str!("hex_abi.ll"))
     })
 }

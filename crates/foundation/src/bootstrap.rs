@@ -50,13 +50,17 @@ fn op(b: a::BinaryOp) -> Binary {
     }
 }
 
-struct Source<'a>(&'a str, std::cell::RefCell<Vec<String>>);
-impl Source<'_> {
+struct Source {
+    lines: Vec<usize>,
+    strings: std::cell::RefCell<Vec<String>>,
+}
+
+impl Source {
     fn span(&self, s: a::Span) -> Span {
-        let prefix = &self.0[..s.start];
+        let line = self.lines.partition_point(|&offset| offset <= s.start);
         Span {
-            line: prefix.bytes().filter(|b| *b == b'\n').count() + 1,
-            column: prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1,
+            line,
+            column: s.start - self.lines[line - 1] + 1,
         }
     }
 
@@ -96,7 +100,7 @@ impl Source<'_> {
                     if text.contains('\0') {
                         return Err(error("a C string literal cannot contain NUL"));
                     }
-                    let mut strings = self.1.borrow_mut();
+                    let mut strings = self.strings.borrow_mut();
                     let index = if let Some(i) = strings.iter().position(|s| s == text) {
                         i
                     } else {
@@ -132,6 +136,11 @@ impl Source<'_> {
         use s::StatementKind as S;
         let mut body = Vec::new();
         for stmt in &b.statements {
+            let span = match stmt {
+                a::Stmt::Bind { name_span, .. } => self.span(*name_span),
+                a::Stmt::Assign { target, .. } => self.span(target.span),
+                _ => span,
+            };
             let kind = match stmt {
                 a::Stmt::Bind {
                     name, ty: t, value, ..
@@ -201,8 +210,22 @@ pub fn compile_bootstrap(
     source: &str,
     bindings: &[(&str, &[Scalar], Type)],
 ) -> Result<(Program, Vec<String>), Diagnostic> {
-    let ast = vita_parser::parse(source).map_err(|e| error(e.message))?;
-    let src = Source(source, Default::default());
+    compile_bootstrap_with_local_types(source, bindings, &|_, _, _| {})
+}
+
+pub fn compile_bootstrap_with_local_types(
+    source: &str,
+    bindings: &[(&str, &[Scalar], Type)],
+    observe: &dyn Fn(&str, Span, &Type),
+) -> Result<(Program, Vec<String>), Diagnostic> {
+    let src = Source {
+        lines: std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+            .collect(),
+        strings: Default::default(),
+    };
+    let ast =
+        vita_parser::parse(source).map_err(|e| Diagnostic::new(src.span(e.span), e.message))?;
     if !ast.body.statements.is_empty() || ast.body.tail.is_some() {
         return Err(error("bootstrap sources may only contain functions"));
     }
@@ -224,7 +247,7 @@ pub fn compile_bootstrap(
                     ty(p.ty
                         .as_ref()
                         .ok_or_else(|| error("missing parameter type"))?)?,
-                    span,
+                    p.name_span.map_or(span, |s| src.span(s)),
                 ))
             })
             .collect::<Result<_, Diagnostic>>()?;
@@ -275,7 +298,7 @@ pub fn compile_bootstrap(
         body: vec![],
         span,
     });
-    let strings = src.1.into_inner();
+    let strings = src.strings.into_inner();
     for index in 0..strings.len() {
         module.functions.push(s::Function {
             name: format!("@cstring{index}"),
@@ -292,5 +315,5 @@ pub fn compile_bootstrap(
             span,
         });
     }
-    Ok((check::check(module)?, strings))
+    Ok((check::check_with_local_types(module, observe)?, strings))
 }

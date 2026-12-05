@@ -1,6 +1,5 @@
-use super::bootstrap::{self, WIDE, WORD};
+use crate::bootstrap;
 use std::{fmt::Write, sync::OnceLock};
-use vita_core::ir::{Scalar::Bool, Type};
 
 pub(super) fn emit_runtime(output: &mut String, layouts: &[(u32, bool)]) {
     if layouts.is_empty() {
@@ -24,25 +23,7 @@ define internal ptr @__vita_buffer_{mode}_{bits}(ptr %foreign, ptr %map, i1 %sha
 
 fn ffi_runtime() -> &'static str {
     static IR: OnceLock<String> = OnceLock::new();
-    IR.get_or_init(|| {
-        bootstrap::lower(
-            include_str!("../../../runtime/bootstrap/ffi.vita"),
-            "ffi",
-            &[
-                ("allocate", &[WORD], Type::Scalar(WORD)),
-                ("deallocate", &[WORD], Type::Unit),
-                ("array_length", &[WORD], Type::Scalar(WORD)),
-                ("packed_read", &[WORD], Type::Scalar(WORD)),
-                ("array_value", &[WORD, WORD, WORD], Type::Scalar(WIDE)),
-                ("load_element", &[WORD, WORD], Type::Scalar(WIDE)),
-                ("store_element", &[WORD, WORD, WIDE], Type::Unit),
-                ("invoke", &[WORD, WORD, WORD], Type::Unit),
-                ("copy_bytes", &[WORD, WORD, WORD], Type::Unit),
-                ("commit", &[WORD, Bool, WORD, WIDE], Type::Scalar(WORD)),
-                ("allocation_failed", &[], Type::Unit),
-            ],
-        )
-    })
+    IR.get_or_init(|| crate::bootstrap::modules::FFI.lower())
 }
 
 pub fn ffi_object_ir() -> String {
