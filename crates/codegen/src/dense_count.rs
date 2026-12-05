@@ -22,7 +22,7 @@ pub(super) enum Bound {
 
 const USIZE: Type = Type::Scalar(Scalar::Usize);
 
-fn increment(statement: &Statement) -> Option<usize> {
+pub(super) fn increment(statement: &Statement) -> Option<usize> {
     if let Statement::Assign { local, value } = statement
         && let ExpressionKind::CheckedBinary {
             operation: Binary::Add,

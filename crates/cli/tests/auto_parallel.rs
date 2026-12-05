@@ -329,3 +329,234 @@ fn array_count_preserves_interpreter_results_and_rejects_effects() {
         }
     }
 }
+
+#[test]
+fn independent_regions_commit_or_replay_against_the_checked_program() {
+    let dir = Scratch::new();
+    let body = r#"
+    $mode = usize::parse(process::arg(1)).unwrap();
+    $end = usize::parse(process::arg(2)).unwrap();
+    $i: usize = 1;
+    $out = a;
+    $other = [ZEROS];
+    $shared = other;
+    print(71);
+    * i < end {
+        $at = i;
+        ? mode == 1 { at = end - i; }
+        ? mode == 2 { at = 0; }
+        $v = a[i] + other[at];
+        ? mode == 2 { out[at] += 1; }! { out[at] += v; }
+        ? out[at] > 0 { other[at] = out[at] + 2; }
+        ? mode == 3 {
+            ? i == 8193 { other[at] = out[at] + 2147483647; }
+        }
+        i += 1;
+    }
+    &a[0] = 8;
+    &a[8192] = 9;
+    print(i); print(out[0]); print(out[8192]); print(other[8192]);
+    print(shared[8192]);
+    "#;
+    let source = format!(
+        "#stdlib::process; fn main() {{ $a = [{}1]; {} }}",
+        "1,".repeat(8193),
+        body.replace("ZEROS", &format!("{}0", "0,".repeat(8193)))
+    );
+    fs::write(dir.0.join("region.vita"), source).unwrap();
+    let vitac = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ir = String::from_utf8(success(vitac(&["emit-llvm", "region.vita", FLAG]))).unwrap();
+    assert!(ir.contains("auto-parallel independent-effects/v1"));
+    assert!(ir.contains("cmpxchg"));
+    // Observe commit separately from dispatch; a retried loop must never
+    // publish a partial result, even after some chunks finish successfully.
+    let marker = "; commit independent-effects/v1";
+    assert_eq!(ir.matches(marker).count(), 1);
+    let instrumented =
+        ir.replace(marker, "call void @record_commit()") + "\ndeclare void @record_commit()\n";
+    fs::write(dir.0.join("region.ll"), instrumented).unwrap();
+    fs::write(
+        dir.0.join("probe.c"),
+        format!("{THREAD_PROBE}\nvoid record_commit(void) {{ fputs(\"commit\\n\", stderr); }}"),
+    )
+    .unwrap();
+    success(
+        Command::new("opt")
+            .current_dir(&dir.0)
+            .args(["-passes=verify", "-disable-output", "region.ll"])
+            .output()
+            .unwrap(),
+    );
+    for level in ["-O0", "-O2"] {
+        success(vitac(&[level, "region.vita", "-o", "serial"]));
+        success(
+            Command::new("clang")
+                .current_dir(&dir.0)
+                .args([
+                    level,
+                    "region.ll",
+                    "probe.c",
+                    "-Wl,--wrap=sched_getaffinity,--wrap=pthread_create,--wrap=pthread_join",
+                    "-pthread",
+                    "-lm",
+                    "-o",
+                    "parallel",
+                ])
+                .output()
+                .unwrap(),
+        );
+        for (mode, end, policy, dispatch, joins, commit) in [
+            ("0", "8194", None, 1, 1, true),
+            ("1", "8194", None, 1, 1, true),
+            ("2", "8194", None, 1, 1, false),
+            ("3", "8194", None, 1, 1, false),
+            ("0", "8195", None, 1, 1, false),
+            ("0", "24576", Some("DENY_FOURTH"), 4, 3, false),
+            ("0", "8194", Some("ONE_CPU"), 0, 0, false),
+            ("0", "8194", Some("DENY_SPAWN"), 1, 0, false),
+            ("0", "45", None, 0, 0, false),
+        ] {
+            let serial = Command::new(dir.0.join("serial"))
+                .args([mode, end])
+                .output()
+                .unwrap();
+            let mut parallel = Command::new(dir.0.join("parallel"));
+            parallel
+                .args([mode, end])
+                .env_remove("ONE_CPU")
+                .env_remove("DENY_SPAWN")
+                .env_remove("THREE_CPUS")
+                .env_remove("DENY_FOURTH");
+            if let Some(policy) = policy {
+                parallel.env(policy, "1");
+            }
+            let actual = parallel.output().unwrap();
+            let mut trace = b"dispatch\n".repeat(dispatch);
+            trace.extend(b"joined\n".repeat(joins));
+            if commit {
+                trace.extend(b"commit\n");
+            }
+            trace.extend(&serial.stderr);
+            assert_eq!(actual.stderr, trace, "{level} {mode} {end} {policy:?}");
+            assert_eq!(actual.status, serial.status);
+            assert_eq!(actual.stdout, serial.stdout);
+            if level == "-O0" && policy.is_none() && serial.status.success() {
+                let interpreted = success(vitac(&[
+                    "run",
+                    "region.vita",
+                    "--fuel",
+                    "8000000",
+                    "--",
+                    mode,
+                    end,
+                ]));
+                assert_eq!(actual.stdout, interpreted);
+            }
+        }
+    }
+}
+
+#[test]
+fn static_partitions_and_opaque_effects_have_distinct_lowerings() {
+    let dir = Scratch::new();
+    let source =
+        "$i:usize=0; $a=[1,2]; $b=[2,1]; $out=[0,0]; * i < 2 { BODY i+=1; } print(out[0]);";
+    for (body, eligible) in [
+        ("out[i] = a[i] + b[i];", true),
+        ("out[i] = a[i] + b[i]; print(i);", false),
+        ("&out[i] = a[i] + b[i];", false),
+        ("out[i] = a[i] + b[i]; i += 1;", false),
+    ] {
+        fs::write(dir.0.join("rule.vita"), source.replace("BODY", body)).unwrap();
+        let ir = success(
+            Command::new(env!("CARGO_BIN_EXE_vitac"))
+                .current_dir(&dir.0)
+                .args(["emit-llvm", "rule.vita", FLAG])
+                .output()
+                .unwrap(),
+        );
+        let ir = String::from_utf8(ir).unwrap();
+        assert_eq!(
+            ir.contains("auto-parallel independent-effects/v1"),
+            eligible,
+            "{body}"
+        );
+        if eligible {
+            let worker = ir
+                .split("define internal i64 @__vita_independent_loop_")
+                .nth(1)
+                .unwrap()
+                .split("\n}")
+                .next()
+                .unwrap();
+            assert!(!worker.contains("cmpxchg"));
+        }
+    }
+}
+
+#[test]
+fn shared_write_grants_stay_on_the_caller() {
+    let dir = Scratch::new();
+    let source = format!(
+        "fn bump(out:i32[], bias:i32) {{
+            $i:usize=0;
+            * i < out.len() {{ out[i] += bias; i += 1; }}
+            print(out[8192]);
+         }}
+         fn main() {{
+            $a=[{}1]; bump(a,3); print(a[8192]); bump(&a,3); print(a[8192]);
+         }}",
+        "1,".repeat(8193)
+    );
+    fs::write(dir.0.join("grant.vita"), source).unwrap();
+    let vitac = |args: &[&str]| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_vitac"))
+                .current_dir(&dir.0)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let expected = vitac(&["run", "grant.vita", "--fuel", "8000000"]);
+    assert_eq!(expected, b"4\n1\n4\n4\n");
+    let ir = vitac(&["emit-llvm", "grant.vita", FLAG]);
+    assert!(String::from_utf8_lossy(&ir).contains("auto-parallel independent-effects/v1"));
+    fs::write(dir.0.join("grant.ll"), ir).unwrap();
+    fs::write(dir.0.join("probe.c"), THREAD_PROBE).unwrap();
+    for level in ["-O0", "-O2"] {
+        success(
+            Command::new("clang")
+                .current_dir(&dir.0)
+                .args([
+                    level,
+                    "grant.ll",
+                    "probe.c",
+                    "-Wl,--wrap=sched_getaffinity,--wrap=pthread_create,--wrap=pthread_join",
+                    "-pthread",
+                    "-lm",
+                    "-o",
+                    "grant",
+                ])
+                .output()
+                .unwrap(),
+        );
+        let actual = Command::new(dir.0.join("grant"))
+            .env_remove("ONE_CPU")
+            .env_remove("DENY_SPAWN")
+            .env_remove("THREE_CPUS")
+            .env_remove("DENY_FOURTH")
+            .output()
+            .unwrap();
+        assert!(actual.status.success());
+        assert_eq!(actual.stdout, expected);
+        // Only the call with ordinary CoW writes dispatches.
+        assert_eq!(actual.stderr, b"dispatch\njoined\n");
+    }
+}

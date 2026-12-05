@@ -6,6 +6,9 @@ mod buffer;
 mod dense_array;
 mod dense_count;
 mod dense_stride;
+mod loop_effects;
+mod parallel_map;
+mod parallel_region;
 pub mod process;
 pub use buffer::ffi_object_ir;
 mod host;
@@ -392,6 +395,9 @@ fn emit_module(
     if globals.print_char {
         output.push_str(scalars::PRINT_CHAR);
     }
+    if globals.parallel_journals {
+        output.push_str("declare ptr @calloc(i64, i64)\n");
+    }
     if !globals.count_workers.is_empty() {
         output.push_str(include_str!("auto_parallel.ll"));
         for worker in &globals.count_workers {
@@ -587,6 +593,7 @@ fn ty(ty: &Type) -> String {
 struct Globals {
     auto_parallel: bool,
     count_workers: Vec<String>,
+    parallel_journals: bool,
     threads: bool,
     sync: bool,
     thread_count: bool,
@@ -692,6 +699,7 @@ struct Emitter<'program, 'globals> {
     output: String,
     register: usize,
     next_label: usize,
+    worker: Option<parallel_region::Worker>,
     current_label: String,
     terminated: bool,
     loops: Vec<(String, String, usize)>,
@@ -719,6 +727,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             output: String::new(),
             register: 0,
             next_label: 0,
+            worker: None,
             current_label: "entry".to_string(),
             terminated: false,
             loops: Vec::new(),
@@ -773,6 +782,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     fn guard(&mut self, condition: &str, kind: FailureKind, span: Span) {
         let success = self.fresh_label();
+        if self.worker.is_some() {
+            self.conditional(condition, &success, "retry");
+            self.label(&success);
+            return;
+        }
         let failure = self.fresh_label();
         self.conditional(condition, &success, &failure);
         self.label(&failure);
@@ -1184,6 +1198,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let at = self.expression(index)?;
         let valid = self.value(format!("icmp ult i64 {at}, {length}"));
         self.guard(&valid, FailureKind::Bounds, index.span);
+        parallel_region::claim(self, local, &at);
         Some(self.value(format!(
             "getelementptr inbounds i{bits}, ptr %slot.{local}, i64 {at}"
         )))
@@ -1687,6 +1702,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 shared,
                 span,
             } => {
+                if self.worker.as_ref().is_some_and(|w| w.journals(*local)) {
+                    return parallel_map::store(self, *local, index, value, *compound, *span);
+                }
                 if self.dense_arrays.contains_key(local) {
                     return self.dense_array_update(*local, index, value, *compound, *span);
                 }
@@ -1707,6 +1725,19 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 shared,
                 span,
             } => {
+                if self.worker.as_ref().is_some_and(|w| w.journals(*local)) {
+                    let [CellProjection::Index(index)] = path.as_slice() else {
+                        unreachable!("verified scalar projection")
+                    };
+                    return parallel_map::store(
+                        self,
+                        *local,
+                        index,
+                        dense_array::fresh_element(value)?,
+                        None,
+                        *span,
+                    );
+                }
                 if self.dense_arrays.contains_key(local) {
                     let [CellProjection::Index(index)] = path.as_slice() else {
                         unreachable!("dense array rebind must have one index");
@@ -1803,6 +1834,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 shared,
                 span,
             } => {
+                if self.worker.as_ref().is_some_and(|w| w.journals(*local)) {
+                    let [CellProjection::Index(index)] = path.as_slice() else {
+                        unreachable!("verified scalar projection")
+                    };
+                    return parallel_map::store(self, *local, index, value, *compound, *span);
+                }
                 if self.dense_arrays.contains_key(local) {
                     let [CellProjection::Index(index)] = path.as_slice() else {
                         unreachable!("dense array update must have one index");
@@ -2062,6 +2099,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let start = self.expression(start)?;
                 let end = self.expression(end)?;
                 self.line(format!("store i64 {start}, ptr %slot.{index}"));
+                let joined = parallel_region::emit_for(self, *index, &start, &end, body);
                 let header = self.fresh_label();
                 let body_label = self.fresh_label();
                 let step = self.fresh_label();
@@ -2087,11 +2125,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     self.branch(&header);
                 }
                 self.label(&exit);
+                if let Some(joined) = joined {
+                    self.branch(&joined);
+                    self.label(&joined);
+                }
             }
             Statement::While {
                 condition, body, ..
             } => {
                 let optimized_exit = auto_parallel::emit(self, condition, body)
+                    .or_else(|| parallel_region::emit_while(self, condition, body))
                     .or_else(|| dense_count::emit(self, condition, body))
                     .or_else(|| dense_stride::emit(self, condition, body));
                 let header = self.fresh_label();
@@ -2423,6 +2466,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             ExpressionKind::CellRead(cell) => {
                 if let Some(value) = self.read_dense_array(cell)? {
                     return Some(value);
+                }
+                if self.worker.is_some() {
+                    return parallel_region::borrowed_read(self, cell);
                 }
                 if expression.ty == Type::Scalar(PACKED_I32)
                     && let Some(value) = self.read_array_i32(cell)?

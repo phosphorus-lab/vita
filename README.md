@@ -20,7 +20,11 @@ Both runs print `20`, `25`, and `65` on separate lines. The example passes an ar
 
 ### Experimental automatic parallelization
 
-Compile a hosted executable with `vitac -O2 --experimental-auto-parallel main.vita -o main` to let the compiler split eligible counting loops across up to eight threads. Eligible loops include counts over a read-only managed i32 array or slice, such as `flags[i] == 0`. This is opt-in and requires no Vita source annotations. The [range-count example and benchmark](benchmarks/auto-parallel/README.md) show the accepted loop, runtime guards and how to measure it under a fixed CPU budget.
+Build with `vitac -O2 --experimental-auto-parallel main.vita -o main` to enable automatic loop partitioning on up to eight CPUs. Write the loop normally. The compiler analyzes reads and writes in the checked loop body, including local scalar calculations, branches, and updates to multiple arrays. For example, it can split `out[i] = a[i] + b[i]` and use the result again later in the same iteration.
+
+For a bounded range, direct accesses to element `i` belong to one partition. For indirect accesses to a writable array, workers claim each visited element before reading or writing. If two partitions touch the same such element, the compiler-generated code discards the staged changes and runs the original loop. Arithmetic and bounds errors also replay in source order. Managed i32 arrays and slices retain their copy-on-write behavior. Workers stage ordinary writes, and the caller commits only touched elements after joining. Dense arrays use temporary snapshots. These checks and temporary buffers have a cost. This path considers ranges of at least 8,192 iterations.
+
+The analysis currently handles unit-step `usize` ranges, scalar expressions and local bindings, conditional blocks, and one-dimensional dense integer or managed i32 arrays. Calls with unknown effects, I/O, shared writes, and unrecognized updates to loop-carried scalars keep sequential execution. The specialized counting reductions have their own safety guards and thresholds. See the [range-count benchmark](benchmarks/auto-parallel/README.md) for measurement under a fixed CPU budget.
 
 ## Language
 
