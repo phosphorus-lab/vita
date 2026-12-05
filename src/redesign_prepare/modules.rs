@@ -1064,6 +1064,13 @@ pub(crate) fn analyze(
     }
     let mut program = parse(path, source)?;
     let mut loader = Loader::new(path, source);
+    let file = file_identity(path);
+    if !loader.is_stdlib(&file)
+        && let Some((root, members)) = super::stdlib::editor_checkout(&file)
+    {
+        loader.stdlib = Some(root);
+        loader.checkout_planets = Some(members);
+    }
     loader.overlays = overlays
         .iter()
         .map(|(path, source)| (file_identity(path), (path.as_path(), source.as_str())))

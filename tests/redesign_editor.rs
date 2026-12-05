@@ -239,3 +239,48 @@ fn main() {
         assert_eq!((*start, *end), (expected, expected + 3));
     }
 }
+
+#[test]
+fn editor_uses_the_open_planets_checkout_for_private_and_sibling_imports() {
+    let scratch = redesign_support::Scratch::new();
+    let root = &scratch.0;
+    let write = |file: &str, text: &str| {
+        let file = root.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("crates/codegen/src/bootstrap.rs", "");
+    write(
+        "venus.toml",
+        "[workspace.members]\nmem = \"modules/mem\"\nmath = \"modules/math\"",
+    );
+    for name in ["mem", "math", "outside"] {
+        write(
+            &format!("modules/{name}/venus.toml"),
+            &format!("[project]\nname = \"{name}\"\nnamespace = \"stdlib\""),
+        );
+    }
+    let math = root.join("modules/math/src/lib.vita");
+    write(
+        "modules/math/src/lib.vita",
+        "@fn local_only() -> i32 { 42 }",
+    );
+    let source = "#stdlib::{storage, math}; @fn sample() { storage::copy(math::local_only()) }";
+    let analyze = |file: &str| analyze_redesign_buffer(&root.join(file), source, &HashMap::new());
+    let local = analyze("modules/mem/src/lib.vita");
+    assert!(local.diagnostic.is_none(), "{:?}", local.diagnostic);
+    assert!(
+        local
+            .symbols
+            .iter()
+            .any(|symbol| matches!(&symbol.declaration.target,
+        vita::EditorTarget::Source {path,..} if path == &math))
+    );
+    assert!(
+        analyze("modules/outside/src/lib.vita")
+            .diagnostic
+            .unwrap()
+            .message
+            .contains("storage")
+    );
+}
