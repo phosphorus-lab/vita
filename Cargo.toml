@@ -6,6 +6,7 @@ description = "An experimental Checked IR interpreter and LLVM compiler for Vita
 publish = false
 
 [workspace]
+default-members = [".", "crates/cli"]
 members = ["crates/cli", "crates/parser", "crates/vita", "crates/codegen", "crates/lsp"]
 
 [dependencies]
