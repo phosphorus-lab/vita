@@ -94,24 +94,28 @@ impl Checker<'_, '_> {
                 span,
             )));
         }
-        if target == "str" && name == "slice" {
-            let [text, from, to] = arguments else {
-                return Err(Diagnostic::new(
-                    span,
-                    "str::slice expects a str and two usize byte offsets",
-                ));
+        if target == "str" && matches!(name.as_str(), "slice" | "replace") {
+            let [first, second, third] = arguments else {
+                let message = if name == "slice" {
+                    "str::slice expects a str and two usize byte offsets"
+                } else {
+                    "str::replace expects three str arguments"
+                };
+                return Err(Diagnostic::new(span, message));
+            };
+            let (op, parameter) = if name == "slice" {
+                (PrimitiveOp::TextSlice, Scalar::Usize)
+            } else {
+                (PrimitiveOp::TextReplace, Scalar::Str)
             };
             let args = vec![
-                self.scalar(text, Some(Scalar::Str))?,
-                self.scalar(from, Some(Scalar::Usize))?,
-                self.scalar(to, Some(Scalar::Usize))?,
+                self.scalar(first, Some(Scalar::Str))?,
+                self.scalar(second, Some(parameter))?,
+                self.scalar(third, Some(parameter))?,
             ];
             return Ok(Some(expression(
                 Type::Scalar(Scalar::Str),
-                IrExpr::Primitive {
-                    op: PrimitiveOp::TextSlice,
-                    args,
-                },
+                IrExpr::Primitive { op, args },
                 span,
             )));
         }
@@ -206,21 +210,22 @@ impl Checker<'_, '_> {
         span: Span,
     ) -> Result<Expression, Diagnostic> {
         use PrimitiveOp::*;
-        let (op, parameter, result) = match (scalar, name) {
-            (ty, "abs") if ty.signed() || ty.floating() => (Abs, None, ty),
-            (ty, "min") if ty.integer() => (Min, Some(ty), ty),
-            (ty, "max") if ty.integer() => (Max, Some(ty), ty),
-            (ty, "sqrt") if ty.floating() => (Sqrt, None, ty),
-            (ty, "is_nan") if ty.floating() => (IsNan, None, Scalar::Bool),
-            (ty, "is_finite") if ty.floating() => (IsFinite, None, Scalar::Bool),
-            (Scalar::Char, "is_whitespace") => (IsWhitespace, None, Scalar::Bool),
-            (Scalar::Char, "is_ascii_digit") => (IsAsciiDigit, None, Scalar::Bool),
-            (Scalar::Str, "trim") => (Trim, None, Scalar::Str),
-            (Scalar::Str, "contains") => (Contains, Some(Scalar::Str), Scalar::Bool),
-            (Scalar::Str, "check_offset") => (TextCheckOffset, Some(Scalar::Usize), Scalar::Usize),
-            (Scalar::Str, "byte_at") => (ByteAt, Some(Scalar::Usize), Scalar::Usize),
-            (Scalar::Str, "byte_len") => (ByteLen, None, Scalar::Usize),
-            (Scalar::Str, "char_count") => (CharCount, None, Scalar::Usize),
+        let (op, parameters, result) = match (scalar, name) {
+            (ty, "abs") if ty.signed() || ty.floating() => (Abs, vec![], ty),
+            (ty, "min") if ty.integer() => (Min, vec![ty], ty),
+            (ty, "max") if ty.integer() => (Max, vec![ty], ty),
+            (ty, "sqrt") if ty.floating() => (Sqrt, vec![], ty),
+            (ty, "is_nan") if ty.floating() => (IsNan, vec![], Scalar::Bool),
+            (ty, "is_finite") if ty.floating() => (IsFinite, vec![], Scalar::Bool),
+            (Scalar::Char, "is_whitespace") => (IsWhitespace, vec![], Scalar::Bool),
+            (Scalar::Char, "is_ascii_digit") => (IsAsciiDigit, vec![], Scalar::Bool),
+            (Scalar::Str, "slice") => (TextSlice, vec![Scalar::Usize, Scalar::Usize], Scalar::Str),
+            (Scalar::Str, "trim") => (Trim, vec![], Scalar::Str),
+            (Scalar::Str, "contains") => (Contains, vec![Scalar::Str], Scalar::Bool),
+            (Scalar::Str, "check_offset") => (TextCheckOffset, vec![Scalar::Usize], Scalar::Usize),
+            (Scalar::Str, "byte_at") => (ByteAt, vec![Scalar::Usize], Scalar::Usize),
+            (Scalar::Str, "byte_len") => (ByteLen, vec![], Scalar::Usize),
+            (Scalar::Str, "char_count") => (CharCount, vec![], Scalar::Usize),
             _ => {
                 return Err(Diagnostic::new(
                     span,
@@ -239,19 +244,18 @@ impl Checker<'_, '_> {
             return Ok(receiver);
         }
         let mut args = vec![receiver];
-        match (parameter, arguments) {
-            (Some(ty), [argument]) => args.push(self.scalar(argument, Some(ty))?),
-            (None, []) => (),
-            _ => {
-                return Err(Diagnostic::new(
-                    span,
-                    format!(
-                        "`{scalar}.{name}` expects {} argument(s), got {}",
-                        usize::from(parameter.is_some()),
-                        arguments.len()
-                    ),
-                ));
-            }
+        if arguments.len() != parameters.len() {
+            return Err(Diagnostic::new(
+                span,
+                format!(
+                    "`{scalar}.{name}` expects {} argument(s), got {}",
+                    parameters.len(),
+                    arguments.len()
+                ),
+            ));
+        }
+        for (argument, parameter) in arguments.iter().zip(parameters) {
+            args.push(self.scalar(argument, Some(parameter))?);
         }
         Ok(expression(
             Type::Scalar(result),

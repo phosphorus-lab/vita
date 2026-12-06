@@ -122,6 +122,48 @@ fn split_methods_return_indexable_arrays_and_preserve_empty_fields() {
 }
 
 #[test]
+fn string_replacement_handles_growing_shrinking_and_unchanged_owned_text() {
+    assert_output(
+        r#"
+        #stdlib::string;
+        fn make() -> str {
+            $part = "éaé";
+            str::format("{part}\0{part}")
+        }
+        fn replace() -> str { make().replace("missing", "x") }
+        print(replace() == "éaé\0éaé");
+        print(make().replace("é", ""));
+        print(make().replace("a", "世界"));
+        print(make().replace("é", "é") == make());
+        print(make().replace("\0", "/"));
+        print(str::replace("abc", "abc", "") == "");
+        "#,
+        "true\na\0a\né世界é\0é世界é\ntrue\néaé/éaé\ntrue\n",
+    );
+}
+
+#[test]
+fn temporary_string_slices_keep_the_source_alive_during_consumption() {
+    assert_output(
+        r#"
+        #stdlib::string;
+        fn owned() -> str { "aé世界z" }
+        fn saved() -> str { owned().slice(1, 6) }
+        $input = owned();
+        print(input.slice(1, 6).byte_len());
+        print(owned().slice(1, 9).char_count());
+        print(str::slice(owned(), 1, 6).byte_at(2));
+        print(owned().slice(1, 6).contains(owned().slice(3, 6)));
+        print(str::slice(owned(), 1, 9).slice(2, 5).byte_len());
+        print(input.slice(1, 3).contains({ &input = "changed"; "é" }));
+        print(input);
+        print(saved());
+        "#,
+        "5\n3\n228\ntrue\n3\ntrue\nchanged\né世\n",
+    );
+}
+
+#[test]
 fn path_helpers_respect_component_boundaries_and_root() {
     assert_output(
         r#"
@@ -174,6 +216,10 @@ fn invalid_text_arguments_fail_in_every_execution_mode() {
             "invalid Unicode scalar value",
         ),
         (r#"str::slice("é", 1, 1)"#, "invalid UTF-8 slice bounds"),
+        (
+            r#""é".slice(1, 2).byte_len()"#,
+            "invalid UTF-8 slice bounds",
+        ),
         (r#"str::slice("é", 3, 2)"#, "invalid UTF-8 slice bounds"),
         (r#"str::slice("é", 0, 3)"#, "invalid UTF-8 slice bounds"),
         ("string::ascii_byte(128)", "invalid ASCII byte"),

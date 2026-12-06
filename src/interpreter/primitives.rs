@@ -92,8 +92,26 @@ pub(super) fn evaluate(
                     kind: crate::diagnostic::FailureKind::InvalidUtf8Slice,
                     span,
                 })?;
-            Value::Text(Rc::from(slice))
+            Value::Text(if slice.len() == text.len() {
+                Rc::clone(text)
+            } else {
+                Rc::from(slice)
+            })
         }
+        (
+            TextReplace,
+            [
+                Value::Text(text),
+                Value::Text(pattern),
+                Value::Text(replacement),
+            ],
+        ) => Value::Text(
+            if pattern.is_empty() || pattern == replacement || !text.contains(pattern.as_ref()) {
+                Rc::clone(text)
+            } else {
+                Rc::from(text.replace(pattern.as_ref(), replacement))
+            },
+        ),
         (TextCheckOffset, [Value::Text(text), Value::Integer(offset)]) => {
             if *offset > text.len() as i128 {
                 return Err(RuntimeError::Failure {

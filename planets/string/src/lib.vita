@@ -18,7 +18,6 @@ impl str {
     @fn after(sep: str) -> str { string::after(., sep) }
     @fn starts(prefix: str) -> bool { string::starts(., prefix) }
     @fn ends(suffix: str) -> bool { string::ends(., suffix) }
-    @fn slice(from: usize, to: usize) -> str { str::slice(., from, to) }
     @fn find_ascii(from: usize, bytes: str) -> usize { string::find_ascii(., from, bytes) }
     @fn find_control(from: usize) -> usize { string::find_control(., from) }
 
@@ -34,16 +33,7 @@ impl str {
 
     // Replace nonoverlapping occurrences. An empty pattern leaves the text unchanged.
     @fn replace(pattern: str, replacement: str) -> str {
-        ? pattern == "" { return .; }
-
-        $remaining = .;
-        $result = "";
-        * remaining.contains(pattern) {
-            $prefix = remaining.before(pattern);
-            result = str::format("{result}{prefix}{replacement}");
-            remaining = remaining.after(pattern);
-        }
-        str::format("{result}{remaining}")
+        str::replace(., pattern, replacement)
     }
 
     // Preserve empty fields. An empty separator leaves the input in one field.

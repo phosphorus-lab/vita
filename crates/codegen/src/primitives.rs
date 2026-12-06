@@ -61,8 +61,23 @@ impl Emitter<'_, '_> {
         let depth = self.temporaries.len();
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
-            let value = self.expression(arg)?;
-            self.track_value(&value, &arg.ty);
+            // These consumers cannot return the descriptor or invoke user code
+            // with it. The backing stays on this operation's cleanup stack.
+            let value = if matches!(
+                op,
+                PrimitiveOp::TextSlice
+                    | PrimitiveOp::TextCheckOffset
+                    | PrimitiveOp::Contains
+                    | PrimitiveOp::ByteLen
+                    | PrimitiveOp::ByteAt
+                    | PrimitiveOp::CharCount
+            ) {
+                self.text_consumer_operand(arg)?
+            } else {
+                let value = self.expression(arg)?;
+                self.track_value(&value, &arg.ty);
+                value
+            };
             values.push(value);
         }
         if matches!(
@@ -161,27 +176,27 @@ impl Emitter<'_, '_> {
                 self.value(format!("trunc i64 {value} to i32"))
             }
             PrimitiveOp::TextSlice => {
-                self.globals.text_storage = true;
-                let (low, high) = self.split_primitive(&values[0]);
-                let length = self.value(format!("and i64 {high}, {}", i64::MAX));
-                let (from, to) = (&values[1], &values[2]);
-                let ordered = self.value(format!("icmp ule i64 {from}, {to}"));
-                let bounded = self.value(format!("icmp ule i64 {to}, {length}"));
-                let valid = self.value(format!("and i1 {ordered}, {bounded}"));
-                self.guard(&valid, FailureKind::InvalidUtf8Slice, expression.span);
-                let base = self.value(format!("inttoptr i64 {low} to ptr"));
-                let start = self.value(format!(
-                    "call i1 @__vita_text_boundary(ptr {base}, i64 {length}, i64 {from})"
-                ));
-                let end = self.value(format!(
-                    "call i1 @__vita_text_boundary(ptr {base}, i64 {length}, i64 {to})"
-                ));
-                let valid = self.value(format!("and i1 {start}, {end}"));
-                self.guard(&valid, FailureKind::InvalidUtf8Slice, expression.span);
-                let data = self.value(format!("getelementptr i8, ptr {base}, i64 {from}"));
-                let bytes = self.value(format!("sub i64 {to}, {from}"));
+                let (data, bytes, length) =
+                    self.checked_text_range(&values[0], &values[1], &values[2], expression.span);
                 self.value(format!(
-                    "call i128 @__vita_text_copy(ptr {data}, i64 {bytes})"
+                    "call i128 @__vita_text_slice_owned(i128 {}, ptr {data}, i64 {bytes}, i64 {length})",
+                    values[0]
+                ))
+            }
+            PrimitiveOp::TextReplace => {
+                self.use_primitive_runtime();
+                let (source, count) = self.split_primitive(&values[0]);
+                let (pattern, width) = self.split_primitive(&values[1]);
+                let (replacement, size) = self.split_primitive(&values[2]);
+                let count = self.value(format!("and i64 {count}, {}", i64::MAX));
+                let width = self.value(format!("and i64 {width}, {}", i64::MAX));
+                let size = self.value(format!("and i64 {size}, {}", i64::MAX));
+                let result = self.value(format!(
+                    "call i128 @__vita_rt_primitives_replace(i64 {source}, i64 {count}, i64 {pattern}, i64 {width}, i64 {replacement}, i64 {size})"
+                ));
+                self.value(format!(
+                    "call i128 @__vita_text_replacement(i128 {result}, i128 {}, i64 {source}, i64 {count})",
+                    values[0]
                 ))
             }
             PrimitiveOp::TextCheckOffset => {
@@ -252,6 +267,59 @@ impl Emitter<'_, '_> {
         self.release_temporaries(depth);
         self.temporaries.truncate(depth);
         Some(result)
+    }
+
+    fn checked_text_range(
+        &mut self,
+        value: &str,
+        from: &str,
+        to: &str,
+        span: Span,
+    ) -> (String, String, String) {
+        self.globals.text_storage = true;
+        let (address, high) = self.split_primitive(value);
+        let length = self.value(format!("and i64 {high}, {}", i64::MAX));
+        let ordered = self.value(format!("icmp ule i64 {from}, {to}"));
+        let bounded = self.value(format!("icmp ule i64 {to}, {length}"));
+        let valid = self.value(format!("and i1 {ordered}, {bounded}"));
+        self.guard(&valid, FailureKind::InvalidUtf8Slice, span);
+        let base = self.value(format!("inttoptr i64 {address} to ptr"));
+        let start = self.value(format!(
+            "call i1 @__vita_text_boundary(ptr {base}, i64 {length}, i64 {from})"
+        ));
+        let end = self.value(format!(
+            "call i1 @__vita_text_boundary(ptr {base}, i64 {length}, i64 {to})"
+        ));
+        let valid = self.value(format!("and i1 {start}, {end}"));
+        self.guard(&valid, FailureKind::InvalidUtf8Slice, span);
+        let data = self.value(format!("getelementptr i8, ptr {base}, i64 {from}"));
+        let bytes = self.value(format!("sub i64 {to}, {from}"));
+        (data, bytes, length)
+    }
+
+    pub(super) fn text_consumer_operand(&mut self, operand: &Expression) -> Option<String> {
+        if self.globals.native_proofs
+            && let ExpressionKind::Primitive {
+                op: PrimitiveOp::TextSlice,
+                args,
+            } = &operand.kind
+        {
+            let [text, from, to] = args.as_slice() else {
+                unreachable!("checked text slice operands")
+            };
+            let value = self.text_consumer_operand(text)?;
+            let from = self.expression(from)?;
+            let to = self.expression(to)?;
+            let (data, bytes, _) = self.checked_text_range(&value, &from, &to, operand.span);
+            let address = self.value(format!("ptrtoint ptr {data} to i128"));
+            let bytes = self.value(format!("zext i64 {bytes} to i128"));
+            let high = self.value(format!("shl i128 {bytes}, 64"));
+            Some(self.value(format!("or i128 {address}, {high}")))
+        } else {
+            let value = self.expression(operand)?;
+            self.track_value(&value, &operand.ty);
+            Some(value)
+        }
     }
 
     fn array_repeat(

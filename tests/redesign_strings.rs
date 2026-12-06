@@ -53,3 +53,28 @@ fn returning_an_array_keeps_heap_text_alive_through_detach_and_slice() {
     let program = vita::redesign::check(source).unwrap();
     assert_program(&program, "hello\ndetached\nshared\n");
 }
+
+#[test]
+fn direct_slice_consumers_borrow_the_checked_source_range() {
+    let program = vita::redesign::check(
+        r#"
+        fn consume(text: str, from: usize, to: usize) -> bool {
+            text.slice(from, to) == "é"
+        }
+        fn materialize(text: str, from: usize, to: usize) -> str {
+            text.slice(from, to)
+        }
+        fn main() {
+            print(consume("aéz", 1, 3));
+            materialize("aéz", 1, 3)
+        }
+        "#,
+    )
+    .unwrap();
+    let llvm = vita::llvm::emit(&program);
+    assert_eq!(
+        llvm.matches("call i128 @__vita_text_slice_owned(").count(),
+        2
+    );
+    assert_program(&program, "true\né\n");
+}

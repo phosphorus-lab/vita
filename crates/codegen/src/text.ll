@@ -24,6 +24,31 @@ define internal i128 @__vita_text_copy(ptr %source, i64 %length) {
   ret i128 %text
 }
 
+; The original descriptor is still live, and the caller checked the range.
+define internal i128 @__vita_text_slice_owned(i128 %original, ptr %data, i64 %count, i64 %length) {
+  %owned = icmp slt i128 %original, 0
+  %whole = icmp eq i64 %count, %length
+  %reuse = and i1 %owned, %whole
+  br i1 %reuse, label %share, label %copy
+share:
+  call void @__vita_text_retain(i128 %original)
+  ret i128 %original
+copy:
+  %result = call i128 @__vita_text_copy(ptr %data, i64 %count)
+  ret i128 %result
+}
+
+define internal i128 @__vita_text_replacement(i128 %result, i128 %original, i64 %source, i64 %count) {
+  %unchanged = icmp eq i128 %result, 0
+  br i1 %unchanged, label %reuse, label %done
+reuse:
+  %data = inttoptr i64 %source to ptr
+  %same = call i128 @__vita_text_slice_owned(i128 %original, ptr %data, i64 %count, i64 %count)
+  ret i128 %same
+done:
+  ret i128 %result
+}
+
 ; The callers establish index <= length before checking the UTF-8 boundary.
 define internal i1 @__vita_text_boundary(ptr %text, i64 %length, i64 %index) {
 entry:

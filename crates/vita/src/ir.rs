@@ -538,6 +538,7 @@ pub enum PrimitiveOp {
     ArrayExtent(usize),
     Octets(OctetOp),
     TextSlice,
+    TextReplace,
     TextCheckOffset,
     Trim,
     Contains,

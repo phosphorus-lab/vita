@@ -3189,24 +3189,26 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 left,
                 right,
             } => {
-                let left_value = self.expression(left)?;
-                self.track_value(&left_value, &left.ty);
-                let right_value = self.expression(right)?;
                 let scalar = left.ty.scalar().unwrap();
                 assert!(scalar != Scalar::Octets, "checked comparison operand");
                 if scalar == Scalar::Str {
+                    let depth = self.temporaries.len();
+                    let left_value = self.text_consumer_operand(left)?;
+                    let right_value = self.text_consumer_operand(right)?;
                     self.globals.text_scalar = true;
                     let equals = self.value(format!(
                         "call i1 @__vita_str_eq(i128 {left_value}, i128 {right_value})"
                     ));
-                    self.release_text(&left_value);
-                    self.release_text(&right_value);
+                    self.release_temporaries(depth);
+                    self.temporaries.truncate(depth);
                     return Some(if *operation == Binary::NotEqual {
                         self.value(format!("xor i1 {equals}, true"))
                     } else {
                         equals
                     });
                 }
+                let left_value = self.expression(left)?;
+                let right_value = self.expression(right)?;
                 if scalar.floating() {
                     let bits = scalar.bits();
                     let float = scalars::float_type(bits);
