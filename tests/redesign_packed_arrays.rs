@@ -303,3 +303,49 @@ fn sequential_fill_selects_long_leaves_and_preserves_shared_views() {
     assert!(llvm::emit(&program).contains("call ptr @__vita_row_new(i64 513, i1 true)"));
     assert_program(&program, "12\n9\n");
 }
+
+#[test]
+fn repeated_slices_keep_absolute_cells_across_sparse_pages() {
+    assert_output(
+        r#"
+        fn repeated(n: usize) -> i32[] { [5; n] }
+        $original = repeated(8193);
+        $view = original[63..8162];
+        $snapshot = original;
+        $held = view[193];
+        &original[256] += 1;
+        &view[8097] += 2;
+        &view[1] += 3;
+        original[8160] = 18;
+        original[64] = 19;
+        original[256] = 20;
+        original[1] = 21;
+        original[8192] = 22;
+        $overrides = original[62..8161];
+        $middle = overrides[1..8099];
+        &middle[1] += 4;
+        &middle[8097] += 5;
+        &held += 6;
+        print(original[64]); print(original[8160]); print(original[256]);
+        print(view[1]); print(view[8097]); print(view[193]);
+        print(snapshot[256]); print(snapshot[8192]); print(original[8192]);
+        print(middle[0]); print(middle[2]); print(original[1]);
+        "#,
+        "23\n23\n20\n8\n7\n12\n12\n5\n22\n5\n5\n21\n",
+    );
+}
+
+#[test]
+fn nonliteral_repeat_still_evaluates_the_seed_for_each_element() {
+    assert_output(
+        r#"
+        fn create(count: i32) -> i32 { &count += 1; count + 0 }
+        $count = 0;
+        $empty = [create(count); 0];
+        $six = [create(count); 6];
+        print(empty.len()); print(count);
+        print(six[0]); print(six[5]);
+        "#,
+        "0\n6\n1\n6\n",
+    );
+}

@@ -27,7 +27,7 @@ check:
   %data.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 1
   %data = load ptr, ptr %data.slot
   %address = ptrtoint ptr %data to i64
-  %tag = and i64 %address, 1
+  %tag = and i64 %address, 3
   %stride.four = icmp eq i64 %tag, 0
   %matches = and i1 %pristine, %stride.four
   br i1 %matches, label %direct, label %fallback
