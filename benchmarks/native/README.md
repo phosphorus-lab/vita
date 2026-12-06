@@ -68,3 +68,11 @@ python3 benchmarks/native/quicksort-phases.py --size 1000000 --cpu 12 \
 [Local strings, packed compound updates and allocation sites](../results/0.0.1-efb57d4-20261206/README.md)
 
 [Scalar updates after record construction](../results/0.0.1-2f441f2-20261206/README.md)
+
+
+The tree phase runner measures construction, a checksum traversal and release inside the native process. An identity check keeps the original tree live until the read timestamp. Pass its depth with `--size`.
+
+```sh
+python3 benchmarks/native/phases.py --case tree --size 19 --cpu 12 \
+    --baseline-vitac /path/to/baseline/vitac --vitac /path/to/candidate/vitac
+```
