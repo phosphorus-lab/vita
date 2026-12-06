@@ -30,6 +30,8 @@ CASES = {
     "mixed-rows": (HERE / "mixed-rows.vita", ["500000"]),
     "row-scan": (HERE / "row-scan.vita", ["4096"]),
     "packed-row": (HERE / "row.vita", ["500000"]),
+    "repeat-small": (HERE / "repeat.vita", ["10"]),
+    "repeat-large": (HERE / "repeat.vita", ["1000000"]),
     "replace": (HERE / "text.vita", ["replace", "100000"]),
     "slice": (HERE / "text.vita", ["slice", "500000"]),
     "write": (HERE / "write.vita", ["500000"]),
