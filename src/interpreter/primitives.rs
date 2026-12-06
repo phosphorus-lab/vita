@@ -85,13 +85,36 @@ pub(super) fn evaluate(
             )?;
             Value::Character(character)
         }
-        (TextSlice, [Value::Text(text), Value::Integer(from), Value::Integer(to)]) => {
-            let slice = text
-                .get(*from as usize..*to as usize)
+        (TextCharAt, [Value::Text(text), Value::Integer(index)]) => Value::Character(
+            text.chars()
+                .nth(*index as usize)
                 .ok_or(RuntimeError::Failure {
-                    kind: crate::diagnostic::FailureKind::InvalidUtf8Slice,
+                    kind: crate::diagnostic::FailureKind::Bounds,
                     span,
-                })?;
+                })?,
+        ),
+        (
+            TextSlice | TextCharSlice,
+            [Value::Text(text), Value::Integer(from), Value::Integer(to)],
+        ) => {
+            let (from, to) = (*from as usize, *to as usize);
+            let slice = if op == TextCharSlice {
+                to.checked_sub(from).and_then(|width| {
+                    let start = char_offset(text, from)?;
+                    let tail = &text[start..];
+                    Some(&tail[..char_offset(tail, width)?])
+                })
+            } else {
+                text.get(from..to)
+            }
+            .ok_or(RuntimeError::Failure {
+                kind: if op == TextCharSlice {
+                    crate::diagnostic::FailureKind::Bounds
+                } else {
+                    crate::diagnostic::FailureKind::InvalidUtf8Slice
+                },
+                span,
+            })?;
             Value::Text(if slice.len() == text.len() {
                 Rc::clone(text)
             } else {
@@ -224,4 +247,11 @@ fn decimal_float(text: &str) -> bool {
             let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
             !exponent.is_empty() && digits(exponent)
         })
+}
+
+fn char_offset(text: &str, index: usize) -> Option<usize> {
+    text.char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(text.len()))
+        .nth(index)
 }

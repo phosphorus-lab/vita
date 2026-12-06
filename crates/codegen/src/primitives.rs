@@ -80,6 +80,8 @@ impl Emitter<'_, '_> {
             let value = if matches!(
                 op,
                 PrimitiveOp::TextSlice
+                    | PrimitiveOp::TextCharSlice
+                    | PrimitiveOp::TextCharAt
                     | PrimitiveOp::TextCheckOffset
                     | PrimitiveOp::Contains
                     | PrimitiveOp::CharCount
@@ -187,9 +189,22 @@ impl Emitter<'_, '_> {
                 self.guard(&valid, FailureKind::InvalidUnicodeScalar, expression.span);
                 self.value(format!("trunc i64 {value} to i32"))
             }
-            PrimitiveOp::TextSlice => {
+            PrimitiveOp::TextCharAt => {
+                self.use_primitive_runtime();
+                let (address, descriptor) = self.split_primitive(&values[0]);
+                let count = self.value(format!("and i64 {descriptor}, {}", i64::MAX));
+                let scalar = self.value(format!(
+                    "call i64 @__vita_rt_primitives_char_at(i64 {address}, i64 {count}, i64 {})",
+                    values[1]
+                ));
+                let valid = self.value(format!("icmp ult i64 {scalar}, 1114112"));
+                self.guard(&valid, FailureKind::Bounds, expression.span);
+                self.value(format!("trunc i64 {scalar} to i32"))
+            }
+            PrimitiveOp::TextSlice | PrimitiveOp::TextCharSlice => {
                 let (base, length) = self.text_descriptor_parts(&values[0]);
                 let (data, bytes) = self.checked_text_range(
+                    op,
                     &base,
                     &length,
                     &values[1],
@@ -311,6 +326,7 @@ impl Emitter<'_, '_> {
 
     fn checked_text_range(
         &mut self,
+        op: PrimitiveOp,
         base: &str,
         length: &str,
         from: &str,
@@ -319,6 +335,19 @@ impl Emitter<'_, '_> {
     ) -> (String, String) {
         self.globals.text_storage = true;
         let ordered = self.value(format!("icmp ule i64 {from}, {to}"));
+        if op == PrimitiveOp::TextCharSlice {
+            self.use_primitive_runtime();
+            self.guard(&ordered, FailureKind::Bounds, span);
+            let address = self.value(format!("ptrtoint ptr {base} to i64"));
+            let start = self.value(format!("call i64 @__vita_rt_primitives_char_offset(i64 {address}, i64 {length}, i64 0, i64 {from})"));
+            let steps = self.value(format!("sub i64 {to}, {from}"));
+            let end = self.value(format!("call i64 @__vita_rt_primitives_char_offset(i64 {address}, i64 {length}, i64 {start}, i64 {steps})"));
+            let valid = self.value(format!("icmp ule i64 {end}, {length}"));
+            self.guard(&valid, FailureKind::Bounds, span);
+            let data = self.value(format!("getelementptr i8, ptr {base}, i64 {start}"));
+            let bytes = self.value(format!("sub i64 {end}, {start}"));
+            return (data, bytes);
+        }
         let bounded = self.value(format!("icmp ule i64 {to}, {length}"));
         let valid = self.value(format!("and i1 {ordered}, {bounded}"));
         self.guard(&valid, FailureKind::InvalidUtf8Slice, span);
@@ -335,21 +364,24 @@ impl Emitter<'_, '_> {
         (data, bytes)
     }
 
-    fn borrowable_text_slice<'a>(&self, operand: &'a Expression) -> Option<&'a [Expression]> {
+    fn borrowable_text_slice<'a>(
+        &self,
+        operand: &'a Expression,
+    ) -> Option<(PrimitiveOp, &'a [Expression])> {
         if self.globals.native_proofs
             && let ExpressionKind::Primitive {
-                op: PrimitiveOp::TextSlice,
+                op: op @ (PrimitiveOp::TextSlice | PrimitiveOp::TextCharSlice),
                 args,
             } = &operand.kind
         {
-            Some(args)
+            Some((*op, args))
         } else {
             None
         }
     }
 
     fn text_consumer_range(&mut self, operand: &Expression) -> Option<(String, String)> {
-        if let Some(args) = self.borrowable_text_slice(operand) {
+        if let Some((op, args)) = self.borrowable_text_slice(operand) {
             let [text, from, to] = args else {
                 unreachable!("checked text slice operands")
             };
@@ -358,7 +390,7 @@ impl Emitter<'_, '_> {
             let (base, length) = self.text_consumer_range(text)?;
             let from = self.expression(from)?;
             let to = self.expression(to)?;
-            Some(self.checked_text_range(&base, &length, &from, &to, operand.span))
+            Some(self.checked_text_range(op, &base, &length, &from, &to, operand.span))
         } else {
             let value = self.expression(operand)?;
             self.track_value(&value, &operand.ty);

@@ -1134,24 +1134,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             ExprKind::ArrayRepeat { value, count } => {
                 self.array_repeat(value, count, expected, span)?
             }
-            ExprKind::Index { base, index } => {
-                let array = self.array_expression(base)?;
-                if expression_terminates(&array) {
-                    return expression_type(array, expected, span);
-                }
-                let Type::CellArray(element, _) = &array.ty else {
-                    unreachable!()
-                };
-                let index = self.scalar(index, Some(Scalar::Usize))?;
-                expression(
-                    *element.clone(),
-                    IrExpr::CellArrayIndex {
-                        array: Box::new(array),
-                        index: Box::new(index),
-                    },
-                    span,
-                )
-            }
+            ExprKind::Index { base, index } => self.index(base, index, span)?,
             ExprKind::Call { callee, args } => {
                 let result = self.call(callee, args, expected, span)?;
                 if let Some((_, collector)) = &mut self.compiler.hovers {
@@ -1375,12 +1358,27 @@ impl<'a, 'b> Checker<'a, 'b> {
         &mut self,
         value: &Expr,
     ) -> Result<(usize, Vec<ir::CellProjection>, Type), Diagnostic> {
+        let receiver = self.rooted_method_receiver(value, false)?;
+        match receiver.access {
+            ir::CellReceiver::Place { local, path } => Ok((local, path, receiver.ty)),
+            ir::CellReceiver::Value(_) => Err(Diagnostic::new(
+                self.span(value),
+                "a string character is read-only",
+            )),
+        }
+    }
+
+    fn rooted_method_receiver(
+        &mut self,
+        value: &Expr,
+        shared: bool,
+    ) -> Result<MethodReceiver, Diagnostic> {
         let span = self.span(value);
-        match &value.kind {
+        let (local, path, ty) = match &value.kind {
             ExprKind::Name(path) => {
                 let local = self.lookup(path, span)?;
                 self.hover_local(value.span, local);
-                Ok((local, Vec::new(), self.locals[local].ty.clone()))
+                (local, Vec::new(), self.locals[local].ty.clone())
             }
             ExprKind::Field { receiver, name } => {
                 let (local, mut path, ty) = if let Some(receiver) = receiver {
@@ -1395,33 +1393,47 @@ impl<'a, 'b> Checker<'a, 'b> {
                     self.compiler.hover(value.span, name, &ty);
                 }
                 path.push(ir::CellProjection::Field(field));
-                Ok((local, path, ty))
+                (local, path, ty)
             }
             ExprKind::Index { base, index } => {
                 let (local, mut path, ty) = self.place(base)?;
-                let Type::CellArray(element, _) = ty else {
-                    return Err(Diagnostic::new(
+                let index = self.scalar(index, Some(Scalar::Usize))?;
+                if matches!(ty, Type::Scalar(Scalar::Str) | Type::Cell(Scalar::Str)) {
+                    let text = self.read_receiver(
+                        MethodReceiver {
+                            ty,
+                            access: ir::CellReceiver::Place { local, path },
+                            shared: false,
+                        },
                         span,
-                        "indexing a write target requires an array or slice",
-                    ));
+                    );
+                    return Ok(Self::method_receiver(text_index(text, index, span), shared));
+                }
+                let Type::CellArray(element, _) = ty else {
+                    return Err(Diagnostic::new(span, "expected an array or str to index"));
                 };
-                path.push(ir::CellProjection::Index(Box::new(
-                    self.scalar(index, Some(Scalar::Usize))?,
-                )));
-                Ok((
+                path.push(ir::CellProjection::Index(Box::new(index)));
+                (
                     local,
                     path,
                     self.compiler
                         .records
                         .expand_edge(&element)
                         .unwrap_or(*element),
-                ))
+                )
             }
-            _ => Err(Diagnostic::new(
-                span,
-                "update target must be rooted in a named binding",
-            )),
-        }
+            _ => {
+                return Err(Diagnostic::new(
+                    span,
+                    "update target must be rooted in a named binding",
+                ));
+            }
+        };
+        Ok(MethodReceiver {
+            ty,
+            access: ir::CellReceiver::Place { local, path },
+            shared,
+        })
     }
 
     fn record(
@@ -1503,7 +1515,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             Type::Scalar(Scalar::Str) => expression(
                 Type::Scalar(Scalar::Str),
                 IrExpr::Primitive {
-                    op: ir::PrimitiveOp::TextSlice,
+                    op: ir::PrimitiveOp::TextCharSlice,
                     args: vec![base, start, end],
                 },
                 span,
@@ -1526,12 +1538,29 @@ impl<'a, 'b> Checker<'a, 'b> {
         })
     }
 
-    fn array_expression(&mut self, value: &Expr) -> Result<Expression, Diagnostic> {
-        let value = self.expr(value, None)?;
-        if !expression_terminates(&value) && !matches!(value.ty, Type::CellArray(..)) {
-            return Err(Diagnostic::new(value.span, "expected an array or slice"));
+    fn index(&mut self, base: &Expr, index: &Expr, span: Span) -> Result<Expression, Diagnostic> {
+        let base = self.expr(base, None)?;
+        if expression_terminates(&base) {
+            return Ok(base);
         }
-        Ok(value)
+        let index = self.scalar(index, Some(Scalar::Usize))?;
+        match &base.ty {
+            Type::Scalar(Scalar::Str) | Type::Cell(Scalar::Str) => {
+                Ok(text_index(base, index, span))
+            }
+            Type::CellArray(element, _) => Ok(expression(
+                *element.clone(),
+                IrExpr::CellArrayIndex {
+                    array: Box::new(base),
+                    index: Box::new(index),
+                },
+                span,
+            )),
+            _ => Err(Diagnostic::new(
+                base.span,
+                "expected an array or str to index",
+            )),
+        }
     }
 
     fn array_repeat(
@@ -1808,12 +1837,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         let resolved = if let Some(receiver) = receiver
             && is_receiver_place(receiver)
         {
-            let (local, path, ty) = self.place(receiver)?;
-            MethodReceiver {
-                ty,
-                access: ir::CellReceiver::Place { local, path },
-                shared,
-            }
+            self.rooted_method_receiver(receiver, shared)?
         } else {
             let value = self.receiver(receiver, span)?;
             if expression_terminates(&value) {
@@ -2734,6 +2758,17 @@ fn cell(value: Expression, shared: bool) -> Expression {
         }
         _ => value,
     }
+}
+
+fn text_index(base: Expression, index: Expression, span: Span) -> Expression {
+    expression(
+        Type::Scalar(Scalar::Char),
+        IrExpr::Primitive {
+            op: ir::PrimitiveOp::TextCharAt,
+            args: vec![read(base), index],
+        },
+        span,
+    )
 }
 
 fn read(value: Expression) -> Expression {

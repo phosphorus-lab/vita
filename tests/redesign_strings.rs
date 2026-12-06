@@ -122,23 +122,41 @@ fn byte_consumers_keep_checked_slice_ranges_unboxed() {
 }
 
 #[test]
-fn bracket_string_slices_use_checked_byte_ranges() {
-    redesign_support::assert_output(
+fn string_subscripts_count_unicode_scalars() {
+    let program = vita::redesign::check(
         r#"
         fn source() -> str { print("source"); "Aก🙂B" }
         fn bound(n: usize) -> usize { print(n); n }
-        $text = source()[bound(1)..bound(8)];
-        print(text); print(text[0..3]); print(text[3..7].byte_len());
-        print(text[text.byte_len()..text.byte_len()] == "");
-        print(["May"][0][0..2]); print("Hi"[0..2] == "Hi".slice(0, 2));
+        $text = source()[bound(1)..bound(3)];
+        print(text); print(text[0..1]); print(text[1..2].byte_len());
+        print(text[text.char_count()..text.char_count()] == "");
+        print(["May"][0][0..2]); print("ก🙂".slice(0, 3));
+        print(source()[bound(2)]); print("AกB"[2]);
+        $words = ["ก "]; print(words[0][1].is_whitespace());
+        $decomposed = "é"; print(decomposed[1] == '́');
+        print("ก🙂B"[1..3][0..1][0]); print("".char_count());
+        print("a\0b"[1] == '\0'); print("AกB"[1..2].byte_at(0));
         "#,
-        "source\n1\n8\nก🙂\nก\n4\ntrue\nMa\ntrue\n",
+    )
+    .unwrap();
+    let expected =
+        "source\n1\n3\nก🙂\nก\n4\ntrue\nMa\nก\nsource\n2\n🙂\nB\ntrue\ntrue\n🙂\n0\ntrue\n224\n";
+    assert_program(&program, expected);
+    let baseline = vita::llvm::emit_with_lowering_options(
+        &program,
+        vita::llvm::LoweringOptions {
+            native_proofs: false,
+            ..Default::default()
+        },
     );
-    for range in ["1..2", "2..0", "0..3"] {
-        let program = vita::redesign::check(&format!(r#"print("é"[{range}]);"#)).unwrap();
-        redesign_support::assert_native_failure(
-            &program,
-            vita::diagnostic::FailureKind::InvalidUtf8Slice,
-        );
+    redesign_support::assert_program_with_ir(&program, expected, 1_000_000, baseline);
+}
+
+#[test]
+fn string_subscripts_reject_invalid_scalar_indices() {
+    for subscript in ["1", "2..2", "1..0", "0..2", "18446744073709551615usize"] {
+        let program = vita::redesign::check(&format!(r#"print("é"[{subscript}]);"#)).unwrap();
+        redesign_support::assert_native_failure(&program, vita::diagnostic::FailureKind::Bounds);
     }
+    redesign_support::assert_error(r#"$s = "abc"; s[1] = 'x';"#);
 }

@@ -136,6 +136,45 @@ fn whitespace(c: usize) -> bool {
 
 fn continuation(byte: usize) -> bool { byte >= 128 && byte < 192 }
 
+fn scalar_width(first: usize) -> usize {
+    ? first < 128 { return 1; }
+    ? first < 224 { return 2; }
+    ? first < 240 { return 3; }
+    4
+}
+
+fn decode_scalar(source: usize, first: usize, size: usize) -> usize {
+    ? size == 1 { return first; }
+    $value = first % 32;
+    ? size == 3 { value = first % 16; }
+    ? size == 4 { value = first % 8; }
+    $i: usize = 1;
+    * i < size {
+        value = value * 64 + load_byte(source + i) % 64;
+        i = i + 1;
+    }
+    value
+}
+
+// The input is validated UTF-8. count + 1 marks an invalid character index.
+fn char_offset(address: usize, count: usize, start: usize, steps: usize) -> usize {
+    $at = start;
+    $left = steps;
+    * left > 0 && at < count {
+        at = at + scalar_width(load_byte(address + at));
+        left = left - 1;
+    }
+    ? left > 0 { return count + 1; }
+    at
+}
+
+fn char_at(address: usize, count: usize, index: usize) -> usize {
+    $at = char_offset(address, count, 0, index);
+    ? at >= count { return 1114112; }
+    $first = load_byte(address + at);
+    decode_scalar(address + at, first, scalar_width(first))
+}
+
 fn trim(address: usize, descriptor: usize) -> i128 {
     $count = length(descriptor);
     $start: usize = 0;
@@ -144,20 +183,9 @@ fn trim(address: usize, descriptor: usize) -> i128 {
     * index < count {
         $position = index;
         $first = load_byte(address + index);
-        $c = first;
-        index = index + 1;
-        ? first >= 192 {
-            $extra: usize = 1;
-            $prefix: usize = 32;
-            ? first >= 240 { extra = 3; prefix = 8; }
-            ? first >= 224 && first < 240 { extra = 2; prefix = 16; }
-            c = first % prefix;
-            * extra > 0 {
-                c = c * 64 + load_byte(address + index) % 64;
-                index = index + 1;
-                extra = extra - 1;
-            }
-        }
+        $size = scalar_width(first);
+        $c = decode_scalar(address + index, first, size);
+        index = index + size;
         ? !whitespace(c) {
             ? end == 0 { start = position; }
             end = index;
