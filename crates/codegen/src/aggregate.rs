@@ -530,6 +530,33 @@ mod tests {
     }
 
     #[test]
+    fn capture_plan_rejects_wrong_sources_types_and_intervening_releases() {
+        let scalar = Scalar::Usize;
+        let span = Span { line: 1, column: 1 };
+        let capture = Statement::Initialize {
+            local: 1,
+            value: Expression {
+                ty: Type::CellRecord {
+                    name: "Record".into(),
+                    fields: vec![("id".into(), Type::Cell(scalar))],
+                },
+                kind: ExpressionKind::CellRecordNew(vec![Expression {
+                    kind: ExpressionKind::Local(0),
+                    ty: Type::Cell(scalar),
+                    span,
+                }]),
+                span,
+            },
+        };
+        let preceding = std::slice::from_ref(&capture);
+        let field = captured_field(preceding, 0, scalar).unwrap();
+        assert_eq!((field.root, field.field, field.in_enum), (1, 0, false));
+        assert!(captured_field(preceding, 2, scalar).is_none());
+        assert!(captured_field(preceding, 0, Scalar::Bool).is_none());
+        assert!(captured_field(&[capture, Statement::ReleaseCell(1)], 0, scalar).is_none());
+    }
+
+    #[test]
     fn aggregate_storage_certificate_replays_against_checked_ir() {
         let (function, certificate) = sample();
         assert!(verify(
