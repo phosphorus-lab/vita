@@ -62,3 +62,5 @@ that all executions print the same checksum.
 python3 benchmarks/native/quicksort-phases.py --size 1000000 --cpu 12 \
     --baseline-vitac /path/to/baseline/vitac --vitac /path/to/candidate/vitac
 ```
+
+[Packed array writes and scans, string formatting and quicksort phases](../results/0.0.1-3e9a745-20261206/README.md)

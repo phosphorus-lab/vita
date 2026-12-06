@@ -2,12 +2,15 @@
 """Measure setup/fill, sort and checksum with Vita's process-local monotonic clock."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import statistics
+import sys
 import subprocess
 import tempfile
 
+sys.dont_write_bytecode = True
 from materialize import materialize
 
 
@@ -86,7 +89,10 @@ def main():
         "checksum": checksums.pop(),
         "size": options.size,
         "cpu": options.cpu,
-        "compilers": {label: str(path.resolve()) for label, path in compilers.items()},
+        "runs": options.runs,
+        "warmups": options.warmups,
+        "compilers": {label: hashlib.sha256(path.read_bytes()).hexdigest()
+                      for label, path in compilers.items()},
         "samples_ns": samples,
         "medians_ns": medians,
     }, indent=2))
