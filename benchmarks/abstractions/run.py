@@ -26,6 +26,7 @@ CASES = {
     "matmul": (NATIVE / "matmul/main.vita", ["256"]),
     "quicksort": (NATIVE / "quicksort/main.vita", ["250000"]),
     "alias": (NATIVE / "alias/main.vita", ["20000"]),
+    "record-capture": (HERE / "record-capture.vita", ["1000000"]),
     "row-detach": (HERE / "row-detach.vita", ["20000"]),
     "mixed-rows": (HERE / "mixed-rows.vita", ["500000"]),
     "row-scan": (HERE / "row-scan.vita", ["4096"]),

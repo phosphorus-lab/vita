@@ -1,0 +1,18 @@
+#stdlib::process;
+
+struct Reading {
+    sequence: i64,
+    offset: i64,
+}
+
+fn main() {
+    $limit = i64::parse(process::arg(1)).unwrap();
+    $sequence = 0i64;
+    $checksum = 0i64;
+    * sequence < limit {
+        $reading: Reading = .{ sequence = sequence, offset = 7i64 };
+        sequence += 1i64;
+        checksum += reading.sequence + reading.offset;
+    }
+    print(checksum);
+}
