@@ -5,10 +5,12 @@ mod bootstrap_sync;
 mod borrowed_load;
 pub use bootstrap_sync::interpreter_ir as sync_interpreter_ir;
 mod buffer;
+mod compact_boundary;
 mod dense_array;
 mod dense_count;
 mod dense_loops;
 mod dense_stride;
+mod leaf_scan;
 mod loop_effects;
 mod managed_borrow;
 mod parallel_map;
@@ -322,6 +324,15 @@ fn emit_module(
         freestanding,
         auto_parallel: auto_parallel && !freestanding,
         native_proofs,
+        // Older split objects can manage only separately allocated maps and
+        // leaves. A split entry may use the new layout if maps stay inside it.
+        compact_aggregates: native_proofs
+            && !freestanding
+            && (unit.is_none()
+                || has_entry
+                    && unit.is_some_and(|(_, owners)| {
+                        compact_boundary::entry_is_isolated(program, owners)
+                    })),
         record_borrows,
         managed_borrows,
         ..Globals::default()
@@ -431,6 +442,12 @@ fn emit_module(
         output.push_str(bootstrap::memory());
     }
     if globals.cell_arrays {
+        writeln!(
+            output,
+            "@.vita.compact_aggregates = private constant i1 {}",
+            globals.compact_aggregates
+        )
+        .unwrap();
         output.push_str(CELL_ARRAY_RUNTIME);
         output.push_str(PACKED_ARRAY_RUNTIME);
     }
@@ -702,6 +719,7 @@ fn ty(ty: &Type) -> String {
 struct Globals {
     auto_parallel: bool,
     native_proofs: bool,
+    compact_aggregates: bool,
     count_workers: Vec<String>,
     parallel_journals: bool,
     threads: bool,
@@ -819,6 +837,7 @@ struct Emitter<'program, 'globals> {
     temporaries: Vec<Temporary>,
     primitive_slots: Vec<String>,
     dense_arrays: BTreeMap<usize, dense_array::DenseArray>,
+    scan_leaves: BTreeMap<usize, leaf_scan::Leaf>,
     records: aggregate::Records,
     record_parameter: Option<usize>,
     cell_scopes: Vec<Vec<usize>>,
@@ -849,6 +868,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             temporaries: Vec::new(),
             primitive_slots: Vec::new(),
             dense_arrays: BTreeMap::new(),
+            scan_leaves: BTreeMap::new(),
             records: BTreeMap::new(),
             record_parameter: None,
             cell_scopes: Vec::new(),
@@ -2409,7 +2429,8 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let optimized_exit = auto_parallel::emit(self, condition, body)
                     .or_else(|| parallel_region::emit_while(self, condition, body))
                     .or_else(|| dense_count::emit(self, condition, body))
-                    .or_else(|| dense_stride::emit(self, condition, body));
+                    .or_else(|| dense_stride::emit(self, condition, body))
+                    .or_else(|| leaf_scan::emit(self, condition, body));
                 let header = self.fresh_label();
                 let body_label = self.fresh_label();
                 let exit = self.fresh_label();
@@ -2764,6 +2785,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 ))
             }
             ExpressionKind::CellRead(cell) => {
+                if !self.scan_leaves.is_empty()
+                    && let Some(value) = self.scan_load(cell, expression.ty.scalar().unwrap())
+                {
+                    return Some(value);
+                }
                 if let Some(value) = self.read_record_field(cell) {
                     return Some(value);
                 }
@@ -2804,6 +2830,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     _ => 0,
                 };
                 let mut first: Option<String> = None;
+                let compact = self.globals.compact_aggregates
+                    && matches!(expression.kind, ExpressionKind::CellRecordNew(_))
+                    && (1..=32).contains(&elements.len());
                 // Own each field individually until every field has been
                 // evaluated. A return can then release the initialized subset.
                 let mut fields = Vec::with_capacity(elements.len());
@@ -2825,15 +2854,25 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     && matches!(element.as_ref(), Type::CellArray(..))
                 {
                     self.empty_array(element)
+                } else if compact {
+                    self.value(format!(
+                        "call ptr @__vita_aggregate_new(i64 {})",
+                        elements.len()
+                    ))
                 } else {
                     self.value(format!(
                         "call ptr @__vita_array_new(i64 {})",
                         elements.len()
                     ))
                 };
+                let slot_function = if compact {
+                    "__vita_aggregate_initial_slot"
+                } else {
+                    "__vita_array_at"
+                };
                 for (index, (pointer, tag)) in fields.into_iter().enumerate() {
                     let slot = self.value(format!(
-                        "call ptr @__vita_array_at(ptr {array}, i64 {index})"
+                        "call ptr @{slot_function}(ptr {array}, i64 {index})"
                     ));
                     let tagged = self.wrap_cell(&pointer);
                     let entry =

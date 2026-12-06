@@ -2,6 +2,7 @@
 %vita.map = type { i64, i64, ptr }
 %vita.empty.map = type { %vita.map, i64, [0 x i64] }
 %vita.node = type { i64, i64, ptr, ptr, [0 x { ptr, i1 }] }
+%vita.aggregate = type { %vita.map, %vita.node }
 
 define internal ptr @__vita_map_alloc(i64 %bytes) {
 entry:
@@ -69,6 +70,73 @@ entry:
   store i64 %length, ptr %size.slot
   store ptr %root, ptr %root.slot
   ret ptr %map
+}
+
+; The map and its initial leaf have independent reference counts. Both keep
+; the allocation alive because replacement can share the leaf with another map.
+; Bit 62 identifies an embedded count; cycle detection reserves bit 63.
+define internal ptr @__vita_aggregate_new(i64 %length) {
+entry:
+  %payload = mul i64 %length, 16
+  %bytes = add i64 %payload, 56
+  %map = call ptr @__vita_map_alloc(i64 %bytes)
+  %root = getelementptr inbounds %vita.aggregate, ptr %map, i32 0, i32 1
+  %map.length = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 1
+  %map.root = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
+  %leaf.length = getelementptr inbounds %vita.node, ptr %root, i32 0, i32 1
+  %leaf.left = getelementptr inbounds %vita.node, ptr %root, i32 0, i32 2
+  %leaf.right = getelementptr inbounds %vita.node, ptr %root, i32 0, i32 3
+  store i64 4611686018427387905, ptr %map
+  store i64 %length, ptr %map.length
+  store ptr %root, ptr %map.root
+  store i64 4611686018427387905, ptr %root
+  store i64 %length, ptr %leaf.length
+  store ptr null, ptr %leaf.left
+  store ptr null, ptr %leaf.right
+  ret ptr %map
+}
+
+define internal ptr @__vita_aggregate_initial_slot(ptr %map, i64 %index) {
+entry:
+  %root.slot = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
+  %root = load ptr, ptr %root.slot
+  %slot = call ptr @__vita_chunk_at(ptr %root, i64 %index)
+  ret ptr %slot
+}
+
+define internal i1 @__vita_map_has_one_owner(i64 %references) {
+entry:
+  %enabled = load i1, ptr @.vita.compact_aggregates
+  %mask = select i1 %enabled, i64 -4611686018427387905, i64 -1
+  %count = and i64 %references, %mask
+  %last = icmp eq i64 %count, 1
+  ret i1 %last
+}
+
+define internal void @__vita_map_free_component(ptr %component, i64 %sibling.offset, i64 %allocation.offset) {
+entry:
+  %enabled = load i1, ptr @.vita.compact_aggregates
+  br i1 %enabled, label %test, label %free
+test:
+  %references = load i64, ptr %component
+  %flag = and i64 %references, 4611686018427387904
+  %embedded = icmp ne i64 %flag, 0
+  br i1 %embedded, label %shared, label %free
+shared:
+  ; A zero count records complete destruction. The other component may still
+  ; have references or be queued for destruction.
+  store i64 0, ptr %component
+  %sibling = getelementptr inbounds i8, ptr %component, i64 %sibling.offset
+  %sibling.references = load i64, ptr %sibling
+  %last = icmp eq i64 %sibling.references, 0
+  %allocation = getelementptr inbounds i8, ptr %component, i64 %allocation.offset
+  br i1 %last, label %free, label %done
+done:
+  ret void
+free:
+  %base = phi ptr [ %component, %entry ], [ %component, %test ], [ %allocation, %shared ]
+  call void @free(ptr %base)
+  ret void
 }
 
 define internal ptr @__vita_array_new(i64 %length) {
@@ -272,6 +340,12 @@ entry:
   %leaf = call { ptr, i64 } @__vita_array_find_leaf(ptr %map, i64 %index)
   %node = extractvalue { ptr, i64 } %leaf, 0
   %at = extractvalue { ptr, i64 } %leaf, 1
+  %value = call i32 @__vita_leaf_read_i32(ptr %node, i64 %at)
+  ret i32 %value
+}
+
+define internal i32 @__vita_leaf_read_i32(ptr %node, i64 %at) {
+entry:
   %backing = call ptr @__vita_node_right(ptr %node)
   %packed = icmp ne ptr %backing, null
   br i1 %packed, label %from.packed, label %from.dense
@@ -290,7 +364,7 @@ entry:
   br i1 %empty, label %done, label %release
 release:
   %references = load i64, ptr %node
-  %last = icmp eq i64 %references, 1
+  %last = call i1 @__vita_map_has_one_owner(i64 %references)
   br i1 %last, label %destroy, label %decrement
 decrement:
   %next = sub i64 %references, 1
@@ -337,7 +411,7 @@ advance:
   %following = add i64 %index, 1
   br label %test
 free:
-  call void @free(ptr %node)
+  call void @__vita_map_free_component(ptr %node, i64 -24, i64 -24)
   br label %done
 done:
   ret void
@@ -351,7 +425,7 @@ entry:
   br i1 %empty, label %done, label %release
 release:
   %references = load i64, ptr %map
-  %last = icmp eq i64 %references, 1
+  %last = call i1 @__vita_map_has_one_owner(i64 %references)
   br i1 %last, label %enqueue, label %decrement
 decrement:
   %next = sub i64 %references, 1
@@ -390,7 +464,7 @@ destroy:
   %root.slot = getelementptr inbounds %vita.map, ptr %head, i32 0, i32 2
   %root = load ptr, ptr %root.slot
   call void @__vita_node_release(ptr %root, ptr %pending)
-  call void @free(ptr %head)
+  call void @__vita_map_free_component(ptr %head, i64 24, i64 0)
   br label %drain
 done:
   ret void
@@ -523,7 +597,7 @@ return.empty:
 define internal ptr @__vita_map_unique(ptr %map) {
 entry:
   %references = load i64, ptr %map
-  %unique = icmp eq i64 %references, 1
+  %unique = call i1 @__vita_map_has_one_owner(i64 %references)
   br i1 %unique, label %reuse, label %detach
 reuse:
   ret ptr %map
@@ -537,7 +611,7 @@ detach:
 define internal ptr @__vita_node_unique(ptr %node) {
 entry:
   %references = load i64, ptr %node
-  %unique = icmp eq i64 %references, 1
+  %unique = call i1 @__vita_map_has_one_owner(i64 %references)
   br i1 %unique, label %reuse, label %detach
 reuse:
   ret ptr %node

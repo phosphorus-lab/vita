@@ -26,6 +26,10 @@ Native builds can elide overflow checks on integer addition, subtraction and mul
 
 Private records with up to eight unmanaged scalar fields can use a stack slot that LLVM can split into registers. Same-unit calls can pass those fields by value when every use in the call group only reads or forwards the record. For managed arrays, enums and nested records, a read-only call can transfer its argument's existing ownership and skip an extra retain/release pair. These decisions account for recursive calls, aliasing and argument evaluation order.
 
+Hosted native builds can allocate a managed record or enum and its initial storage leaf in one block when the value uses 1–32 slots. The map and leaf retain independent lifetimes, so shallow copies and shared replacement can keep a leaf alive. This layout is available to whole-program builds and to an executable's entry planet when checked call signatures keep managed maps inside that planet. Library objects retain the published managed layout.
+
+Side-effect-free scalar array scans with a unit-stride index can traverse one storage leaf at a time. The native scan checks that the complete interval fits each operand, then keeps source arithmetic order while advancing across leaf boundaries. Short inputs use the checked loop so arithmetic and bounds faults still occur in source order.
+
 These native storage decisions are made during LLVM emission. Use `vitac emit-llvm` to inspect the resulting representation and `--no-proofs` to compare it with managed lowering.
 
 ### Dense loop fusion and SIMD

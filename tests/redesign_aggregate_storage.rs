@@ -69,6 +69,72 @@ fn aliases_shared_writes_and_escaping_parameters_keep_managed_storage() {
 }
 
 #[test]
+fn compact_aggregate_leaf_outlives_its_original_map() {
+    let program = compile(
+        r#"
+        struct Item { value: i32 }
+        enum Link { End, Next(Item) }
+
+        fn replace(link: Link) {
+            $item: Item = .{ value = 8 };
+            $next = Link::Next(item);
+            &link = next;
+        }
+
+        $link = Link::End;
+        replace(&link);
+        $item = link => { Link::Next(value) => value, _ => .{ value = 0 } };
+        &item.value += 2;
+        $value = item.value;
+        &link = Link::End;
+        &item = .{ value = 20 };
+        print(value);
+        item.value
+        "#,
+    );
+    let compact_call = "call ptr @__vita_aggregate_new(";
+    assert!(llvm::emit(&program).contains(compact_call));
+    let keys: Vec<_> = (0..program.functions.len())
+        .map(|index| index.to_string())
+        .collect();
+    let library_owners = vec!["library".to_string(); program.functions.len()];
+    let (_, library) = llvm::emit_library_unit(&program, &library_owners, &keys);
+    assert!(library.contains("call ptr @__vita_array_new(i64 2)"));
+    assert!(!library.contains(compact_call));
+
+    let mut owners = vec!["helper".to_string(); program.functions.len()];
+    owners[program.entry] = "entry".to_string();
+    assert!(
+        llvm::emit_units(&program, &owners, &keys)
+            .values()
+            .all(|module| !module.contains(compact_call))
+    );
+    assert_program(&program, "10\n20\n");
+}
+
+#[test]
+fn compact_aggregates_keep_shallow_copy_and_deep_clone_semantics() {
+    let program = compile(
+        r#"
+        #stdlib::mem;
+        struct Item { value: i32 }
+        enum Link { End, Next(Item) }
+
+        $item: Item = .{ value = 8 };
+        $head = Link::Next(item);
+        $copy = mem::copy(head);
+        $cloned = mem::clone(head);
+        &head = Link::End;
+        &item.value = 10;
+        print(copy => { Link::Next(value) => value.value, _ => 0 });
+        cloned => { Link::Next(value) => value.value, _ => 0 }
+        "#,
+    );
+    assert!(llvm::emit(&program).contains("call ptr @__vita_aggregate_new("));
+    assert_program(&program, "10\n8\n");
+}
+
+#[test]
 fn scalar_field_updates_keep_checked_arithmetic_diagnostics() {
     let program = compile(
         r#"

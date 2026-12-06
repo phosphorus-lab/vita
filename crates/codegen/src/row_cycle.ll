@@ -1,7 +1,7 @@
 ; A shared write on recursive data must preserve the acyclic ownership graph.
 ; Walk map identities once. The queue also records which marks to clear. Refcounts
-; are positive and fit below the high bit on this 64-bit target. No Vita code or
-; refcount operations run while this single-threaded traversal holds its marks.
+; and the embedded-allocation flag fit below the high bit on this 64-bit target.
+; No Vita code or refcount operations run while this traversal holds its marks.
 %vita.map.visit = type { ptr, ptr }
 define internal void @__vita_enqueue_unseen_map(ptr %map, ptr %tail) {
 entry:

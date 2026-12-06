@@ -1,0 +1,122 @@
+mod redesign_support;
+
+use redesign_support::{assert_native_failure, assert_program};
+use vita::{diagnostic::FailureKind, llvm, redesign, scalar_abi, scalar_locals};
+
+const SCAN: &str = r#"
+fn sum(a: i32[], b: i32[], start: usize, end: usize) -> i32 {
+    $i = start;
+    $sum: i32 = 0;
+    * i < end {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+"#;
+
+fn lowered(source: &str) -> vita::Program {
+    let checked = redesign::check(source).unwrap();
+    let (abi, _) = scalar_abi::optimize(&checked);
+    scalar_locals::optimize(&abi).0
+}
+
+#[test]
+fn scan_reads_sliced_packed_and_shared_values_across_misaligned_leaves() {
+    let source = format!(
+        r#"
+        {SCAN}
+        $a: i32[71] = [2; 71];
+        $b: i32[83] = [3; 83];
+        $left = a[5..67];
+        $right = b[9..71];
+        &a[35] = 11;
+        right[32] = 17;
+        &left[40] = 7;
+        print(sum(left, right, 2, 61));
+        print(sum(left, left, 0, 62));
+        sum(left, right, 80, 70)
+        "#
+    );
+    let program = lowered(&source);
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("; array leaf scan/v1"));
+    assert!(ir.contains("call ptr @__vita_packed_array_repeat"));
+    assert!(ir.contains("call i32 @__vita_leaf_read_i32"));
+    let checked = llvm::emit_with_lowering_options(
+        &program,
+        llvm::LoweringOptions {
+            native_proofs: false,
+            ..llvm::LoweringOptions::default()
+        },
+    );
+    assert!(!checked.contains("; array leaf scan/v1"));
+    assert_program(&program, "424\n410\n0\n");
+}
+
+#[test]
+fn scan_preserves_float_product_and_accumulation_order() {
+    let source = r#"
+        fn dot(a: f64[], b: f64[]) -> f64 {
+            $i: usize = 0;
+            $sum: f64 = 0.0;
+            * i < 4 {
+                sum += a[i] * b[i];
+                i += 1;
+            }
+            sum
+        }
+        $values: f64[4] = [10000000000000000.0, 1.0, -10000000000000000.0, 2.0];
+        $ones: f64[4] = [1.0, 1.0, 1.0, 1.0];
+        print(dot(values, ones) == 2.0);
+        &values[0] = 0.0 / 0.0;
+        print(dot(values, ones).is_nan());
+    "#;
+    let program = lowered(source);
+    let ir = llvm::emit(&program);
+    let scan = ir.split_once("; array leaf scan/v1").unwrap().1;
+    assert!(scan.contains("fmul double"));
+    assert!(scan.contains("fadd double"));
+    assert_program(&program, "true\ntrue\n");
+}
+
+#[test]
+fn scan_preserves_fault_spans_and_source_order() {
+    for (left, right, expected) in [
+        ("2147483647", "2", FailureKind::Overflow),
+        ("2147483647", "2, 2", FailureKind::Overflow),
+        ("2", "2", FailureKind::Bounds),
+    ] {
+        let source = format!(
+            r#"
+            {SCAN}
+            $a = [{left}, {left}];
+            $b = [{right}];
+            print(17);
+            sum(a, b, 0, 2)
+            "#
+        );
+        let program = lowered(&source);
+        assert!(llvm::emit(&program).contains("; array leaf scan/v1"));
+        assert_native_failure(&program, expected);
+    }
+}
+
+#[test]
+fn scan_declines_loops_that_mutate_through_an_alias() {
+    let source = r#"
+        $a = [1, 1, 1];
+        $b = a;
+        $i: usize = 0;
+        $sum: i32 = 0;
+        * i < 3 {
+            &b[i] += 4;
+            sum += a[i];
+            i += 1;
+        }
+        sum
+    "#;
+    let program = lowered(source);
+    assert!(!llvm::emit(&program).contains("; array leaf scan/v1"));
+    assert_program(&program, "15\n");
+}
