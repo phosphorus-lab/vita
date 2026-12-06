@@ -371,6 +371,16 @@ impl Visit for Namespace {
         self.generics.truncate(outer);
         result
     }
+    fn type_pattern(&mut self, ty: &mut Type) -> Result<(), Diagnostic> {
+        if let Type::Named { path, args } = ty
+            && args.is_empty()
+            && matches!(path.as_slice(), [module, name]
+                if self.imports.get(module).is_some_and(|exports| exports.classes.contains_key(name)))
+        {
+            return self.class_path(path);
+        }
+        self.ty(ty)
+    }
     fn ty(&mut self, t: &mut Type) -> Result<(), Diagnostic> {
         if let Type::Named { path, .. } = t
             && let [module, member] = path.as_slice()
@@ -1434,6 +1444,54 @@ mod tests {
             crate::interpreter::run(&program, 1000).unwrap().to_string(),
             "42"
         );
+    }
+
+    #[test]
+    fn variadic_mappers_keep_their_planet_and_specialization_identity() {
+        let scratch = Scratch::new();
+        let app = scratch.planet("app");
+        let lib = scratch.planet("lib");
+        let other = scratch.planet("other");
+        fs::write(
+            lib.join("lib.vita"),
+            "@fn render(xs: str... => { Literal(m) => str::format(\"{}\",m) }) { xs.len() }",
+        )
+        .unwrap();
+        fs::write(other.join("lib.vita"), "@fn num() { 3 }").unwrap();
+        fs::write(
+            app.join("venus.toml"),
+            "[dependencies]\nlib = \"../lib\"\nother = \"../other\"\n",
+        )
+        .unwrap();
+        let main = app.join("main.vita");
+        let keys = |imports: &str| {
+            let source = format!(
+                "{imports} fn early(flag: bool) -> usize {{
+                    ? flag {{ lib::render(1, {{ return 2; }}); }}
+                    lib::render(1, {{ return 3; }});
+                }} print(early(true)); print(early(false)); print(lib::render(1));
+                print(lib::render(1, other::num())); print(lib::render(true, 'a'));"
+            );
+            let (program, provenance) = prepare_path(&main, &source, None, false)
+                .unwrap()
+                .lower()
+                .unwrap();
+            let pairs: BTreeSet<_> = provenance
+                .owners
+                .into_iter()
+                .zip(provenance.function_keys)
+                .collect();
+            assert_eq!(program.functions.len(), pairs.len());
+            assert!(
+                pairs
+                    .iter()
+                    .filter(|(owner, _)| owner == lib.to_str().unwrap())
+                    .count()
+                    >= 6
+            );
+            pairs
+        };
+        assert_eq!(keys("#lib; #other;"), keys("#other; #lib;"));
     }
 
     #[test]

@@ -295,6 +295,10 @@ fn worker_inputs_are_snapshots_and_unsafe_effects_are_rejected() {
             "console output",
         ),
         (
+            "fn emit(xs: i64... => { i64(n) => { print(n); n } }) { xs[0] } fn worker(n:i64) { emit(n) } emit(3i64); thread::parallel(worker, 1, 2);",
+            "console output",
+        ),
+        (
             "$x:i64 = 5; $closure = |n:i64| n + x; thread::parallel(closure, 1, 2);",
             "without captures",
         ),

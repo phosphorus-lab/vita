@@ -175,7 +175,30 @@ impl Classes {
                 }
                 ty
             };
-            for (param, required) in method.params.iter_mut().zip(&signature.params) {
+            for (index, (param, required)) in
+                method.params.iter_mut().zip(&signature.params).enumerate()
+            {
+                if param.ty.is_some() && param.variadic.is_some() != required.variadic.is_some() {
+                    return Err(error(format!(
+                        "variadic parameter mismatch for `{class}::{name}`"
+                    )));
+                }
+                if let Some(contract) = &required.variadic {
+                    let inherits_mapping = param
+                        .variadic
+                        .as_ref()
+                        .is_none_or(|pack| pack.mapping.is_none());
+                    let pack = param.variadic.get_or_insert_with(|| contract.clone());
+                    if inherits_mapping && contract.mapping.is_some() {
+                        if pack.mapping.is_none() {
+                            pack.mapping.clone_from(&contract.mapping);
+                        }
+                        pack.inherited_prefix = signature.params[..index]
+                            .iter()
+                            .map(|parameter| parameter.name.clone())
+                            .collect();
+                    }
+                }
                 let required = required.ty.clone().map(specialize);
                 if param.ty.is_some() && param.ty != required {
                     return Err(error(format!(
@@ -269,6 +292,15 @@ impl Classes {
             .unwrap_or_else(|| crate::redesign_prepare::module_of(method))
     }
 
+    pub(super) fn contains_class(&self, name: &str) -> bool {
+        self.signatures.contains_key(name)
+    }
+
+    pub(super) fn implements(&self, ty: &Type, class: &str) -> bool {
+        matches!(ty, Type::CellRecord { name, .. } | Type::CellNominal(name)
+            if self.memberships.contains(&(base_name(name).into(), class.into())))
+    }
+
     pub fn has_method(&self, class: &str, method: &str) -> bool {
         self.signatures
             .get(class)
@@ -295,8 +327,7 @@ impl Classes {
                     format!("could not infer bounded type parameter `{param}`"),
                 )
             })?;
-            if !matches!(ty, Type::CellRecord{name,..} | Type::CellNominal(name) if self.memberships.contains(&(base_name(name).into(), class.clone())))
-            {
+            if !self.implements(ty, &class) {
                 return Err(Diagnostic::new(
                     span,
                     format!("type `{ty}` does not implement class `{class}`"),

@@ -101,6 +101,7 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
     remap(&mut expression.span);
     match &mut expression.kind {
         ExpressionKind::CellMethodCall {
+            callee,
             receiver,
             arguments,
             ..
@@ -117,6 +118,9 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
             }
             for argument in arguments {
                 remap_expression(argument, remap);
+            }
+            if let crate::ir::ReceiverCallee::Staged { body, .. } = callee {
+                remap_expression(body, remap);
             }
         }
 

@@ -109,6 +109,7 @@ fn visit_statement(statement: &Statement, loops: &mut Vec<usize>, visit: &mut Vi
 fn children(expression: &Expression) -> Vec<&Expression> {
     match &expression.kind {
         ExpressionKind::CellMethodCall {
+            callee,
             receiver,
             arguments,
             ..
@@ -124,6 +125,9 @@ fn children(expression: &Expression) -> Vec<&Expression> {
                     .collect(),
             };
             children.extend(arguments);
+            if let crate::ir::ReceiverCallee::Staged { body, .. } = callee {
+                children.push(body);
+            }
             children
         }
 
@@ -352,6 +356,7 @@ fn rewrite_block(block: &mut Block, certificates: &[Certificate], site: &mut usi
 fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate], site: &mut usize) {
     match &mut expression.kind {
         ExpressionKind::CellMethodCall {
+            callee,
             receiver,
             arguments,
             ..
@@ -370,6 +375,9 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
             }
             for argument in arguments {
                 rewrite_expression(argument, certificates, site);
+            }
+            if let crate::ir::ReceiverCallee::Staged { body, .. } = callee {
+                rewrite_expression(body, certificates, site);
             }
         }
 

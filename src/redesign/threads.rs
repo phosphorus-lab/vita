@@ -101,7 +101,10 @@ impl Checker<'_, '_> {
             return Ok(expression(ty, IrExpr::Unit, span));
         }
         let IrExpr::Call { function, .. } = call.kind else {
-            unreachable!("named worker call")
+            return Err(Diagnostic::new(
+                span,
+                "thread workers do not support variadic parameter mapping",
+            ));
         };
         self.compiler.workers.push((function, span));
         Ok(expression(ty, IrExpr::Parallel { function, args }, span))

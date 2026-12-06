@@ -32,8 +32,17 @@ impl Visit for Lift {
         if self.in_impl {
             self.locals.insert("#receiver".into());
         }
-        let result = self.block(&mut f.body);
+        let result = visit::walk_function(self, f);
         self.locals = saved;
+        result
+    }
+    fn mapping_arm(&mut self, arm: &mut vita_parser::ast::MappingArm) -> Result<(), Diagnostic> {
+        let outer = self.locals.clone();
+        if let Some((name, _)) = &arm.binding {
+            self.locals.insert(name.clone());
+        }
+        let result = self.expr(&mut arm.body);
+        self.locals = outer;
         result
     }
     fn block(&mut self, block: &mut Block) -> Result<(), Diagnostic> {
@@ -131,16 +140,20 @@ impl Visit for Lift {
                 };
                 Ok(())
             }
-            ExprKind::Match { value, cases } => {
-                self.expr(value)?;
+            ExprKind::Match { subjects, cases } => {
+                for subject in subjects {
+                    self.expr(subject)?;
+                }
                 for case in cases {
                     let outer = self.locals.clone();
-                    if let Pattern::Variant {
-                        payload: Some(name),
-                        ..
-                    } = &case.pattern
-                    {
-                        self.locals.insert(name.clone());
+                    for column in &case.patterns {
+                        if let Pattern::Variant {
+                            payload: Some(name),
+                            ..
+                        } = &column[0]
+                        {
+                            self.locals.insert(name.clone());
+                        }
                     }
                     self.expr(&mut case.body)?;
                     self.locals = outer;
@@ -198,16 +211,20 @@ impl Visit for Capture<'_> {
                     name,
                 };
             }
-            ExprKind::Match { value, cases } => {
-                self.expr(value)?;
+            ExprKind::Match { subjects, cases } => {
+                for subject in subjects {
+                    self.expr(subject)?;
+                }
                 for case in cases {
                     let scope = self.local.clone();
-                    if let Pattern::Variant {
-                        payload: Some(name),
-                        ..
-                    } = &case.pattern
-                    {
-                        self.local.insert(name.clone());
+                    for column in &case.patterns {
+                        if let Pattern::Variant {
+                            payload: Some(name),
+                            ..
+                        } = &column[0]
+                        {
+                            self.local.insert(name.clone());
+                        }
                     }
                     self.expr(&mut case.body)?;
                     self.local = scope;

@@ -440,30 +440,43 @@ impl Pass<'_> {
                 .rev()
                 .fold(live, |live, inner| self.expr(inner, live, jumps)),
             ExpressionKind::CellMethodCall {
+                callee,
                 receiver,
                 arguments,
                 ..
-            } => match receiver {
-                CellReceiver::Place { local, path } => {
-                    let needed = self.next_use(*local, live.clone());
-                    let release = &needed - &live;
-                    let before = arguments
-                        .iter_mut()
-                        .rev()
-                        .fold(needed, |live, inner| self.expr(inner, live, jumps));
-                    let before = self.path(path, before, jumps);
-                    let before = self.next_use(*local, before);
-                    self.release_after(value, release);
-                    before
+            } => {
+                let mut staged = |mut live: Live| {
+                    if let crate::ir::ReceiverCallee::Staged { binding, body } = callee {
+                        let needed = self.next_use(*binding, live);
+                        live = self.expr(body, needed, jumps);
+                        live.remove(binding);
+                    }
+                    live
+                };
+                match receiver {
+                    CellReceiver::Place { local, path } => {
+                        let needed = self.next_use(*local, live.clone());
+                        let release = &needed - &live;
+                        let needed = staged(needed);
+                        let before = arguments
+                            .iter_mut()
+                            .rev()
+                            .fold(needed, |live, inner| self.expr(inner, live, jumps));
+                        let before = self.path(path, before, jumps);
+                        let before = self.next_use(*local, before);
+                        self.release_after(value, release);
+                        before
+                    }
+                    CellReceiver::Value(receiver) => {
+                        let live = staged(live);
+                        let before = arguments
+                            .iter_mut()
+                            .rev()
+                            .fold(live, |live, inner| self.expr(inner, live, jumps));
+                        self.expr(receiver, before, jumps)
+                    }
                 }
-                CellReceiver::Value(receiver) => {
-                    let before = arguments
-                        .iter_mut()
-                        .rev()
-                        .fold(live, |live, inner| self.expr(inner, live, jumps));
-                    self.expr(receiver, before, jumps)
-                }
-            },
+            }
             ExpressionKind::ReleaseCells { value, .. } => self.expr(value, live, jumps),
             ExpressionKind::Integer(_)
             | ExpressionKind::Text(_)

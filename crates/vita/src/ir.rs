@@ -264,6 +264,8 @@ pub enum Binary {
     Multiply,
     Divide,
     Remainder,
+    BitOr,
+    BitAnd,
     Equal,
     NotEqual,
     Less,
@@ -280,6 +282,10 @@ impl Binary {
             self,
             Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Remainder
         )
+    }
+
+    pub fn bitwise(self) -> bool {
+        matches!(self, Self::BitOr | Self::BitAnd)
     }
 
     pub fn logical(self) -> bool {
@@ -465,6 +471,12 @@ pub enum Statement {
 #[derive(Clone, Debug)]
 pub enum ReceiverCallee {
     Function(usize),
+    /// Run argument mapping with the already evaluated receiver in a local.
+    /// The local is written back to the original place if the body replaces it.
+    Staged {
+        binding: usize,
+        body: Box<Expression>,
+    },
     /// Hosted C adapter with a call-scoped, contiguous numeric buffer.
     CBuffer {
         symbol: String,

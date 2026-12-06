@@ -401,6 +401,7 @@ impl Rewriter {
                 }
             }
             CellMethodCall {
+                callee,
                 receiver,
                 arguments,
                 ..
@@ -414,6 +415,10 @@ impl Rewriter {
                 }
                 for argument in arguments {
                     self.expression(argument)?;
+                }
+                if let crate::ir::ReceiverCallee::Staged { binding, body } = callee {
+                    self.require_unpromoted(*binding)?;
+                    self.expression(body)?;
                 }
             }
             CheckArrayLength {

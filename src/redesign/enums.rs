@@ -230,7 +230,179 @@ enum CaseKey {
     Text(String),
 }
 
+type MatchResult = Option<(Type, Option<usize>)>;
+
 type CheckedPattern<'case> = (CaseKey, Option<Expression>, Option<(&'case str, Type)>);
+
+fn match_domain_size(source: &Type) -> Option<usize> {
+    match source {
+        Type::CellEnum { variants, .. } => Some(variants.len()),
+        Type::Scalar(Scalar::Bool) => Some(2),
+        Type::Scalar(Scalar::Char) => Some(0x110000 - 0x800),
+        Type::Scalar(scalar) if scalar.integer() => 1usize.checked_shl(scalar.bits()),
+        _ => None,
+    }
+}
+
+fn covers_product(
+    sources: &[Type],
+    rows: &[Vec<HashSet<CaseKey>>],
+    span: Span,
+) -> Result<bool, Diagnostic> {
+    const MAX_PATTERN_CHECKS: usize = 1_000_000;
+    let mut remaining = MAX_PATTERN_CHECKS;
+    let mut pending = vec![(0, (0..rows.len()).collect::<Vec<_>>())];
+    let mut visited = HashSet::new();
+    while let Some((column, active)) = pending.pop() {
+        if active.is_empty() {
+            return Ok(false);
+        }
+        remaining = remaining
+            .checked_sub(active.len().saturating_mul(sources.len() - column))
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    span,
+                    "match coverage analysis exceeded its complexity limit",
+                )
+            })?;
+        if active.iter().any(|&row| {
+            rows[row][column..]
+                .iter()
+                .all(|keys| keys.contains(&CaseKey::Wildcard))
+        }) {
+            continue;
+        }
+        if !visited.insert((column, active.clone())) {
+            continue;
+        }
+        let mut keys = HashSet::new();
+        let mut wildcard_rows = Vec::new();
+        for &row in &active {
+            let alternatives = &rows[row][column];
+            if alternatives.contains(&CaseKey::Wildcard) {
+                wildcard_rows.push(row);
+            } else {
+                keys.extend(alternatives);
+            }
+        }
+        // All values that don't appear in this column leave only wildcard rows.
+        if match_domain_size(&sources[column]) != Some(keys.len()) {
+            if wildcard_rows.is_empty() {
+                return Ok(false);
+            }
+            pending.push((column + 1, wildcard_rows));
+        }
+        remaining = remaining
+            .checked_sub(active.len().saturating_mul(keys.len()))
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    span,
+                    "match coverage analysis exceeded its complexity limit",
+                )
+            })?;
+        for key in keys {
+            let matching = active.iter().copied().filter(|&row| {
+                let alternatives = &rows[row][column];
+                alternatives.contains(key) || alternatives.contains(&CaseKey::Wildcard)
+            });
+            pending.push((column + 1, matching.collect()));
+        }
+    }
+    Ok(true)
+}
+
+fn join_match_tests(tests: &[Expression], operation: Binary, span: Span) -> Option<Expression> {
+    match tests {
+        [] => None,
+        [test] => Some(test.clone()),
+        _ => {
+            let (left, right) = tests.split_at(tests.len() / 2);
+            Some(expression(
+                Type::Scalar(Scalar::Bool),
+                IrExpr::Logical {
+                    operation,
+                    left: Box::new(join_match_tests(left, operation, span).unwrap()),
+                    right: Box::new(join_match_tests(right, operation, span).unwrap()),
+                },
+                span,
+            ))
+        }
+    }
+}
+
+fn match_equal(left: Expression, right: Expression, span: Span) -> Expression {
+    expression(
+        Type::Scalar(Scalar::Bool),
+        IrExpr::Compare {
+            operation: Binary::Equal,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        span,
+    )
+}
+
+fn flat_match_dispatch(
+    checker: &mut Checker<'_, '_>,
+    mut prelude: ir::Block,
+    arms: Vec<(Option<Expression>, ir::Block)>,
+    exhaustive: bool,
+    span: Span,
+) -> ir::Block {
+    prelude.returns = exhaustive && arms.iter().all(|(_, arm)| arm.returns);
+    // Flatten the dispatch so a long list of arms does not nest IR blocks.
+    let bool_ty = Type::Scalar(Scalar::Bool);
+    let boolean = |value| expression(bool_ty.clone(), IrExpr::Boolean(value), span);
+    let searching = (!prelude.returns).then(|| {
+        let local = checker.temporary(bool_ty.clone(), true, "<searching match>");
+        prelude.locals.push(local);
+        prelude.statements.push(Statement::Initialize {
+            local,
+            value: boolean(true),
+        });
+        local
+    });
+    let last = arms.len().saturating_sub(1);
+    for (index, (mut test, mut arm)) in arms.into_iter().enumerate() {
+        if exhaustive && index == last {
+            test = None;
+        }
+        if let Some(flag) = searching {
+            if index != last && !arm.returns {
+                arm.statements.insert(
+                    0,
+                    Statement::Assign {
+                        local: flag,
+                        value: boolean(false),
+                    },
+                );
+            }
+            let search = checker.local(flag, span);
+            test = Some(match test {
+                Some(test) => expression(
+                    bool_ty.clone(),
+                    IrExpr::Logical {
+                        operation: Binary::And,
+                        left: Box::new(search),
+                        right: Box::new(test),
+                    },
+                    span,
+                ),
+                None => search,
+            });
+        }
+        if let Some(condition) = test {
+            prelude.statements.push(Statement::If {
+                condition,
+                then_block: arm,
+                else_block: empty_block(),
+            });
+        } else {
+            prelude.statements.push(Statement::Block(arm));
+        }
+    }
+    prelude
+}
 
 struct MatchCase {
     key: CaseKey,
@@ -241,7 +413,7 @@ struct MatchCase {
 
 struct MatchBuilder {
     source: Expression,
-    result: Option<(Type, Option<usize>)>,
+    result: MatchResult,
     cases: Vec<MatchCase>,
 }
 
@@ -310,8 +482,6 @@ impl MatchBuilder {
     }
 
     fn flat_scalar_match(self, checker: &mut Checker<'_, '_>, span: Span) -> Statement {
-        let bool_ty = Type::Scalar(Scalar::Bool);
-        let boolean = |value| expression(bool_ty.clone(), IrExpr::Boolean(value), span);
         let scrutinee = checker.temporary(self.source.ty.clone(), false, "<matched scalar>");
         let mut block = empty_block();
         block.locals.push(scrutinee);
@@ -319,70 +489,17 @@ impl MatchBuilder {
             local: scrutinee,
             value: self.source,
         });
-        block.returns = self.cases.iter().all(|case| case.block.returns);
-
-        // When each branch returns or transfers control, reaching the next case is
-        // enough to know all earlier comparisons failed.
-        let still_searching = (!block.returns).then(|| {
-            let local = checker.temporary(bool_ty.clone(), true, "<searching match>");
-            block.locals.push(local);
-            block.statements.push(Statement::Initialize {
-                local,
-                value: boolean(true),
-            });
-            local
-        });
-        for mut case in self.cases {
-            let comparison = case.test.map(|test| {
-                expression(
-                    bool_ty.clone(),
-                    IrExpr::Compare {
-                        operation: Binary::Equal,
-                        left: Box::new(checker.local(scrutinee, span)),
-                        right: Box::new(test),
-                    },
-                    span,
-                )
-            });
-            let condition = match (still_searching, comparison) {
-                (Some(flag), comparison) => {
-                    if !case.block.returns {
-                        case.block.statements.insert(
-                            0,
-                            Statement::Assign {
-                                local: flag,
-                                value: boolean(false),
-                            },
-                        );
-                    }
-                    let search = checker.local(flag, span);
-                    if let Some(comparison) = comparison {
-                        expression(
-                            bool_ty.clone(),
-                            IrExpr::Logical {
-                                operation: Binary::And,
-                                left: Box::new(search),
-                                right: Box::new(comparison),
-                            },
-                            span,
-                        )
-                    } else {
-                        search
-                    }
-                }
-                (None, Some(comparison)) => comparison,
-                (None, None) => {
-                    block.statements.push(Statement::Block(case.block));
-                    break;
-                }
-            };
-            block.statements.push(Statement::If {
-                condition,
-                then_block: case.block,
-                else_block: empty_block(),
-            });
-        }
-        Statement::Block(block)
+        let arms = self
+            .cases
+            .into_iter()
+            .map(|case| {
+                let comparison = case
+                    .test
+                    .map(|test| match_equal(checker.local(scrutinee, span), test, span));
+                (comparison, case.block)
+            })
+            .collect();
+        Statement::Block(flat_match_dispatch(checker, block, arms, true, span))
     }
 }
 
@@ -449,19 +566,14 @@ impl Checker<'_, '_> {
 
     pub(super) fn match_value(
         &mut self,
-        source: &Expr,
+        subjects: &[Expr],
         cases: &[Case],
         expected: Option<&Type>,
         span: Span,
     ) -> Result<Expression, Diagnostic> {
-        let source = read(self.expr(source, None)?);
-        if expression_terminates(&source) {
-            return Ok(source);
-        }
-        let builder = self.match_cases(source, cases, true, expected, span)?;
-        let result = builder.result.as_ref().and_then(|(_, result)| *result);
+        let (statement, result) = self.lower_match(subjects, cases, true, expected, span)?;
+        let result = result.and_then(|(_, local)| local);
         let value = result.map_or_else(|| unit(span), |local| self.local(local, span));
-        let statement = builder.statement(self, span);
         let block = ir::Block {
             returns: effect_terminates(&statement),
             statements: vec![statement],
@@ -472,24 +584,211 @@ impl Checker<'_, '_> {
 
     pub(super) fn match_statement(
         &mut self,
-        source: &Expr,
+        subjects: &[Expr],
         cases: &[Case],
         span: Span,
     ) -> Result<Statement, Diagnostic> {
-        let source = read(self.expr(source, None)?);
-        if expression_terminates(&source) {
-            return Ok(Statement::Evaluate(source));
+        self.lower_match(subjects, cases, false, None, span)
+            .map(|(statement, _)| statement)
+    }
+
+    fn lower_match(
+        &mut self,
+        subjects: &[Expr],
+        cases: &[Case],
+        needs_value: bool,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<(Statement, MatchResult), Diagnostic> {
+        for case in cases {
+            if case.patterns.len() != subjects.len() {
+                return Err(Diagnostic::new(
+                    self.span(&case.body),
+                    format!(
+                        "match arm has {} patterns for {} subjects",
+                        case.patterns.len(),
+                        subjects.len()
+                    ),
+                ));
+            }
         }
-        Ok(self
-            .match_cases(source, cases, false, None, span)?
-            .statement(self, span))
+        if let [subject] = subjects
+            && cases.iter().all(|case| case.patterns[0].len() == 1)
+        {
+            let source = read(self.expr(subject, None)?);
+            if expression_terminates(&source) {
+                return Ok((Statement::Evaluate(source), None));
+            }
+            let builder = self.match_cases(source, cases, needs_value, expected, span)?;
+            let result = builder.result.clone();
+            return Ok((builder.statement(self, span), result));
+        }
+        self.match_product(subjects, cases, needs_value, expected, span)
+    }
+
+    fn match_product(
+        &mut self,
+        subjects: &[Expr],
+        cases: &[Case],
+        needs_value: bool,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<(Statement, MatchResult), Diagnostic> {
+        let mut prelude = empty_block();
+        let mut sources = Vec::new();
+        let mut subject_locals = Vec::new();
+        for subject in subjects {
+            let value = read(self.expr(subject, None)?);
+            if expression_terminates(&value) {
+                prelude.statements.push(Statement::Evaluate(value));
+                prelude.returns = true;
+                return Ok((Statement::Block(prelude), None));
+            }
+            if !matches!(value.ty, Type::Scalar(_) | Type::CellEnum { .. }) {
+                return Err(Diagnostic::new(
+                    self.span(subject),
+                    "match currently requires an enum or scalar value",
+                ));
+            }
+            let local = self.temporary(value.ty.clone(), false, "<match subject>");
+            sources.push(value.ty.clone());
+            subject_locals.push(local);
+            prelude.locals.push(local);
+            prelude
+                .statements
+                .push(Statement::Initialize { local, value });
+        }
+        let inferred = if needs_value && expected.is_none() {
+            self.infer_enum_result(&sources, cases, span)?
+        } else {
+            None
+        };
+        let expected = expected.or(inferred.as_ref());
+        let mut result = None;
+        let mut rows = Vec::new();
+        let mut arms = Vec::new();
+        let mut caught_all = false;
+        for case in cases {
+            let case_span = self.span(&case.body);
+            self.scopes.push(HashMap::new());
+            let mut arm = empty_block();
+            let mut tests = Vec::new();
+            let mut row = Vec::new();
+            for ((column, ty), &subject) in case.patterns.iter().zip(&sources).zip(&subject_locals)
+            {
+                let (keys, test) = self.match_column(column, ty, subject, case_span, &mut arm)?;
+                row.push(keys);
+                tests.extend(test);
+            }
+            self.match_arm_body(
+                case,
+                needs_value,
+                expected,
+                case_span,
+                &mut result,
+                &mut arm,
+            )?;
+            arm.locals.extend(self.scopes.pop().unwrap().into_values());
+            arm.locals.sort_unstable();
+            if !caught_all {
+                let test = join_match_tests(&tests, Binary::And, case_span);
+                caught_all = test.is_none();
+                rows.push(row);
+                arms.push((test, arm));
+            }
+        }
+        let effect_only = result.as_ref().is_some_and(|(ty, _)| *ty == Type::Unit);
+        let requires_coverage = needs_value && !effect_only;
+        let arms_return = arms.iter().all(|(_, arm)| arm.returns);
+        let exhaustive = caught_all
+            || ((requires_coverage || arms_return) && covers_product(&sources, &rows, span)?);
+        if requires_coverage && !exhaustive {
+            return Err(Diagnostic::new(
+                span,
+                "a match expression must cover every possible input",
+            ));
+        }
+        let block = flat_match_dispatch(self, prelude, arms, exhaustive, span);
+        Ok((Statement::Block(block), result))
+    }
+
+    fn match_column(
+        &mut self,
+        column: &[Pattern],
+        ty: &Type,
+        subject: usize,
+        span: Span,
+        arm: &mut ir::Block,
+    ) -> Result<(HashSet<CaseKey>, Option<Expression>), Diagnostic> {
+        let mut keys = HashSet::new();
+        let mut tests = Vec::new();
+        let mut payload = None;
+        let mut payload_spans = Vec::new();
+        for (index, pattern) in column.iter().enumerate() {
+            let (key, literal, binding) = self.match_pattern(pattern, ty, span)?;
+            if index == 0 {
+                payload = binding;
+            } else if payload != binding {
+                return Err(Diagnostic::new(
+                    span,
+                    "OR pattern alternatives must bind the same name and payload type",
+                ));
+            }
+            if let Pattern::Variant {
+                payload_span: Some(span),
+                ..
+            } = pattern
+            {
+                payload_spans.push(*span);
+            }
+            if keys.insert(key.clone()) {
+                let operands = match key {
+                    CaseKey::Wildcard => None,
+                    CaseKey::Variant(index) => Some((
+                        read(self.match_field(subject, 0, Type::Cell(Scalar::Usize), span)),
+                        integer(index as i128, Scalar::Usize, span),
+                    )),
+                    _ => literal.map(|test| (self.local(subject, span), test)),
+                };
+                if let Some((left, right)) = operands {
+                    tests.push(match_equal(left, right, span));
+                }
+            }
+        }
+        if let Some((name, ty)) = payload {
+            let local = self.bind_payload(name, ty, span)?;
+            for payload_span in payload_spans {
+                self.hover_local(payload_span, local);
+            }
+            arm.statements.push(Statement::Initialize {
+                local,
+                value: self.match_field(subject, 1, self.locals[local].ty.clone(), span),
+            });
+        }
+        let test = if keys.contains(&CaseKey::Wildcard) {
+            None
+        } else {
+            join_match_tests(&tests, Binary::Or, span)
+        };
+        Ok((keys, test))
+    }
+
+    fn match_field(&self, subject: usize, field: usize, ty: Type, span: Span) -> Expression {
+        expression(
+            ty,
+            IrExpr::CellRecordField {
+                receiver: Box::new(self.local(subject, span)),
+                field,
+            },
+            span,
+        )
     }
 
     // If each arm constructs the same generic enum, its payloads can jointly
     // supply the missing type arguments, e.g. matching and forwarding a Result.
     fn infer_enum_result(
         &mut self,
-        source: &Type,
+        sources: &[Type],
         cases: &[Case],
         span: Span,
     ) -> Result<Option<Type>, Diagnostic> {
@@ -549,11 +848,13 @@ impl Checker<'_, '_> {
         };
         let mut arguments = Vec::new();
         for (case, argument) in samples {
-            let (_, _, binding) =
-                self.match_pattern(&case.pattern, source, self.span(&case.body))?;
+            let case_span = self.span(&case.body);
             self.scopes.push(HashMap::new());
-            if let Some((name, ty)) = binding {
-                self.bind_payload(name, ty, self.span(&case.body))?;
+            for (column, source) in case.patterns.iter().zip(sources) {
+                let (_, _, binding) = self.match_pattern(&column[0], source, case_span)?;
+                if let Some((name, ty)) = binding {
+                    self.bind_payload(name, ty, case_span)?;
+                }
             }
             let argument = self.expr(argument, None)?;
             self.scopes.pop();
@@ -609,19 +910,15 @@ impl Checker<'_, '_> {
         expected: Option<&Type>,
         span: Span,
     ) -> Result<MatchBuilder, Diagnostic> {
-        let required = match &source.ty {
-            Type::CellEnum { variants, .. } => Some(variants.len()),
-            Type::Scalar(Scalar::Bool) => Some(2),
-            Type::Scalar(_) => None,
-            _ => {
-                return Err(Diagnostic::new(
-                    span,
-                    "match currently requires an enum or scalar value",
-                ));
-            }
-        };
+        if !matches!(source.ty, Type::Scalar(_) | Type::CellEnum { .. }) {
+            return Err(Diagnostic::new(
+                span,
+                "match currently requires an enum or scalar value",
+            ));
+        }
+        let required = match_domain_size(&source.ty);
         let inferred = if needs_value && expected.is_none() {
-            self.infer_enum_result(&source.ty, cases, span)?
+            self.infer_enum_result(std::slice::from_ref(&source.ty), cases, span)?
         } else {
             None
         };
@@ -634,14 +931,15 @@ impl Checker<'_, '_> {
         for case in cases {
             let case_span = self.span(&case.body);
             self.scopes.push(HashMap::new());
-            let (key, test, binding) = self.match_pattern(&case.pattern, &source.ty, case_span)?;
+            let (key, test, binding) =
+                self.match_pattern(&case.patterns[0][0], &source.ty, case_span)?;
             let mut block = empty_block();
             let bindings = if let Some((name, payload)) = binding {
                 let local = self.bind_payload(name, payload, case_span)?;
                 if let Pattern::Variant {
                     payload_span: Some(span),
                     ..
-                } = &case.pattern
+                } = &case.patterns[0][0]
                 {
                     self.hover_local(*span, local);
                 }
@@ -650,57 +948,14 @@ impl Checker<'_, '_> {
                 Vec::new()
             };
 
-            if needs_value {
-                let expected = expected
-                    .cloned()
-                    .or_else(|| result.as_ref().map(|(ty, _)| ty.clone()));
-                let value = cell(self.expr(&case.body, expected.as_ref())?, false);
-                if expression_terminates(&value) {
-                    block.returns = true;
-                    block.statements.push(Statement::Evaluate(value));
-                } else {
-                    if !matches!(
-                        value.ty,
-                        Type::Unit
-                            | Type::Cell(_)
-                            | Type::CellEnum { .. }
-                            | Type::CellArray(..)
-                            | Type::CellRecord { .. }
-                    ) {
-                        return Err(Diagnostic::new(
-                            case_span,
-                            "unsupported result type in match expression",
-                        ));
-                    }
-                    let (_, local) = result.get_or_insert_with(|| {
-                        let ty = expected
-                            .as_ref()
-                            .filter(|ty| ty.dynamic_shape_depth() > 0)
-                            .cloned()
-                            .unwrap_or_else(|| source_type(&value.ty));
-                        let local = (ty != Type::Unit).then(|| {
-                            self.temporary(return_abi(ty.clone(), false), true, "<match result>")
-                        });
-                        (ty, local)
-                    });
-                    block.statements.push(if let Some(local) = local {
-                        Statement::Initialize {
-                            local: *local,
-                            value,
-                        }
-                    } else {
-                        Statement::Evaluate(value)
-                    });
-                }
-            } else if let ExprKind::Block(body) = &case.body.kind {
-                let lowered = self.block_contents(body, Tail::Discard)?;
-                block.returns = lowered.returns;
-                block.statements.extend(lowered.statements);
-            } else {
-                let statement = self.evaluate(&case.body)?;
-                block.returns = effect_terminates(&statement);
-                block.statements.push(statement);
-            }
+            self.match_arm_body(
+                case,
+                needs_value,
+                expected,
+                case_span,
+                &mut result,
+                &mut block,
+            )?;
             block
                 .locals
                 .extend(self.scopes.pop().unwrap().into_values());
@@ -744,6 +999,69 @@ impl Checker<'_, '_> {
             result,
             cases: output,
         })
+    }
+
+    fn match_arm_body(
+        &mut self,
+        case: &Case,
+        needs_value: bool,
+        expected: Option<&Type>,
+        case_span: Span,
+        result: &mut MatchResult,
+        block: &mut ir::Block,
+    ) -> Result<(), Diagnostic> {
+        if needs_value {
+            let expected = expected
+                .cloned()
+                .or_else(|| result.as_ref().map(|(ty, _)| ty.clone()));
+            let value = cell(self.expr(&case.body, expected.as_ref())?, false);
+            if expression_terminates(&value) {
+                block.returns = true;
+                block.statements.push(Statement::Evaluate(value));
+            } else {
+                if !matches!(
+                    value.ty,
+                    Type::Unit
+                        | Type::Cell(_)
+                        | Type::CellEnum { .. }
+                        | Type::CellArray(..)
+                        | Type::CellRecord { .. }
+                ) {
+                    return Err(Diagnostic::new(
+                        case_span,
+                        "unsupported result type in match expression",
+                    ));
+                }
+                let (_, local) = result.get_or_insert_with(|| {
+                    let ty = expected
+                        .as_ref()
+                        .filter(|ty| ty.dynamic_shape_depth() > 0)
+                        .cloned()
+                        .unwrap_or_else(|| source_type(&value.ty));
+                    let local = (ty != Type::Unit).then(|| {
+                        self.temporary(return_abi(ty.clone(), false), true, "<match result>")
+                    });
+                    (ty, local)
+                });
+                block.statements.push(if let Some(local) = local {
+                    Statement::Initialize {
+                        local: *local,
+                        value,
+                    }
+                } else {
+                    Statement::Evaluate(value)
+                });
+            }
+        } else if let ExprKind::Block(body) = &case.body.kind {
+            let lowered = self.block_contents(body, Tail::Discard)?;
+            block.returns = lowered.returns;
+            block.statements.extend(lowered.statements);
+        } else {
+            let statement = self.evaluate(&case.body)?;
+            block.returns = effect_terminates(&statement);
+            block.statements.push(statement);
+        }
+        Ok(())
     }
 
     fn match_pattern<'case>(

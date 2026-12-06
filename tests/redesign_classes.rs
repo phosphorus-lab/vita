@@ -171,3 +171,67 @@ fn exported_types_support_associated_calls_and_public_contracts() {
         );
     }
 }
+
+#[test]
+fn mapped_arguments_resolve_module_types_classes_and_builtin_groups() {
+    let dir = Scratch::new();
+    std::fs::write(
+        dir.0.join("types.vita"),
+        r#"
+        @class Display { fn text() -> str; }
+        @struct Dog { age:i32 }
+        @struct Cat { age:i32 }
+        impl Dog: Display { fn text() { "dog" } }
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("formatters.vita"),
+        r#"
+        #types;
+        @fn render(xs: str... => {
+            types::Display(pet) => pet.text(),
+            types::Cat(pet) => str::format("cat {}", pet.age),
+            UnsignedInteger(n) => str::format("unsigned {}", n),
+            Number(n) => str::format("number {}", n),
+            Boolean(x) | Character(x) | String(x) => str::format("{}", x),
+        }) { * $x:xs { print(x); } }
+    "#,
+    )
+    .unwrap();
+    let input = dir.0.join("main.vita");
+    std::fs::write(
+        &input,
+        r#"
+        #formatters; #types;
+        $dog = types::Dog { age = 3 }; $cat = types::Cat { age = 2 };
+        formatters::render(dog, cat, 7usize, -2, true, 'ก', "bye");
+    "#,
+    )
+    .unwrap();
+    assert_program(
+        &vita::compile_redesign_file(&input).unwrap(),
+        "dog\ncat 2\nunsigned 7\nnumber -2\ntrue\nก\nbye\n",
+    );
+}
+
+#[test]
+fn variadic_array_elements_check_dependent_dimensions() {
+    use redesign_support::{assert_native_failure, assert_output};
+    let declaration = "fn count(n: usize, rows: i32[n]...) -> usize { rows.len() }";
+    assert_output(
+        &format!("{declaration} print(count(2)); print(count(2, [1,2], [3,4]));"),
+        "0\n2\n",
+    );
+    let program = vita::redesign::check(&format!("{declaration} print(count(3, [1,2]));")).unwrap();
+    assert_native_failure(&program, vita::diagnostic::FailureKind::ArrayLength);
+}
+
+#[test]
+fn unmatched_variadic_argument_points_to_its_call_site() {
+    let source =
+        "fn render(items: str... => { String(m) => m }) {}\nrender(\n    \"ok\",\n    true\n);";
+    let err = vita::redesign::check(source).unwrap_err();
+    assert!(err.message.contains("no variadic mapping arm"), "{err}");
+    assert_eq!((err.span.line, err.span.column), (4, 5));
+}

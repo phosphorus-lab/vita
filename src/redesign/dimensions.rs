@@ -253,3 +253,38 @@ impl Checker<'_, '_> {
         ))
     }
 }
+
+impl Checker<'_, '_> {
+    /// The pack adds an outer dimension. Bounds on the declared element type
+    /// therefore constrain axes starting at one on the assembled array.
+    pub(super) fn bind_variadic_shape(
+        &mut self,
+        param: &ast::Param,
+        ty: Type,
+        values: Vec<Expression>,
+        setup: &mut ir::Block,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let mut bounds = self.capture_dimensions(param.ty.as_ref(), &mut setup.statements)?;
+        for (axis, _) in &mut bounds {
+            *axis += 1;
+        }
+        let value = self.check_dimensions(
+            expression(ty.clone(), IrExpr::CellArrayNew(values), span),
+            &bounds,
+            span,
+        );
+        let local = self.declare(&param.name, ty, span)?;
+        if let Some(at) = param.name_span {
+            self.hover_local(at, local);
+        }
+        if !bounds.is_empty() {
+            self.binding_dimensions.insert(local, bounds);
+        }
+        setup.locals.push(local);
+        setup
+            .statements
+            .push(Statement::Initialize { local, value });
+        Ok(())
+    }
+}

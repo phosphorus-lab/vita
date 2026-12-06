@@ -40,7 +40,8 @@ impl Compiler<'_> {
             .instances
             .iter()
             .find(|instance| {
-                instance.declaration == index
+                !instance.synthetic
+                    && instance.declaration == index
                     && instance.parameters == parameters
                     && &instance.generics == generics
             })
@@ -55,10 +56,9 @@ impl Compiler<'_> {
         probe.remaining = probe.remaining.checked_sub(1)?;
         probe.path.push(index);
         let mut checker = Checker::new(self, index, None, false, generics.clone());
-        for (param, ty) in function.params.iter().zip(parameters) {
-            checker.probe_bind(&param.name, ty.clone());
-        }
-        let result = checker.probe_block(&function.body, ProbeGoal::Function);
+        let result = checker
+            .probe_parameters(&function.params, parameters)
+            .or_else(|| checker.probe_block(&function.body, ProbeGoal::Function));
         self.return_probe.as_mut()?.path.pop();
         result
     }
@@ -89,8 +89,8 @@ fn find_operand<T>(value: &Expr, mut visit: impl FnMut(&Expr) -> Option<T>) -> O
         | ExprKind::Unary { value, .. }
         | ExprKind::If {
             condition: value, ..
-        }
-        | ExprKind::Match { value, .. } => visit(value),
+        } => visit(value),
+        ExprKind::Match { subjects, .. } => subjects.iter().find_map(visit),
         ExprKind::Lambda { .. } | ExprKind::Block(_) | ExprKind::Literal(_) | ExprKind::Name(_) => {
             None
         }
@@ -125,7 +125,7 @@ pub(super) fn has_explicit_return(block: &ast::Block) -> bool {
     }) || block.tail.as_deref().is_some_and(contains_return)
 }
 
-fn contains_return(value: &Expr) -> bool {
+pub(super) fn contains_return(value: &Expr) -> bool {
     find_operand(value, |e| contains_return(e).then_some(())).is_some()
         || match &value.kind {
             ExprKind::Block(block) => has_explicit_return(block),
@@ -138,6 +138,39 @@ fn contains_return(value: &Expr) -> bool {
 impl Checker<'_, '_> {
     fn probe_bind(&mut self, name: &str, ty: Type) {
         let _ = self.declare(name, return_abi(ty, false), origin());
+    }
+
+    fn probe_parameters(&mut self, params: &[ast::Param], arguments: &[Type]) -> Option<Type> {
+        let expanded = variadics::parameters(params, arguments.len())?;
+        let mut count = 0;
+        for (param, actual) in expanded.zip(arguments) {
+            let Some(variadic) = &param.variadic else {
+                self.probe_bind(&param.name, actual.clone());
+                continue;
+            };
+            count += 1;
+            if let Some(arms) = &variadic.mapping {
+                let arm = self.select_mapping(arms, actual, origin()).ok()?;
+                self.scopes.push(HashMap::new());
+                if let Some((binding, _)) = &arm.binding {
+                    self.probe_bind(binding, actual.clone());
+                }
+                let result = self.probe_effect(&arm.body);
+                self.scopes.pop();
+                if result.is_some() {
+                    return result;
+                }
+            }
+        }
+        if let Some(param) = params.iter().find(|param| param.variadic.is_some()) {
+            let element = self
+                .compiler
+                .binding_annotation(param.ty.as_ref()?, &self.generics, origin())
+                .ok()?;
+            let ty = array_type(element, Some(count), origin()).ok()?;
+            self.probe_bind(&param.name, ty);
+        }
+        None
     }
 
     // An unsuccessful candidate may leave scopes or temporaries in its checker.
@@ -248,10 +281,10 @@ impl Checker<'_, '_> {
             ExprKind::If { yes, no, .. } => self
                 .probe_block(yes, ProbeGoal::ExplicitReturn)
                 .or_else(|| self.probe_block(no, ProbeGoal::ExplicitReturn)),
-            ExprKind::Match { value, cases }
+            ExprKind::Match { subjects, cases }
                 if cases.iter().any(|case| contains_return(&case.body)) =>
             {
-                self.probe_cases(value, cases, false)
+                self.probe_cases(subjects, cases, false)
             }
             _ => None,
         })
@@ -259,14 +292,19 @@ impl Checker<'_, '_> {
 
     fn probe_cases(
         &mut self,
-        scrutinee: &Expr,
+        subjects: &[Expr],
         cases: &[ast::Case],
         needs_value: bool,
     ) -> Option<Type> {
-        let source = self.probe_leaf(scrutinee)?;
+        let sources = subjects
+            .iter()
+            .map(|subject| self.probe_leaf(subject))
+            .collect::<Option<Vec<_>>>()?;
         cases.iter().find_map(|case| {
             self.scopes.push(HashMap::new());
-            self.probe_pattern(&case.pattern, &source);
+            for (column, source) in case.patterns.iter().zip(&sources) {
+                self.probe_pattern(&column[0], source);
+            }
             let ty = if needs_value {
                 self.probe_value(&case.body)
             } else {
@@ -288,7 +326,7 @@ impl Checker<'_, '_> {
                 .probe_block(yes, ProbeGoal::Yield)
                 .or_else(|| self.probe_block(no, ProbeGoal::Yield)),
             ExprKind::Block(block) => self.probe_block(block, ProbeGoal::Yield),
-            ExprKind::Match { value, cases } => self.probe_cases(value, cases, true),
+            ExprKind::Match { subjects, cases } => self.probe_cases(subjects, cases, true),
             ExprKind::Binary { op, left, right } if binary_op(*op).arithmetic() => {
                 self.probe_value(left).or_else(|| self.probe_value(right))
             }

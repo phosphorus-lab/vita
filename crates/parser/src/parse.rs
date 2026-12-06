@@ -213,7 +213,15 @@ impl Parser<'_> {
             Vec::new()
         };
         self.expect("(")?;
-        let params = self.list(")", Self::param)?;
+        let params = self.list(")", Self::function_param)?;
+        if params
+            .iter()
+            .filter(|param| param.variadic.is_some())
+            .count()
+            > 1
+        {
+            return Err(self.error("a function can have only one variadic parameter"));
+        }
         let return_type = if self.eat("->") {
             Some(self.ty()?)
         } else {
@@ -273,6 +281,61 @@ impl Parser<'_> {
             name,
             name_span: Some(name_span),
             ty,
+            variadic: None,
+        })
+    }
+
+    fn function_param(&mut self) -> Parsed<Param> {
+        let mut parameter = self.param()?;
+        if self.eat("...") {
+            if parameter.ty.is_none() {
+                return Err(self.error("a variadic parameter requires an element type"));
+            }
+            let mapping = if self.eat("=>") {
+                self.expect("{")?;
+                Some(self.list("}", Self::mapping_arm)?)
+            } else {
+                None
+            };
+            parameter.variadic = Some(Variadic {
+                mapping,
+                inherited_prefix: Vec::new(),
+            });
+        }
+        Ok(parameter)
+    }
+
+    fn mapping_arm(&mut self) -> Parsed<MappingArm> {
+        let mut patterns = Vec::new();
+        let mut binding: Option<(String, Span)> = None;
+        loop {
+            let wildcard = self.eat_word("_");
+            let pattern = if wildcard { None } else { Some(self.ty()?) };
+            let name = if !wildcard || self.is("(") {
+                self.expect("(")?;
+                let span = self.span();
+                let name = self.name()?;
+                self.expect(")")?;
+                Some((name, span))
+            } else {
+                None
+            };
+            if patterns.is_empty() {
+                binding = name;
+            } else if binding.as_ref().map(|(name, _)| name) != name.as_ref().map(|(name, _)| name)
+            {
+                return Err(self.error("alternatives in a mapping arm must bind the same name"));
+            }
+            patterns.push(pattern);
+            if !self.eat("|") {
+                break;
+            }
+        }
+        self.expect("=>")?;
+        Ok(MappingArm {
+            patterns,
+            binding,
+            body: self.expression(0)?,
         })
     }
 
@@ -524,17 +587,7 @@ impl Parser<'_> {
                         no,
                     }
                 } else if self.eat("=>") {
-                    self.expect("{")?;
-                    let cases = self.list("}", |parser| {
-                        let pattern = parser.pattern()?;
-                        parser.expect("=>")?;
-                        let body = parser.enclosed_expr()?;
-                        Ok(Case { pattern, body })
-                    })?;
-                    ExprKind::Match {
-                        value: Box::new(expression),
-                        cases,
-                    }
+                    self.match_kind(vec![expression])?
                 } else {
                     break;
                 };
@@ -559,11 +612,13 @@ impl Parser<'_> {
             "<=" => (4, BinaryOp::Le),
             ">" => (4, BinaryOp::Gt),
             ">=" => (4, BinaryOp::Ge),
-            "+" => (5, BinaryOp::Add),
-            "-" => (5, BinaryOp::Sub),
-            "*" => (6, BinaryOp::Mul),
-            "/" => (6, BinaryOp::Div),
-            "%" => (6, BinaryOp::Rem),
+            "|" => (5, BinaryOp::BitOr),
+            "&" => (6, BinaryOp::BitAnd),
+            "+" => (7, BinaryOp::Add),
+            "-" => (7, BinaryOp::Sub),
+            "*" => (8, BinaryOp::Mul),
+            "/" => (8, BinaryOp::Div),
+            "%" => (8, BinaryOp::Rem),
             _ => return None,
         })
     }
@@ -757,6 +812,16 @@ impl Parser<'_> {
                 ExprKind::Literal(Literal::Unit)
             } else {
                 let mut expression = self.enclosed_expr()?;
+                if self.eat(",") {
+                    let mut subjects = vec![expression];
+                    subjects.extend(self.list(")", Self::enclosed_expr)?);
+                    if subjects.len() < 2 || !self.eat("=>") {
+                        return Err(self.error("a parenthesized match subject list requires at least two values and '=>'"));
+                    }
+                    self.check_limit(subjects.len(), "match subject arity")?;
+                    let kind = self.match_kind(subjects)?;
+                    return Ok(self.expr(start, kind));
+                }
                 self.expect(")")?;
                 expression.span = Span {
                     start,
@@ -826,6 +891,29 @@ impl Parser<'_> {
             Ok((name, p.enclosed_expr()?))
         })?;
         Ok(ExprKind::Record { ty, fields })
+    }
+
+    fn match_kind(&mut self, subjects: Vec<Expr>) -> Parsed<ExprKind> {
+        self.expect("{")?;
+        let cases = self.list("}", |parser| {
+            let mut patterns = Vec::new();
+            loop {
+                let mut alternatives = vec![parser.pattern()?];
+                while parser.eat("|") {
+                    alternatives.push(parser.pattern()?);
+                    parser.check_limit(alternatives.len(), "pattern alternatives")?;
+                }
+                patterns.push(alternatives);
+                parser.check_limit(patterns.len(), "match pattern arity")?;
+                if !parser.eat(",") {
+                    break;
+                }
+            }
+            parser.expect("=>")?;
+            let body = parser.enclosed_expr()?;
+            Ok(Case { patterns, body })
+        })?;
+        Ok(ExprKind::Match { subjects, cases })
     }
 
     fn pattern(&mut self) -> Parsed<Pattern> {

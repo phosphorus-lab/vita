@@ -3,8 +3,8 @@
 use super::PACKED_I32;
 use std::collections::BTreeMap;
 use vita_core::ir::{
-    Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Scalar, Statement,
-    Type,
+    Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, ReceiverCallee,
+    Scalar, Statement, Type,
 };
 
 const ENTRY_STACK_BUDGET: usize = 64 * 1024;
@@ -439,6 +439,7 @@ impl Audit {
                 self.expression(else_value);
             }
             CellMethodCall {
+                callee,
                 receiver,
                 arguments,
                 ..
@@ -452,6 +453,10 @@ impl Audit {
                 }
                 for arg in arguments {
                     self.expression(arg);
+                }
+                if let ReceiverCallee::Staged { binding, body } = callee {
+                    self.reject(*binding);
+                    self.expression(body);
                 }
             }
             Integer(_) | Text(_) | ThreadCount | ReadInput { .. } | Boolean(_) | Unit => {}

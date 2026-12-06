@@ -15,6 +15,9 @@ mod storage;
 mod sync;
 mod threads;
 mod time;
+mod type_patterns;
+mod variadic_call;
+mod variadics;
 
 use crate::diagnostic::{Diagnostic, Span};
 use crate::ir::{self, Binary, Expression, ExpressionKind as IrExpr, Scalar, Statement, Type};
@@ -170,7 +173,10 @@ fn lower_inner(
                     .params
                     .first()
                     .is_some_and(|param| param.name == records::RECEIVER)
-            || function.params.iter().any(|param| param.ty.is_none())
+            || function
+                .params
+                .iter()
+                .any(|param| param.ty.is_none() || param.variadic.is_some())
         {
             continue;
         }
@@ -190,9 +196,18 @@ fn lower_inner(
     compiler.check_workers()?;
     if let Some(keys) = keys {
         keys.extend(compiler.instances.iter().map(|instance| {
-            let declaration = &functions[instance.declaration].name;
+            let declaration = &instance.body.as_ref().expect("checked function body").name;
             let generics: BTreeMap<_, _> = instance.generics.iter().collect();
-            format!("{declaration}|{:?}|{generics:?}", instance.parameters)
+            let mut key = format!("{declaration}|{:?}|{generics:?}", instance.parameters);
+            if instance.synthetic
+                && let Some(Type::CellEnum { variants, .. }) = &instance.result
+            {
+                // A caller may exit while evaluating the remaining arguments. In
+                // that case only a prefix is known, and its mapper result ABI
+                // can depend on the caller's expected type.
+                key.push_str(&format!("|{variants:?}"));
+            }
+            key
         }));
     }
     let functions = compiler
@@ -215,6 +230,8 @@ const MAX_CALL_DEPTH: usize = 20;
 const MAX_LOWERING_DEPTH: usize = 32;
 
 struct Instance {
+    synthetic: bool,
+    mappers: Vec<variadics::Mapper>,
     worker_effect: Option<String>,
     call_depth: usize,
     callees: Vec<(usize, Span)>,
@@ -298,7 +315,8 @@ impl Compiler<'_> {
             return Ok(index);
         }
         if let Some(index) = self.instances.iter().position(|instance| {
-            instance.declaration == declaration
+            !instance.synthetic
+                && instance.declaration == declaration
                 && instance.parameters == parameters
                 && instance.generics == generics
         }) {
@@ -332,6 +350,8 @@ impl Compiler<'_> {
         }
         let index = self.instances.len();
         self.instances.push(Instance {
+            synthetic: false,
+            mappers: Vec::new(),
             worker_effect: None,
             call_depth: 1,
             callees: Vec::new(),
@@ -344,40 +364,20 @@ impl Compiler<'_> {
         });
         self.active_calls.push(index);
         let mut checker = Checker::new(self, declaration, result, entry, generics);
-        let mut parameter_locals = Vec::new();
-        for (parameter, ty) in function.params.iter().zip(parameters) {
-            let ty = match ty {
-                Type::Scalar(scalar) => Type::Cell(scalar),
-                ty @ (Type::CellArray(..) | Type::CellEnum { .. } | Type::CellRecord { .. }) => ty,
-                _ => {
-                    return Err(Diagnostic::new(
-                        span,
-                        "function parameters support scalar, array, enum, and record types",
-                    ));
-                }
-            };
-            let local = checker.declare(&parameter.name, ty, span)?;
-            if let Some(name_span) = parameter.name_span {
-                checker.hover_local(name_span, local);
-            }
-            parameter_locals.push(local);
-        }
-        let mut setup = Vec::new();
-        for (param, &local) in function.params.iter().zip(&parameter_locals) {
-            let bounds = checker.capture_dimensions(param.ty.as_ref(), &mut setup)?;
-            if !bounds.is_empty() {
-                let at = param
-                    .name_span
-                    .map_or(span, |s| checker.compiler.locations.span(s.start));
-                let value = checker.check_dimensions(checker.local(local, at), &bounds, at);
-                setup.push(Statement::Evaluate(value));
-                checker.binding_dimensions.insert(local, bounds);
-            }
-        }
-        checker.result_dimensions =
-            checker.capture_dimensions(function.return_type.as_ref(), &mut setup)?;
-        let mut body = checker.block(&function.body, Tail::Return)?;
-        body.statements.splice(..0, setup);
+        let variadics::ParameterSetup {
+            locals: parameter_locals,
+            prelude,
+            mut drafts,
+        } = checker.prepare_parameters(function, parameters, span)?;
+        checker.prepare_recursive_mappers(index, &mut drafts)?;
+        let mut body = if prelude.returns {
+            prelude
+        } else {
+            let mut body = checker.block(&function.body, Tail::Return)?;
+            body.statements.splice(..0, prelude.statements);
+            body.locals.extend(prelude.locals);
+            body
+        };
         if !body.returns {
             if checker
                 .result
@@ -389,8 +389,9 @@ impl Compiler<'_> {
             body.statements.push(Statement::Return(unit(span)));
             body.returns = true;
         }
-        let result = return_abi(checker.result.unwrap_or(Type::Unit), entry);
+        let result = return_abi(checker.result.clone().unwrap_or(Type::Unit), entry);
         let locals = checker.locals;
+        self.prepare_mappers(index, drafts, &result)?;
         if let Some(provisional) = &self.instances[index].result {
             require_type(Some(&source_type(provisional)), &source_type(&result), span)?;
         }
@@ -416,6 +417,9 @@ impl Compiler<'_> {
     // stack. Validate every member, independently of declaration or call order.
     fn check_recursive_signatures(&self) -> Result<(), Diagnostic> {
         for (start, instance) in self.instances.iter().enumerate() {
+            if instance.synthetic {
+                continue;
+            }
             let mut seen = vec![false; self.instances.len()];
             let mut pending = vec![start];
             while let Some(caller) = pending.pop() {
@@ -423,7 +427,9 @@ impl Compiler<'_> {
                     continue;
                 }
                 for &(callee, span) in &self.instances[caller].callees {
-                    if self.instances[callee].declaration == instance.declaration {
+                    if !self.instances[callee].synthetic
+                        && self.instances[callee].declaration == instance.declaration
+                    {
                         check_recursive_call(
                             &self.functions[instance.declaration],
                             callee == start,
@@ -460,6 +466,9 @@ enum Tail {
 }
 
 struct Checker<'a, 'b> {
+    mapped_return: Option<Type>,
+    mapper_fixed: std::ops::Range<usize>,
+    mapper_preview: bool,
     lowering_depth: usize,
     compiler: &'a mut Compiler<'b>,
     declaration: usize,
@@ -484,6 +493,9 @@ impl<'a, 'b> Checker<'a, 'b> {
         generics: HashMap<String, Type>,
     ) -> Self {
         Self {
+            mapped_return: None,
+            mapper_fixed: 0..0,
+            mapper_preview: false,
             lowering_depth: 0,
             module: compiler
                 .classes
@@ -601,7 +613,16 @@ impl<'a, 'b> Checker<'a, 'b> {
                 .last()
                 .expect("checking a function body");
             let declaration = self.compiler.instances[index].declaration;
-            if returns::has_explicit_return(&self.compiler.functions[declaration].body) {
+            let function = &self.compiler.functions[declaration];
+            if self.declaration == declaration
+                && (returns::has_explicit_return(&function.body)
+                    || function.params.iter().any(|param| {
+                        param
+                            .variadic
+                            .as_ref()
+                            .is_some_and(|pack| pack.mapping.is_some())
+                    }))
+            {
                 expected = self.compiler.infer_result(index, false);
             }
         }
@@ -628,7 +649,10 @@ impl<'a, 'b> Checker<'a, 'b> {
         } else {
             cell(value, false)
         };
-        Ok(Statement::Return(value))
+        Ok(Statement::Return(match &self.mapped_return {
+            Some(outcome) => variadics::mapping_outcome(outcome.clone(), true, value, span),
+            None => value,
+        }))
     }
 
     fn nested_lowering<T>(
@@ -709,12 +733,8 @@ impl<'a, 'b> Checker<'a, 'b> {
         if let ExprKind::Block(block) = &value.kind {
             return self.block(block, Tail::Discard).map(Statement::Block);
         }
-        if let ExprKind::Match {
-            value: source,
-            cases,
-        } = &value.kind
-        {
-            return self.match_statement(source, cases, self.span(value));
+        if let ExprKind::Match { subjects, cases } = &value.kind {
+            return self.match_statement(subjects, cases, self.span(value));
         }
         if let ExprKind::Call { callee, args } = &value.kind
             && let ExprKind::Name(path) = &callee.kind
@@ -967,6 +987,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         let operation = compound(op);
         if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
             let (local, path, ty) = self.place(target)?;
+            self.check_mapper_write(local, shared, span)?;
             if operation.is_none() && (!shared || !matches!(ty, Type::Cell(_))) {
                 let mut value = cell(self.expr(value, Some(&source_type(&ty)))?, false);
                 if matches!(ty, Type::CellArray(..))
@@ -1012,6 +1033,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             ));
         };
         let local = self.lookup(path, span)?;
+        self.check_mapper_write(local, shared, span)?;
         self.hover_local(target.span, local);
         let declared = self.locals[local].ty.clone();
         let Type::Cell(scalar) = declared else {
@@ -1066,6 +1088,16 @@ impl<'a, 'b> Checker<'a, 'b> {
             local,
             value: cell(value, false),
         })
+    }
+
+    fn check_mapper_write(&self, local: usize, shared: bool, span: Span) -> Result<(), Diagnostic> {
+        if !shared && self.mapper_fixed.contains(&local) {
+            return Err(Diagnostic::new(
+                span,
+                "ordinary writes to fixed parameters in a variadic mapper are unsupported; use a shared write with `&`",
+            ));
+        }
+        Ok(())
     }
 
     fn scalar(&mut self, value: &Expr, expected: Option<Scalar>) -> Result<Expression, Diagnostic> {
@@ -1259,7 +1291,9 @@ impl<'a, 'b> Checker<'a, 'b> {
                     span,
                 )
             }
-            ExprKind::Match { value, cases } => self.match_value(value, cases, expected, span)?,
+            ExprKind::Match { subjects, cases } => {
+                self.match_value(subjects, cases, expected, span)?
+            }
             ExprKind::Field { receiver, name } => {
                 let implicit = receiver.is_none();
                 let receiver = self.receiver(receiver.as_deref(), span)?;
@@ -1991,16 +2025,18 @@ impl<'a, 'b> Checker<'a, 'b> {
         }
         let parameter_offset = usize::from(receiver.is_some());
         let params = &template.params[parameter_offset..];
-        if arguments.len() != params.len() {
+        let Some(expanded) = variadics::parameters(params, arguments.len()) else {
+            let variadic = params.iter().any(|param| param.variadic.is_some());
             return Err(Diagnostic::new(
                 span,
                 format!(
-                    "`{name}` expects {} arguments, got {}",
-                    params.len(),
+                    "`{name}` expects {}{} arguments, got {}",
+                    if variadic { "at least " } else { "" },
+                    params.len() - usize::from(variadic),
                     arguments.len()
                 ),
             ));
-        }
+        };
         let mut generics = HashMap::new();
         let mut parameters = Vec::new();
         if let Some(receiver) = &receiver {
@@ -2020,13 +2056,31 @@ impl<'a, 'b> Checker<'a, 'b> {
                 .infer_arguments(ty, expected, &template.generics, &mut generics);
         }
         let mut lowered = Vec::new();
-        for (argument, parameter) in arguments.iter().zip(params) {
+        for (argument, parameter) in arguments.iter().zip(expanded) {
             let (argument, shared) = unshare(argument);
-            let (value, actual) = if let Some(ty) = &parameter.ty {
+            let annotation = parameter.ty.as_ref().filter(|_| {
+                parameter
+                    .variadic
+                    .as_ref()
+                    .is_none_or(|pack| pack.mapping.is_none())
+            });
+            let (value, actual) = if let Some(ty) = annotation {
                 if has_unknown_parameter(ty, &template.generics, &generics) {
                     let value = self.expr(argument, None)?;
                     if expression_terminates(&value) {
-                        return Ok(self.diverging_call(receiver, lowered, value, span));
+                        return self.diverging_invocation(
+                            variadic_call::PartialCall {
+                                declaration: function,
+                                parameters: &parameters,
+                                generics: &generics,
+                                total: arguments.len() + parameter_offset,
+                                expected,
+                            },
+                            receiver,
+                            lowered,
+                            value,
+                            span,
+                        );
                     }
                     self.compiler.records.infer_arguments(
                         ty,
@@ -2055,7 +2109,19 @@ impl<'a, 'b> Checker<'a, 'b> {
                 (value, actual)
             };
             if expression_terminates(&value) {
-                return Ok(self.diverging_call(receiver, lowered, value, span));
+                return self.diverging_invocation(
+                    variadic_call::PartialCall {
+                        declaration: function,
+                        parameters: &parameters,
+                        generics: &generics,
+                        total: arguments.len() + parameter_offset,
+                        expected,
+                    },
+                    receiver,
+                    lowered,
+                    value,
+                    span,
+                );
             }
             if shared
                 && !matches!(
@@ -2080,6 +2146,21 @@ impl<'a, 'b> Checker<'a, 'b> {
                 "could not infer every function type parameter from its arguments",
             ));
         }
+        if let Some((position, arms)) = params
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| Some((i, p.variadic.as_ref()?.mapping.as_ref()?)))
+        {
+            let count = arguments.len() - (params.len() - 1);
+            for (i, argument) in arguments[position..position + count].iter().enumerate() {
+                self.compiler.select_mapping_arm(
+                    arms,
+                    &parameters[parameter_offset + position + i],
+                    &generics,
+                    self.span(argument),
+                )?;
+            }
+        }
         if self.compiler.return_probe.is_some() {
             let ty = self
                 .compiler
@@ -2088,6 +2169,12 @@ impl<'a, 'b> Checker<'a, 'b> {
             // Only the type is inspected during a probe. This expression is discarded.
             return Ok(expression(return_abi(ty, false), IrExpr::Unit, span));
         }
+        let needs_mappers = template.params.iter().any(|param| {
+            param
+                .variadic
+                .as_ref()
+                .is_some_and(|pack| pack.mapping.is_some())
+        }) && parameters.len() >= template.params.len();
         let function = self
             .compiler
             .ensure(function, parameters, generics, expected, span)?;
@@ -2103,14 +2190,34 @@ impl<'a, 'b> Checker<'a, 'b> {
             .result
             .clone()
             .expect("checked or forward-declared result");
-        let kind = if scalar_method {
-            let value = self.read_receiver(receiver.expect("scalar method receiver"), span);
+        let mut receiver = receiver;
+        if scalar_method {
+            let value = self.read_receiver(receiver.take().expect("scalar method receiver"), span);
             lowered.insert(0, cell(value, false));
-            IrExpr::Call {
-                function,
-                arguments: lowered,
+        }
+        let mappers = self.compiler.instances[function].mappers.clone();
+        if needs_mappers && mappers.is_empty() {
+            if self.mapper_preview {
+                return Ok(expression(result, IrExpr::Unit, span));
             }
-        } else if let Some(receiver) = receiver {
+            return Err(Diagnostic::new(
+                span,
+                "cannot establish the mapping ABI for this recursive call",
+            ));
+        }
+        if !mappers.is_empty() {
+            return Ok(self.mapped_call(
+                receiver,
+                lowered,
+                variadic_call::MappedCall {
+                    target: Some(function),
+                    mappers: &mappers,
+                    result,
+                },
+                span,
+            ));
+        }
+        let kind = if let Some(receiver) = receiver {
             IrExpr::CellMethodCall {
                 callee: ir::ReceiverCallee::Function(function),
                 receiver: receiver.access,
@@ -2202,7 +2309,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         let operation = binary_op(op);
         let preferred = if operation.logical() {
             Some(Scalar::Bool)
-        } else if operation.arithmetic() {
+        } else if operation.arithmetic() || operation.bitwise() {
             context
         } else {
             None
@@ -2229,6 +2336,12 @@ impl<'a, 'b> Checker<'a, 'b> {
         }
         if operation.arithmetic() {
             require_arithmetic(scalar, operation, span)?;
+        }
+        if operation.bitwise() && !scalar.integer() {
+            return Err(Diagnostic::new(
+                span,
+                "bitwise operators require integer operands",
+            ));
         }
         if matches!(scalar, Scalar::Bool | Scalar::Str)
             && !operation.logical()
@@ -2458,6 +2571,7 @@ fn expression_terminates(value: &Expression) -> bool {
             .into_iter()
             .any(|value| expression_terminates(value)),
         IrExpr::CellMethodCall {
+            callee,
             receiver,
             arguments,
             ..
@@ -2466,6 +2580,7 @@ fn expression_terminates(value: &Expression) -> bool {
                 ir::CellReceiver::Place { path, .. } => projection_terminates(path),
                 ir::CellReceiver::Value(value) => expression_terminates(value),
             }) || arguments.iter().any(expression_terminates)
+                || matches!(callee, ir::ReceiverCallee::Staged { body, .. } if expression_terminates(body))
         }
         _ => false,
     }
@@ -2723,6 +2838,8 @@ fn binary_op(op: BinaryOp) -> Binary {
     match op {
         BinaryOp::Or => Binary::Or,
         BinaryOp::And => Binary::And,
+        BinaryOp::BitOr => Binary::BitOr,
+        BinaryOp::BitAnd => Binary::BitAnd,
         BinaryOp::Eq => Binary::Equal,
         BinaryOp::Ne => Binary::NotEqual,
         BinaryOp::Lt => Binary::Less,
@@ -2757,7 +2874,7 @@ fn binary(
 ) -> Expression {
     let left = Box::new(left);
     let right = Box::new(right);
-    let (ty, kind) = if operation.arithmetic() {
+    let (ty, kind) = if operation.arithmetic() || operation.bitwise() {
         (
             operand,
             IrExpr::CheckedBinary {
@@ -2810,6 +2927,8 @@ fn constant_array_length(count: &Expr) -> Option<usize> {
                 BinaryOp::Mul => left.checked_mul(right),
                 BinaryOp::Div => left.checked_div(right),
                 BinaryOp::Rem => left.checked_rem(right),
+                BinaryOp::BitOr => Some(left | right),
+                BinaryOp::BitAnd => Some(left & right),
                 _ => None,
             }
         }

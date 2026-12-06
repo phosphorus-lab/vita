@@ -67,6 +67,19 @@ pub struct Param {
     pub name: String,
     pub name_span: Option<Span>,
     pub ty: Option<Type>,
+    pub variadic: Option<Variadic>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variadic {
+    pub mapping: Option<Vec<MappingArm>>,
+    /// Names visible to a mapping inherited from a class contract.
+    pub inherited_prefix: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct MappingArm {
+    pub patterns: Vec<Option<Type>>,
+    pub binding: Option<(String, Span)>,
+    pub body: Expr,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Variant {
@@ -200,7 +213,7 @@ pub enum ExprKind {
         no: Block,
     },
     Match {
-        value: Box<Expr>,
+        subjects: Vec<Expr>,
         cases: Vec<Case>,
     },
     Record {
@@ -230,6 +243,8 @@ pub enum UnaryOp {
 pub enum BinaryOp {
     Or,
     And,
+    BitOr,
+    BitAnd,
     Eq,
     Ne,
     Lt,
@@ -244,7 +259,7 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Case {
-    pub pattern: Pattern,
+    pub patterns: Vec<Vec<Pattern>>,
     pub body: Expr,
 }
 #[derive(Debug, Clone, PartialEq)]

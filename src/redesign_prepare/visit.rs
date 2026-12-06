@@ -14,6 +14,9 @@ pub(crate) trait Visit {
     fn pattern(&mut self, _pattern: &mut Pattern) -> Result<(), Diagnostic> {
         Ok(())
     }
+    fn type_pattern(&mut self, pattern: &mut Type) -> Result<(), Diagnostic> {
+        self.ty(pattern)
+    }
     fn source_span(&mut self, _span: &mut vita_parser::ast::Span) {}
     fn binding(&mut self, _name: &mut String) {}
     fn param(&mut self, param: &mut Param) -> Result<(), Diagnostic> {
@@ -25,6 +28,13 @@ pub(crate) trait Visit {
             self.ty(ty)?;
         }
         Ok(())
+    }
+    fn mapping_arm(&mut self, arm: &mut vita_parser::ast::MappingArm) -> Result<(), Diagnostic> {
+        if let Some((name, span)) = &mut arm.binding {
+            self.binding(name);
+            self.source_span(span);
+        }
+        self.expr(&mut arm.body)
     }
     fn function(&mut self, func: &mut Function) -> Result<(), Diagnostic> {
         walk_function(self, func)
@@ -43,6 +53,20 @@ pub(crate) fn walk_function(
     }
     if let Some(t) = &mut func.return_type {
         v.ty(t)?;
+    }
+    for param in &mut func.params {
+        if let Some(arms) = param
+            .variadic
+            .as_mut()
+            .and_then(|pack| pack.mapping.as_mut())
+        {
+            for arm in arms {
+                for ty in arm.patterns.iter_mut().flatten() {
+                    v.type_pattern(ty)?;
+                }
+                v.mapping_arm(arm)?;
+            }
+        }
     }
     v.block(&mut func.body)
 }
@@ -164,10 +188,14 @@ pub(crate) fn walk_expr(v: &mut (impl Visit + ?Sized), e: &mut Expr) -> Result<(
             v.block(yes)?;
             v.block(no)?;
         }
-        ExprKind::Match { value, cases } => {
-            v.expr(value)?;
+        ExprKind::Match { subjects, cases } => {
+            for subject in subjects {
+                v.expr(subject)?;
+            }
             for c in cases {
-                v.pattern(&mut c.pattern)?;
+                for pattern in c.patterns.iter_mut().flatten() {
+                    v.pattern(pattern)?;
+                }
                 v.expr(&mut c.body)?;
             }
         }

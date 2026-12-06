@@ -1309,6 +1309,16 @@ impl Interpreter<'_, '_> {
                         };
                         (result, updated)
                     }
+                    ReceiverCallee::Staged { binding, body } => {
+                        locals[*binding] = Some(Value::CellMap(original.clone(), write_shared));
+                        let result = self.expression(body, locals);
+                        let updated = locals[*binding].take();
+                        let result = result?;
+                        let Some(Value::CellMap(updated, _)) = updated else {
+                            unreachable!("checked staged receiver")
+                        };
+                        (result, updated)
+                    }
                     ReceiverCallee::CBuffer {
                         symbol,
                         element,
@@ -1643,6 +1653,8 @@ fn arithmetic(
         Binary::Add => left.checked_add(right),
         Binary::Subtract => left.checked_sub(right),
         Binary::Multiply => left.checked_mul(right),
+        Binary::BitOr => return Ok(left | right),
+        Binary::BitAnd => return Ok(left & right),
         Binary::Divide | Binary::Remainder => {
             if right == 0 {
                 return Err(RuntimeError::Failure {

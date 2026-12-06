@@ -96,6 +96,9 @@ pub(super) fn compile(
             .params
             .iter()
             .map(|parameter| {
+                if parameter.variadic.is_some() {
+                    return Err(error("bootstrap functions require fixed parameter lists"));
+                }
                 let ty = ty(parameter
                     .ty
                     .as_ref()
@@ -634,7 +637,11 @@ impl Checker<'_, '_> {
         } else {
             self.hint(left)?
                 .or(self.hint(right)?)
-                .or_else(|| expected.filter(|_| operation.arithmetic()).cloned())
+                .or_else(|| {
+                    expected
+                        .filter(|_| operation.arithmetic() || operation.bitwise())
+                        .cloned()
+                })
                 .ok_or_else(|| {
                     Diagnostic::new(
                         span,
@@ -648,11 +655,12 @@ impl Checker<'_, '_> {
                 "operators currently require scalar operands",
             ));
         };
-        if scalar == Scalar::Bool
-            && !matches!(
-                operation,
-                Binary::Equal | Binary::NotEqual | Binary::And | Binary::Or
-            )
+        if (operation.bitwise() && !scalar.integer())
+            || (scalar == Scalar::Bool
+                && !matches!(
+                    operation,
+                    Binary::Equal | Binary::NotEqual | Binary::And | Binary::Or
+                ))
         {
             return Err(Diagnostic::new(
                 span,
@@ -661,7 +669,7 @@ impl Checker<'_, '_> {
         }
         let left = Box::new(self.expression(left, Some(&operand_type))?);
         let right = Box::new(self.expression(right, Some(&operand_type))?);
-        let (ty, kind) = if operation.arithmetic() {
+        let (ty, kind) = if operation.arithmetic() || operation.bitwise() {
             (
                 operand_type,
                 ExpressionKind::CheckedBinary {
@@ -811,6 +819,8 @@ fn op(b: ast::BinaryOp) -> Binary {
         Ge => Binary::GreaterEqual,
         And => Binary::And,
         Or => Binary::Or,
+        BitOr => Binary::BitOr,
+        BitAnd => Binary::BitAnd,
     }
 }
 

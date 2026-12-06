@@ -134,6 +134,7 @@ impl Records {
                         Param {
                             name: RECEIVER.into(),
                             name_span: None,
+                            variadic: None,
                             ty: Some(target.clone()),
                         },
                     );
@@ -173,7 +174,7 @@ impl Records {
                 }
                 method.generics.splice(0..0, generics.iter().cloned());
                 let mut scan = ImplicitReceiver(false);
-                scan.block(&mut method.body)?;
+                scan.function(&mut method)?;
                 let instance = capability.is_some() || scan.0 || name.starts_with("#closure");
                 if !instance && record_returns(&method, &target).next().is_some() {
                     if method.return_type.is_none() {
@@ -199,6 +200,7 @@ impl Records {
                         Param {
                             name: RECEIVER.to_string(),
                             name_span: None,
+                            variadic: None,
                             ty: receiver_type,
                         },
                     );

@@ -145,8 +145,10 @@ pub(super) fn validate(program: &Program) -> Result<(), ParseError> {
                     push(Node::Block(yes));
                     push(Node::Block(no));
                 }
-                ExprKind::Match { value, cases } => {
-                    push(Node::Expression(value));
+                ExprKind::Match { subjects, cases } => {
+                    for subject in subjects {
+                        push(Node::Expression(subject));
+                    }
                     cases
                         .iter()
                         .for_each(|case| push(Node::Expression(&case.body)));
@@ -174,6 +176,16 @@ pub(super) fn validate(program: &Program) -> Result<(), ParseError> {
 }
 
 fn function_roots<'a>(function: &'a Function, pending: &mut Vec<(Node<'a>, usize)>) {
+    for arm in function
+        .params
+        .iter()
+        .filter_map(|p| p.variadic.as_ref()?.mapping.as_ref())
+        .flatten()
+    {
+        pending.push((Node::Expression(&arm.body), 1));
+        pending.extend(arm.patterns.iter().flatten().map(|ty| (Node::Type(ty), 1)));
+    }
+
     pending.push((Node::Block(&function.body), 1));
     pending.extend(
         function

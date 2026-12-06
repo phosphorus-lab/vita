@@ -2230,6 +2230,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             let result = self.value(format!("{instruction} {float} {left}, {right}"));
             return self.value(format!("bitcast {float} {result} to i{bits}"));
         }
+        match operation {
+            Binary::BitOr => return self.value(format!("or i{bits} {left}, {right}")),
+            Binary::BitAnd => return self.value(format!("and i{bits} {left}, {right}")),
+            _ => {}
+        }
         if matches!(operation, Binary::Divide | Binary::Remainder) {
             let nonzero = self.value(format!("icmp ne i{bits} {right}, 0"));
             self.guard(&nonzero, FailureKind::DivisionByZero, span);
@@ -2959,6 +2964,19 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                             (result, returned)
                         };
                         (result, self.cell_pointer(&returned), leases)
+                    }
+                    ReceiverCallee::Staged { binding, body } => {
+                        self.store_cell_with_grant(*binding, &original, permission);
+                        // Transfer the second retain into the local's cleanup scope.
+                        self.forget_map(&original);
+                        self.cell_scopes.push(vec![*binding]);
+                        let result = self.expression(body);
+                        let updated = result.as_ref().map(|_| {
+                            let receiver = self.load_owned_cell(*binding);
+                            self.cell_pointer(&receiver)
+                        });
+                        self.pop_cell_scope();
+                        (result?, updated.expect("staged receiver"), Vec::new())
                     }
                     ReceiverCallee::CBuffer {
                         symbol,

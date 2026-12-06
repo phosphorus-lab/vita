@@ -362,6 +362,7 @@ fn map_block(block: &mut Block, visit: &mut dyn FnMut(&mut Expression)) {
 fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expression)) {
     match &mut expression.kind {
         ExpressionKind::CellMethodCall {
+            callee,
             receiver,
             arguments,
             ..
@@ -378,6 +379,9 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
             }
             for argument in arguments {
                 map_expression(argument, visit);
+            }
+            if let crate::ir::ReceiverCallee::Staged { body, .. } = callee {
+                map_expression(body, visit);
             }
         }
 

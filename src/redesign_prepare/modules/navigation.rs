@@ -174,7 +174,15 @@ impl<'a> Index<'a> {
 
     fn param_binding(&mut self, p: &Param) {
         if let Some(span) = p.name_span {
-            self.bind(&p.name, span, "parameter ", p.ty.as_ref());
+            let pack = p
+                .variadic
+                .as_ref()
+                .and(p.ty.as_ref())
+                .map(|element| ast::Type::Array {
+                    element: Box::new(element.clone()),
+                    len: None,
+                });
+            self.bind(&p.name, span, "parameter ", pack.as_ref().or(p.ty.as_ref()));
         }
     }
 
@@ -288,6 +296,19 @@ impl Visit for Index<'_> {
         {
             self.ty(t)?;
         }
+        for arm in f
+            .params
+            .iter_mut()
+            .filter_map(|p| p.variadic.as_mut()?.mapping.as_mut())
+            .flatten()
+        {
+            self.scopes.push(HashMap::new());
+            if let Some((name, span)) = &arm.binding {
+                self.bind(name, *span, "", None);
+            }
+            self.expr(&mut arm.body)?;
+            self.scopes.pop();
+        }
         self.block(&mut f.body)?;
         self.scopes.pop();
         Ok(())
@@ -356,17 +377,21 @@ impl Visit for Index<'_> {
                 self.expr(body)?;
                 self.scopes.pop();
             }
-            ExprKind::Match { value, cases } => {
-                self.expr(value)?;
+            ExprKind::Match { subjects, cases } => {
+                for subject in subjects {
+                    self.expr(subject)?;
+                }
                 for case in cases {
                     self.scopes.push(HashMap::new());
-                    if let Pattern::Variant {
-                        payload: Some(name),
-                        payload_span: Some(span),
-                        ..
-                    } = &case.pattern
-                    {
-                        self.bind(name, *span, "$", None);
+                    for column in &case.patterns {
+                        if let Pattern::Variant {
+                            payload: Some(name),
+                            payload_span: Some(span),
+                            ..
+                        } = &column[0]
+                        {
+                            self.bind(name, *span, "$", None);
+                        }
                     }
                     self.expr(&mut case.body)?;
                     self.scopes.pop();
