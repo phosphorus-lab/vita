@@ -278,6 +278,8 @@ pub(crate) static PROCESS: Module = Module {
         ("cmd_close_fd", &[I64], Type::Unit),
         ("cmd_word", &[I64], Type::Scalar(WORD)),
         ("cmd_flush_output", &[], Type::Scalar(I64)),
+        ("cmd_progress_open", &[WORD], Type::Scalar(I64)),
+        ("cmd_progress_read", &[I64], Type::Scalar(WORD)),
         ("cmd_make_pipe", &[WORD], Type::Scalar(I64)),
         ("cmd_load_int", &[WORD], Type::Scalar(I64)),
         ("cmd_actions_init", &[WORD], Type::Scalar(I64)),

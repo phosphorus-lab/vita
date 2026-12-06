@@ -14,6 +14,8 @@ declare i32 @poll(ptr, i64, i32)
 declare i64 @read(i32, ptr, i64)
 declare i32 @close(i32)
 declare i32 @fflush(ptr)
+declare i32 @memfd_create(ptr, i32)
+declare i64 @pread(i32, ptr, i64, i64)
 declare i32 @pipe2(ptr, i32)
 declare i32 @posix_spawn_file_actions_init(ptr)
 declare i32 @posix_spawn_file_actions_adddup2(ptr, i32, i32)
@@ -144,6 +146,22 @@ define internal i64 @__vita_raw_cmd_flush_output() {
   %n = call i32 @fflush(ptr null)
   %r = sext i32 %n to i64
   ret i64 %r
+}
+define internal i64 @__vita_raw_cmd_progress_open(i64 %name) {
+  %p = inttoptr i64 %name to ptr
+  %fd = call i32 @memfd_create(ptr %p, i32 1)
+  %r = sext i32 %fd to i64
+  ret i64 %r
+}
+define internal i64 @__vita_raw_cmd_progress_read(i64 %fd) {
+  %f = trunc i64 %fd to i32
+  %buf = alloca i64
+  store i64 0, ptr %buf
+  %n = call i64 @pread(i32 %f, ptr %buf, i64 8, i64 0)
+  %full = icmp eq i64 %n, 8
+  %value = load i64, ptr %buf
+  %result = select i1 %full, i64 %value, i64 0
+  ret i64 %result
 }
 define internal i64 @__vita_raw_cmd_make_pipe(i64 %addr) {
   %p = inttoptr i64 %addr to ptr

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,10 +37,41 @@ pub(crate) struct BuildLog<'a> {
 impl BuildLog<'_> {
     fn status(self, word: &str, style: &str, target: &str) {
         if self.color {
-            let padding = 12usize.saturating_sub(word.len());
-            eprintln!("{:padding$}\x1b[{style}m{word}\x1b[0m {target}", "");
+            eprintln!("  \x1b[{style}m{word}\x1b[0m {target}");
         } else {
-            eprintln!("{word:>12} {target}");
+            eprintln!("  {word} {target}");
+        }
+    }
+}
+
+// Venus supplies fd 3 only for a single-target progress display. The named
+// anonymous file keeps status updates separate from arbitrary child diagnostics.
+struct UnitProgress {
+    file: Option<File>,
+    total: u32,
+}
+
+impl UnitProgress {
+    fn new(log: Option<BuildLog<'_>>) -> Self {
+        let fd = Path::new("/proc/self/fd/3");
+        let file = log.and_then(|_| {
+            (fs::read_link(fd).ok()?.as_os_str() == "/memfd:vita-build-progress-v1 (deleted)")
+                .then(|| File::options().write(true).open(fd).ok())
+                .flatten()
+        });
+        Self { file, total: 0 }
+    }
+
+    fn plan(&mut self, units: usize, native: bool, link: bool) {
+        self.total = u32::try_from(units + usize::from(native) + usize::from(link)).unwrap_or(0);
+    }
+
+    fn report(&self, done: usize) {
+        if let Some(file) = &self.file
+            && self.total != 0
+        {
+            let counts = (u64::from(self.total) << 32) | done as u64;
+            let _ = file.write_at(&counts.to_le_bytes(), 0);
         }
     }
 }
@@ -157,12 +188,22 @@ pub(crate) fn build_artifact(
         Some(label) if !label.is_empty() => label.replace(char::is_control, "�").into(),
         _ => target_name,
     };
+    let mut progress = UnitProgress::new(build_log);
     let mut compiled = false;
     let (mut objects, refreshed_manifest) = match cache.reuse(&manifest, &manifest_key) {
-        Some(objects) => (objects, None),
+        Some(objects) => {
+            progress.plan(objects.len(), native_source.is_some(), !is_object);
+            if !is_object {
+                progress.report(objects.len());
+            }
+            (objects, None)
+        }
         None => {
             let mut objects = Vec::new();
-            for (name, ir) in generate()? {
+            let units = generate()?;
+            progress.plan(units.len(), native_source.is_some(), !is_object);
+            progress.report(0);
+            for (name, ir) in units {
                 let stem = unit_stem(&name);
                 let bundled = (!is_object
                     && !optimization.needs_planets()
@@ -176,6 +217,9 @@ pub(crate) fn build_artifact(
                 })
                 .flatten();
                 let (object, built) = cache.compile(&stem, "ir", ir.as_bytes(), bundled)?;
+                if !is_object {
+                    progress.report(objects.len() + 1);
+                }
                 if built && let Some(log) = build_log {
                     let unit = Path::new(&name)
                         .file_name()
@@ -239,6 +283,7 @@ pub(crate) fn build_artifact(
         };
         let (object, built) =
             native_cache.compile("native", "cpp-output", &preprocessed.stdout, None)?;
+        progress.report(objects.len() + 1);
         if built && let Some(log) = build_log {
             log.status(
                 "Built",
@@ -276,6 +321,7 @@ pub(crate) fn build_artifact(
         if let Some(contents) = refreshed_manifest {
             atomic_write(&manifest, &contents)?;
         }
+        progress.report(progress.total as usize);
         if !compiled && let Some(log) = build_log {
             log.status("Steady", "1;96", &target_name);
         }
@@ -319,6 +365,7 @@ pub(crate) fn build_artifact(
     // The old output remains intact until compilation and linking have succeeded.
     // An interrupted publication leaves a mismatched stamp and triggers recovery.
     fs::rename(&artifact, &output).map_err(|error| file_error(&output, error))?;
+    progress.report(progress.total as usize);
     if let Some(log) = build_log {
         if !is_object {
             log.status("Linked", "1;95", &target_name);

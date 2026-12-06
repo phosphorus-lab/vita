@@ -159,7 +159,9 @@ fn supports_utf8() -> bool {
 
 // Relay arbitrary child bytes unchanged. Keep partial lines visible until
 // their newline arrives, then restore the animation on a fresh line.
-fn relay(fd: i64, label: usize, size: usize, done: usize, total: usize) {
+fn relay(meter: i64, fd: i64, label: usize, size: usize, initial_done: usize, initial_total: usize) {
+    $done = initial_done;
+    $total = initial_total;
     $color_setting = cmd_environment(cstr("NO_COLOR"));
     $color = color_setting == 0 || cmd_byte(color_setting) == 0;
     $unicode = supports_utf8();
@@ -179,6 +181,15 @@ fn relay(fd: i64, label: usize, size: usize, done: usize, total: usize) {
             ? cmd_os_error() == 4 { continue; }
             fatal(cstr("cannot monitor process output"));
         }
+        ? meter >= 0 {
+            $sample = cmd_progress_read(meter);
+            $limit = sample / 4294967296;
+            $completed = sample % 4294967296;
+            ? limit > 0 && limit <= 2147483647 && completed <= limit {
+                done = completed;
+                total = limit;
+            }
+        }
         ? ready == 0 {
             phase = (phase + 1) % 8;
             frame(label, size, done, total, phase, color, unicode);
@@ -191,7 +202,13 @@ fn relay(fd: i64, label: usize, size: usize, done: usize, total: usize) {
             fatal(cstr("cannot read process output"));
         }
         ? visible { print_bytes(clear, clear_end - clear); visible = false; }
-        ? count == 0 { break; }
+        ? count == 0 {
+            ? meter >= 0 && start && total > 0 && done == total {
+                frame(label, size, done, total, phase, color, unicode);
+                print_cstr(cstr("\n"));
+            }
+            break;
+        }
         print_bytes(buffer, cmd_word(count));
         start = cmd_byte(buffer + cmd_word(count) - 1) == 10;
         ? start && cmd_word(ready) / 16 % 2 == 0 {
@@ -205,7 +222,7 @@ fn relay(fd: i64, label: usize, size: usize, done: usize, total: usize) {
     deallocate(buffer);
 }
 
-fn run(args: usize, length: usize, label: usize, size: usize, done: usize, total: usize) -> usize {
+fn run(reported: bool, args: usize, length: usize, label: usize, size: usize, done: usize, total: usize) -> usize {
     ? length == 0 || cmd_byte(args) == 0 { fatal(cstr("empty process command")); }
     $count: usize = 1;
     $i: usize = 0;
@@ -237,6 +254,7 @@ fn run(args: usize, length: usize, label: usize, size: usize, done: usize, total
     $read = -1i64;
     $write = -1i64;
     $actions: usize = 0;
+    $meter = -1i64;
     ? show {
         $fds = allocate(8);
         ? cmd_make_pipe(fds) < 0 { fatal(cstr("cannot create process output pipe")); }
@@ -246,6 +264,13 @@ fn run(args: usize, length: usize, label: usize, size: usize, done: usize, total
         actions = allocate(80);
         ? cmd_actions_init(actions) != 0 || cmd_actions_dup(actions, write, 2) != 0 ||
             (cmd_same_terminal() && cmd_actions_dup(actions, write, 1) != 0) { fatal(cstr("cannot redirect process output")); }
+        ? reported {
+            meter = cmd_progress_open(cstr("vita-build-progress-v1"));
+            ? meter >= 0 && cmd_actions_dup(actions, meter, 3) != 0 {
+                cmd_close_fd(meter);
+                meter = -1i64;
+            }
+        }
     }
     $child = allocate(8);
     $error = cmd_spawn(child, program, actions, argv);
@@ -253,7 +278,8 @@ fn run(args: usize, length: usize, label: usize, size: usize, done: usize, total
         cmd_actions_destroy(actions);
         deallocate(actions);
         cmd_close_fd(write);
-        ? error != 0 { cmd_close_fd(read); } ! { relay(read, label, size, done, total); }
+        ? error != 0 { cmd_close_fd(read); } ! { relay(meter, read, label, size, done, total); }
+        ? meter >= 0 { cmd_close_fd(meter); }
     }
     deallocate(argv);
     $result: usize = 0;
@@ -289,7 +315,7 @@ fn request(mode: usize, input: usize, length: usize, out: usize) -> usize {
         remaining = remaining - n - 1;
         n = nul(args, remaining);
         total = decimal(args, n);
-        ? n == remaining || total == 0 || total > 2147483647 || done > total { fatal(cstr("invalid progress counts")); }
+        ? n == remaining || total > 2147483647 || done > total { fatal(cstr("invalid progress counts")); }
         args = args + n + 1;
         remaining = remaining - n - 1;
     }
@@ -301,7 +327,7 @@ fn request(mode: usize, input: usize, length: usize, out: usize) -> usize {
         args = args + size + 1;
         remaining = remaining - size - 1;
     }
-    $status = run(args, remaining, label, size, done, total);
+    $status = run(mode == 2 && total == 0, args, remaining, label, size, done, total);
     $reply = allocate(32);
     store_word(out, number(reply, status));
     cmd_retain_reply(reply);
