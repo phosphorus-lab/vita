@@ -26,6 +26,7 @@ mod octets;
 mod primitives;
 mod row_layout;
 mod scalars;
+mod sparse_copy;
 mod sync;
 mod time;
 #[cfg(test)]
@@ -923,6 +924,7 @@ struct Emitter<'program, 'globals> {
     primitive_slots: Vec<String>,
     dense_arrays: BTreeMap<usize, dense_array::DenseArray>,
     scan_leaves: BTreeMap<leaf_scan::ArrayPath, leaf_scan::Leaf>,
+    sparse_copy: Option<sparse_copy::Overlay>,
     dominated_bound: Option<dominated_bounds::Bound>,
     records: aggregate::Records,
     deferred_records: aggregate::Records,
@@ -958,6 +960,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             primitive_slots: Vec::new(),
             dense_arrays: BTreeMap::new(),
             scan_leaves: BTreeMap::new(),
+            sparse_copy: None,
             dominated_bound: None,
             records: BTreeMap::new(),
             deferred_records: BTreeMap::new(),
@@ -2307,14 +2310,17 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     fn block(&mut self, block: &Block) {
         self.push_cell_scope(block);
-        self.block_statements(block);
+        self.block_statements(block, true);
         self.pop_cell_scope();
     }
 
-    fn block_statements(&mut self, block: &Block) {
+    fn block_statements(&mut self, block: &Block, allow_sparse_copy: bool) {
         let mut statements = block.statements.as_slice();
         while !statements.is_empty() {
             if self.terminated {
+                break;
+            }
+            if allow_sparse_copy && sparse_copy::emit(self, block, statements) {
                 break;
             }
             if self.coalesce_enum_statements(statements) {
@@ -3164,7 +3170,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     fn block_value(&mut self, block: &Block, value: &Expression) -> Option<String> {
         self.push_cell_scope(block);
-        self.block_statements(block);
+        self.block_statements(block, false);
         let result = if self.terminated {
             None
         } else {
@@ -3503,6 +3509,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 ))
             }
             ExpressionKind::CellRead(cell) => {
+                if self.sparse_copy.is_some()
+                    && let Some(value) =
+                        sparse_copy::read(self, cell, expression.ty.scalar().unwrap())
+                {
+                    return Some(value);
+                }
                 if !self.scan_leaves.is_empty()
                     && let Some(value) = self.scan_load(cell, expression.ty.scalar().unwrap())
                 {
