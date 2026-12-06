@@ -15,8 +15,21 @@ impl Map<T, F> {
 
     @fn fold<U, C>(initial: U, combine: C) -> U {
         $index: usize = 0;
-        * index < .len() {
-            initial = combine(initial, .at(index));
+        * index < .items.len() {
+            $transform = .transform;
+            initial = combine(initial, transform(.items[index]));
+            index += 1;
+        }
+        initial
+    }
+
+    // Transform each item once before selecting which items to combine.
+    @fn fold_filtered<U, P, C>(initial: U, predicate: P, combine: C) -> U {
+        $index: usize = 0;
+        * index < .items.len() {
+            $transform = .transform;
+            $item = transform(.items[index]);
+            ? predicate(item) { initial = combine(initial, item); }
             index += 1;
         }
         initial
@@ -56,6 +69,15 @@ impl Map<T, F>: collections::Sized {
 
 @fn fold<T, U, F>(items: T[], initial: U, combine: F) -> U {
     * $item:items { initial = combine(initial, item); }
+    initial
+}
+
+// Consume an array in one pass. For each item the predicate runs before
+// its combine call, and rejected items never reach the combiner.
+@fn fold_filtered<T, U, P, C>(items: T[], initial: U, predicate: P, combine: C) -> U {
+    * $item:items {
+        ? predicate(item) { initial = combine(initial, item); }
+    }
     initial
 }
 

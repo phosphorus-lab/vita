@@ -184,6 +184,32 @@ fn iterator_operations_preserve_order_and_skip_empty_inputs() {
 }
 
 #[test]
+fn fused_iterator_consumers_interleave_callbacks_and_skip_rejected_items() {
+    assert_output(
+        r#"
+        #stdlib::iter;
+        $state = 0;
+        $transform = |item: i32| { &state = state * 10 + 1; item * 2 };
+        $keep = |item: i32| { &state = state * 10 + 2; item != 4 };
+        $combine = |acc: i32, item: i32| { &state = state * 10 + 3; acc * 10 + item };
+        $mapped = iter::map([1, 2, 3], transform);
+        print(mapped.fold(0, combine));
+        print(state);
+        &state = 0;
+        print(mapped.fold_filtered(0, keep, combine));
+        print(state);
+        &state = 0;
+        print(iter::fold_filtered([2, 4, 6], 0, keep, combine));
+        print(state);
+        $empty: i32[] = [];
+        print(iter::fold_filtered(empty, 100, keep, combine));
+        print(state);
+        "#,
+        "246\n131313\n26\n12312123\n26\n23223\n100\n23223\n",
+    );
+}
+
+#[test]
 fn exported_collection_methods_and_size_capability_work_across_modules() {
     assert_output(
         r#"
