@@ -601,7 +601,7 @@ impl Parser<'_> {
             let kind = if self.eat("(") {
                 let mut args = self.list(")", Self::enclosed_expr)?;
                 if matches!(&expression.kind, ExprKind::Name(path) if path == &["str", "format"]) {
-                    args = self.format_arguments(&args, expression.span)?;
+                    args = self.format_arguments(args, expression.span)?;
                 }
                 ExprKind::Call {
                     callee: Box::new(expression),
@@ -639,17 +639,17 @@ impl Parser<'_> {
         Ok(expression)
     }
 
-    fn format_arguments(&self, args: &[Expr], callee_span: Span) -> Parsed<Vec<Expr>> {
-        let [
-            Expr {
-                kind: ExprKind::Literal(Literal::String(template)),
-                span,
-            },
-        ] = args
+    fn format_arguments(&self, args: Vec<Expr>, callee_span: Span) -> Parsed<Vec<Expr>> {
+        let mut arguments = args.into_iter();
+        let first_arg = arguments.next();
+        let Some(Expr {
+            kind: ExprKind::Literal(Literal::String(template)),
+            span,
+        }) = first_arg
         else {
             return Err(ParseError::new(
-                callee_span,
-                "`str::format` expects one string literal",
+                first_arg.map_or(callee_span, |arg| arg.span),
+                "`str::format` expects a string literal as its first argument",
             ));
         };
         let first = self
@@ -669,7 +669,7 @@ impl Parser<'_> {
             if !chunk.is_empty() {
                 values.push(Expr {
                     kind: ExprKind::Literal(Literal::String(std::mem::take(chunk))),
-                    span: *span,
+                    span,
                 });
             }
         };
@@ -706,15 +706,30 @@ impl Parser<'_> {
             };
             braces.next();
             let name = &template[offset + 1..end];
+            push_chunk(&mut values, &mut chunk);
+            if name.is_empty() {
+                let arg = arguments.next().ok_or_else(|| {
+                    ParseError::new(
+                        Span {
+                            start,
+                            end: start + 2,
+                        },
+                        "missing argument for `{}`",
+                    )
+                })?;
+                values.push(arg);
+                continue;
+            }
             let mut bytes = name.bytes();
             if !bytes
                 .next()
                 .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
                 || !bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
             {
-                return Err(error("format placeholder must contain a binding name"));
+                return Err(error(
+                    "expected `{}` or a binding name in format placeholder",
+                ));
             }
-            push_chunk(&mut values, &mut chunk);
             values.push(Expr {
                 kind: ExprKind::Name(vec![name.into()]),
                 span: Span {
@@ -722,6 +737,12 @@ impl Parser<'_> {
                     end: start + 1 + name.len(),
                 },
             });
+        }
+        if let Some(extra) = arguments.next() {
+            return Err(ParseError::new(
+                extra.span,
+                "format argument has no matching `{}`",
+            ));
         }
         push_chunk(&mut values, &mut chunk);
         Ok(values)
@@ -1047,6 +1068,24 @@ mod tests {
         );
         assert!(matches!(&binding.kind, ExprKind::Name(path) if path == &["name"]));
         assert_eq!(&source[binding.span.start..binding.span.end], "name");
+    }
+
+    #[test]
+    fn format_arity_errors_point_to_the_unfilled_slot_or_unused_argument() {
+        for (source, expected_site) in [
+            (r#"str::format("🌸 {{}} {} {}", 1)"#, "{}"),
+            (r#"str::format("{{}}", 122 + 1)"#, "122 + 1"),
+        ] {
+            let error = parse(source).unwrap_err();
+            let start = source.rfind(expected_site).unwrap();
+            assert_eq!(
+                error.span,
+                Span {
+                    start,
+                    end: start + expected_site.len()
+                }
+            );
+        }
     }
 
     #[test]

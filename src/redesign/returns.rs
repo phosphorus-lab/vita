@@ -152,7 +152,12 @@ impl Checker<'_, '_> {
         );
         checker.scopes.clone_from(&self.scopes);
         checker.locals.clone_from(&self.locals);
-        checker.expr(value, None).ok().map(|e| source_type(&e.ty))
+        // A returning operand has no fallthrough value from which to infer a type.
+        checker
+            .expr(value, None)
+            .ok()
+            .filter(|e| !expression_terminates(e))
+            .map(|e| source_type(&e.ty))
     }
 
     fn probe_block(&mut self, block: &ast::Block, goal: ProbeGoal) -> Option<Type> {

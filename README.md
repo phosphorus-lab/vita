@@ -83,7 +83,7 @@ Primitive functions are available without an import. Use a type name to construc
 | `f32`, `f64`, `f128` | `T::parse(text)`, `x.abs()`, `x.sqrt()`, `x.is_nan()`, `x.is_finite()` |
 | `bool` | `bool::parse(text)` accepts `"true"` and `"false"` |
 | `char` | `c.is_whitespace()` tests Unicode whitespace. `c.is_ascii_digit()` tests `'0'` through `'9'`. `char::from_ascii(value: usize)` accepts 0 through 127 and fails outside that range. `char::from_scalar(value: usize)` constructs a character from a Unicode scalar value and fails on surrogate code points or values above U+10FFFF. |
-| `str` | `str::format(literal)`, `s.trim()`, `s.contains(text)`, `s.byte_len()`, `s.char_count()`. `s.byte_at(index: usize)` returns one UTF-8 byte as a `usize` from 0 through 255 and fails if the index is out of bounds. `str::slice(text, from, to)` copies a checked half-open byte range with UTF-8 boundaries. `s.check_offset(offset: usize)` returns the original offset if it is at most the byte length and fails otherwise. |
+| `str` | `str::format(literal, ...)`, `s.trim()`, `s.contains(text)`, `s.byte_len()`, `s.char_count()`. `s.byte_at(index: usize)` returns one UTF-8 byte as a `usize` from 0 through 255 and fails if the index is out of bounds. `str::slice(text, from, to)` copies a checked half-open byte range with UTF-8 boundaries. `s.check_offset(offset: usize)` returns the original offset if it is at most the byte length and fails otherwise. |
 
 `T::parse` returns `Result<T, str>`. For example, `i32::parse("95").unwrap()` yields `95`. Numeric parsing consumes the entire decimal string. Floats accept a decimal point and a signed exponent. An invalid spelling or overflow yields `Err("invalid input")`. Use `trim()` to remove surrounding Unicode whitespace before parsing input. Integer `abs()` on the minimum signed value raises the usual overflow error.
 
@@ -97,7 +97,7 @@ i32::parse(raw.trim()) => {
 };
 ```
 
-A format literal captures primitive values by name from the calling scope. Each value uses the same representation as `io::write`. Write `{{` and `}}` for literal braces. Ordinary string literals preserve braces verbatim. The returned string can be assigned, shared or returned from a function.
+Each `{}` takes the next positional expression. For example, `str::format("Hello {}", 122 + 1)` returns `"Hello 123"`. You can mix `{}` with named captures such as `{name}`. Placeholders are evaluated once each, from left to right. The compiler reports missing and unused arguments. Each value uses the same representation as `io::write`. Write `{{` and `}}` for literal braces. Ordinary string literals preserve braces verbatim. The returned string can be assigned, shared or returned from a function.
 
 Hosted builds link the system math library. When linking emitted LLVM IR or objects that use floating-point square roots directly with Clang, add `-lm`.
 

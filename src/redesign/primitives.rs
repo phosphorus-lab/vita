@@ -116,7 +116,7 @@ impl Checker<'_, '_> {
             )));
         }
         if target == "str" && name == "format" {
-            // The parser expands the literal template into string chunks and binding reads.
+            // The parser expands the template into string chunks, binding reads and positional expressions.
             if arguments.is_empty() {
                 return Ok(Some(expression(
                     Type::Scalar(Scalar::Str),
@@ -132,6 +132,9 @@ impl Checker<'_, '_> {
             let mut args = Vec::with_capacity(arguments.len());
             for argument in arguments {
                 let value = self.scalar(argument, None)?;
+                if super::expression_terminates(&value) {
+                    return Ok(Some(self.diverging_call(None, args, value, span)));
+                }
                 if value.ty.scalar() == Some(Scalar::Octets) {
                     return Err(Diagnostic::new(
                         span,

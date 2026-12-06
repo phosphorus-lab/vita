@@ -102,6 +102,23 @@ fn formats_lexical_values_and_escaped_braces_into_an_owned_string() {
 }
 
 #[test]
+fn formats_positional_expressions_once_in_placeholder_order() {
+    assert_output(
+        r#"
+        fn next(n: i32) { &n += 1; n }
+        fn leave(n: i32) { str::format("{}{}{}", next(n), { return 7; }, next(n)) }
+        $n = 0;
+        print(str::format("Hello {}", 122 + 1));
+        print(str::format("{n}/{}:{n}:{}:{n}", next(n), next(n)));
+        print(str::format("{{{}}}{}", str::format("{}", 'ก'), "\0"));
+        $render = || str::format("{}", n * 2);
+        print(render()); print(leave(n)); print(n);
+        "#,
+        "Hello 123\n0/1:1:2:2\n{ก}\0\n4\n7\n3\n",
+    );
+}
+
+#[test]
 fn text_methods_use_unicode_scalars_and_preserve_embedded_nul() {
     assert_output(
         r#"
@@ -145,7 +162,10 @@ fn rejects_unknown_placeholders_bad_templates_and_inapplicable_methods() {
         r#"str::format("{a + 1}")"#,
         r#"$text = "hello"; str::format(text)"#,
         r#"$xs = [1]; str::format("{xs}")"#,
-        r#"str::format("{}", 1)"#,
+        r#"str::format("{}", 1, 2)"#,
+        r#"str::format("{{}}", 1)"#,
+        r#"str::format("{x}", 1)"#,
+        r#"str::format("{}", [1, 2])"#,
         r#"i32::parse(42)"#,
         r#"char::parse("x")"#,
         r#"$a = true; a.abs()"#,
