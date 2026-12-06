@@ -16,6 +16,12 @@ vitac --version
 
 Run the same command to update. Set `VITA_INSTALL_ROOT` to an absolute prefix to change the installation directory, or `VITA_REF` to a Git tag or commit to choose the compiler revision. For example, add `VITA_REF=v0.0.1` before `sh` on the right side of the pipe to build that tag.
 
+To install a published x86-64 GNU/Linux binary, select the latest release or set `VITA_RELEASE` to its tag. This mode verifies the SHA-256 checksum and installs the tested executable. The binaries are built on Ubuntu 24.04. Native compilation still requires Clang. For tags without binary assets, use the source installation above.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/phosphorus-lab/vita/master/install.sh | VITA_RELEASE=latest sh
+```
+
 From the repository root, build `vitac` and try [the readings example](examples/readings.vita). By default the executable takes the source filename without its extension in the working directory. Use `-o` to choose the output path, `-c` for an object file or `-S` for native assembly. Options can precede or follow the source.
 
 ```sh
@@ -418,6 +424,8 @@ cargo fmt --all --check
 cargo test --offline --workspace
 cargo clippy --offline --workspace --all-targets -- -D warnings
 ```
+
+GitHub Actions runs the workspace checks on pull requests and pushes to `master`, then uploads a release-mode compiler and its SHA-256 checksum as a workflow artifact. Pushing a new version tag such as `v0.0.2` runs those checks on the tagged source and publishes the same files in GitHub Releases after they pass.
 
 The native conformance tests verify LLVM IR with `opt`, compile with Clang at `-O0` and `-O2`, and compare native execution with the interpreter.
 

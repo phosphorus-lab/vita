@@ -1,0 +1,73 @@
+name: Vita CI and release
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    env:
+      ASSET: vitac-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust and LLVM
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+          cargo test --workspace --locked --offline
+
+      - name: Build and exercise the release compiler
+        run: |
+          cargo build --release --bin vitac --locked --offline
+          mkdir dist
+          install -m 755 target/release/vitac "dist/$ASSET"
+          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
+          # Hide the checkout manifest to exercise embedded stdlib resolution.
+          mv "$GITHUB_WORKSPACE/venus.toml" "$RUNNER_TEMP/checkout-venus.toml"
+          trap 'mv "$RUNNER_TEMP/checkout-venus.toml" "$GITHUB_WORKSPACE/venus.toml"' EXIT
+          sh tests/installer/release.sh "dist/$ASSET"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vitac-x86_64-unknown-linux-gnu
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vitac-x86_64-unknown-linux-gnu
+          path: dist
+      - name: Publish verified binary and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum -c vitac-x86_64-unknown-linux-gnu.sha256
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Vita $TAG" --generate-notes \
+            vitac-x86_64-unknown-linux-gnu vitac-x86_64-unknown-linux-gnu.sha256
