@@ -2,6 +2,8 @@
 
 Vita is an experimental compiled language with shared bindings, checked arithmetic and array bounds, and a hosted standard library for x86-64 GNU/Linux. The `vitac` compiler can interpret Checked IR or compile it to native code through LLVM.
 
+Nightly builds follow master, changed beta candidates ship weekly, and stable pairs are reviewed every four weeks. [Release calendar and approval process](docs/release-train.md)
+
 ## Quickstart
 
 You need Rust and Cargo, Clang, and an archiver. The build works offline and uses no third-party Rust crates. Native conformance tests also require LLVM `opt`.

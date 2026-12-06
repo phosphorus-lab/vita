@@ -1,0 +1,72 @@
+name: Release channels
+on:
+  schedule:
+    - cron: '31 18 * * *' # 01:31 Bangkok, nightly
+    - cron: '51 19 * * *' # Reconcile freezes and weekly betas
+    - cron: '17 0,6,12,18 * * *' # Apply approved promotions
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        options: [nightly, beta, promote]
+        default: nightly
+        required: true
+permissions:
+  contents: read
+  issues: read
+concurrency:
+  group: channels-${{ inputs.channel || github.event.schedule }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.channel || (github.event.schedule == '31 18 * * *' && 'nightly') || (github.event.schedule == '51 19 * * *' && 'beta') || 'promote' }}
+        run: |
+          if [[ "$MODE" == promote ]]; then
+            python3 .github/train/train.py promote
+          else
+            python3 .github/train/train.py prepare "$MODE"
+          fi
+  package:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    uses: ./.github/workflows/vita.yml
+    with:
+      source: ${{ needs.prepare.outputs.sha }}
+      channel_tag: ${{ needs.prepare.outputs.tag }}
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    needs: [prepare, package]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: vitac-x86_64-unknown-linux-gnu
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE: ${{ needs.prepare.outputs.sha }}
+        run: |
+          (cd dist && sha256sum -c *.sha256)
+          python3 .github/train/train.py publish "$TAG" "$SOURCE" dist

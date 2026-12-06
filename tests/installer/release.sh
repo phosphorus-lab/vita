@@ -16,7 +16,9 @@ set -eu
 while [ "$#" -gt 3 ]; do shift; done
 case "$1" in
     "https://github.com/phosphorus-lab/vita/releases/latest/download/"* | \
-    "https://github.com/phosphorus-lab/vita/releases/download/v1.2.3/"*) ;;
+    "https://github.com/phosphorus-lab/vita/releases/download/v1.2.3/"* | \
+    "https://github.com/phosphorus-lab/vita/releases/download/v1.2.3-beta.1/"* | \
+    "https://github.com/phosphorus-lab/vita/releases/download/nightly-20261207-1234abcd/"*) ;;
     *) exit 1 ;;
 esac
 test "$2" = -o
@@ -26,7 +28,7 @@ chmod +x "$scratch/mocks/curl"
 export ASSETS="$scratch/assets" PATH="$scratch/mocks:$PATH" VITA_INSTALL_ROOT="$scratch/prefix with spaces"
 unset VITA_REF VITA_STDLIB
 # Installation must also work when the system temporary directory cannot accept files.
-for release in latest v1.2.3; do
+for release in latest v1.2.3 v1.2.3-beta.1 nightly-20261207-1234abcd; do
     TMPDIR="$scratch/unavailable" VITA_RELEASE=$release sh "$source_root/install.sh"
 done
 installed="$VITA_INSTALL_ROOT/bin/vitac"

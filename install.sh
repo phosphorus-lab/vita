@@ -51,8 +51,9 @@ main() (
         releases=https://github.com/phosphorus-lab/vita/releases
         case "$release" in
             latest) url="$releases/latest/download" ;;
-            *[!a-zA-Z0-9._-]*|[!v]*) echo "Invalid release tag: $release" >&2; exit 1 ;;
-            *) url="$releases/download/$release" ;;
+            *[!a-zA-Z0-9._-]*) echo "Invalid release tag: $release" >&2; exit 1 ;;
+            v*|nightly-*) url="$releases/download/$release" ;;
+            *) echo "Invalid release tag: $release" >&2; exit 1 ;;
         esac
         asset=vitac-x86_64-unknown-linux-gnu
         printf 'Downloading Vita release (%s)\n' "$release"

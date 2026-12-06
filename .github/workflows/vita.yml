@@ -3,8 +3,15 @@ name: Vita CI and release
 on:
   pull_request:
   push:
-    branches: [master]
-    tags: ['v[0-9]*']
+    branches: [master, beta]
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: true
+      channel_tag:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -17,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source || github.sha }}
           persist-credentials: false
 
       - name: Set up Rust and LLVM
@@ -29,15 +37,19 @@ jobs:
 
       - name: Check and test
         run: |
+          python3 -m unittest discover -s .github/train
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked --offline -- -D warnings
           cargo test --workspace --locked --offline
 
       - name: Build and exercise the release compiler
+        env:
+          CHANNEL_TAG: ${{ inputs.channel_tag }}
         run: |
           cargo build --release -p vitac --locked --offline
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            test "$(target/release/vitac --version)" = "vitac ${GITHUB_REF_NAME#v}"
+          if [[ "$CHANNEL_TAG" == v*-beta.* ]]; then
+            version=${CHANNEL_TAG%%-beta.*}
+            test "$(target/release/vitac --version)" = "vitac ${version#v}"
           fi
           mkdir dist
           install -m 755 target/release/vitac "dist/$ASSET"
@@ -52,25 +64,3 @@ jobs:
           name: vitac-x86_64-unknown-linux-gnu
           path: dist/
           if-no-files-found: error
-
-  release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: check
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: vitac-x86_64-unknown-linux-gnu
-          path: dist
-      - name: Publish verified binary and checksum
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          cd dist
-          sha256sum -c vitac-x86_64-unknown-linux-gnu.sha256
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Vita $TAG" --generate-notes \
-            vitac-x86_64-unknown-linux-gnu vitac-x86_64-unknown-linux-gnu.sha256

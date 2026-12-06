@@ -1,0 +1,108 @@
+name: Verify and approve the stable pair
+on:
+  schedule:
+    - cron: '27 21 * * *' # 04:27 Bangkok
+  workflow_dispatch:
+    inputs:
+      verify_current:
+        description: Exercise the installed stable pair outside the release window
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  issues: read
+concurrency:
+  group: stable-train
+  cancel-in-progress: false
+jobs:
+  select:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      gate: ${{ steps.plan.outputs.gate }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_CURRENT: ${{ inputs.verify_current }}
+        run: python3 .github/train/train.py select
+  verify:
+    needs: select
+    if: needs.select.outputs.plan != ''
+    runs-on: ubuntu-24.04
+    env:
+      PLAN: ${{ needs.select.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: phosphorus-lab/venus
+          ref: ${{ fromJSON(env.PLAN).venus.sha }}
+          path: .paired-venus
+          persist-credentials: false
+      - name: Exercise the exact binaries and record benchmark results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18 lld-18 hyperfine
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          python3 .github/train/train.py download
+          export VITAC="$RUNNER_TEMP/vita/vitac-x86_64-unknown-linux-gnu"
+          venus="$RUNNER_TEMP/venus/venus-x86_64-unknown-linux-gnu"
+          mkdir "$RUNNER_TEMP/pair"
+          (cd "$RUNNER_TEMP/pair" && "$venus" new hello && cd hello && "$venus" check &&
+           test "$("$venus" run)" = 'Hello from hello!' && "$venus" build --release &&
+           test "$(./build/release/hello)" = 'Hello from hello!')
+          (cd .paired-venus && "$venus" build --release &&
+           test "$(./build/release/venus --version)" = "$("$venus" --version)")
+          python3 benchmarks/native/run.py --vitac "$VITAC" --case fib=32 --case alias=1000 \
+            --warmup 1 --runs 5 --perf-runs 0 --output "$RUNNER_TEMP/performance"
+          cat "$RUNNER_TEMP/performance/"*.md >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$PLAN\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: performance
+          path: ${{ runner.temp }}/performance
+  approve:
+    needs: [select, verify]
+    if: needs.select.outputs.gate == 'review'
+    runs-on: ubuntu-24.04
+    environment: stable
+    permissions:
+      actions: read
+      contents: write
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.select.outputs.plan }}
+        run: |
+          python3 .github/train/train.py approve
+          python3 .github/train/train.py promote
+  close-unchanged:
+    needs: [select, verify]
+    if: needs.select.outputs.gate == 'unchanged'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.select.outputs.plan }}
+        run: python3 .github/train/train.py approve-unchanged
