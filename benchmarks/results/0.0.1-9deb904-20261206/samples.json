@@ -1,0 +1,913 @@
+{
+  "date_utc": "2026-12-06T05:24:55.827734+00:00",
+  "versions": {
+    "vita": "vitac 0.0.1",
+    "c": "clang version 23.1.4",
+    "rust": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Arch Linux rust 1:1.99.1-2)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.3",
+    "llvm_backend": "clang version 23.1.4",
+    "vita_baseline": "vitac 0.0.1",
+    "hyperfine": "hyperfine 2.0.0",
+    "perf": "perf version 7.3.5-2"
+  },
+  "repo_head": "9deb9043a35137a24c4f6fe09a596b5245ae109c",
+  "working_tree": "",
+  "vitac_sha256": "a9991f5212f4fc38408506a7bf525555af2ffc99cdc9351bf7f46fb52cabdef3",
+  "platform": "Linux-7.2.15-arch1-1-x86_64-with-glibc2.44",
+  "cpu_model": "AMD Ryzen 7 5700U with Radeon Graphics",
+  "logical_cpus": [
+    12
+  ],
+  "warmup": 3,
+  "runs": 10,
+  "perf_runs": 2,
+  "flags": {
+    "vita": [
+      "-O2"
+    ],
+    "c": [
+      "-std=c11",
+      "-O2",
+      "-ffp-contract=off"
+    ],
+    "rust": [
+      "--edition=2021",
+      "-C",
+      "opt-level=2",
+      "-C",
+      "overflow-checks=yes"
+    ],
+    "vita_baseline": [
+      "-O2"
+    ]
+  },
+  "cases": {
+    "fib": {
+      "input": 38,
+      "checksum": "39088169",
+      "c_flags": [
+        "-std=c11",
+        "-O2",
+        "-ffp-contract=off",
+        "-ftrapv"
+      ],
+      "sources_sha256": {
+        "main.c": "bd934c2b7c05288a97cbd7aad24baf79663ac92eaf51e83c2f8c648a78bf39b1",
+        "main.rs": "ec6f290f7addf0d28c12ec22ea259d68f27218a65e3d236449cd22e54b4d50db",
+        "main.vita": "cf583ae50c150c862aefad5331e39167fa05dc949d56a3c8ba911c682e9e44f5"
+      },
+      "languages": {
+        "c": {
+          "seconds": [
+            0.19367023600000002,
+            0.19575255500000002,
+            0.196012883,
+            0.194305637,
+            0.196731009,
+            0.19464186700000002,
+            0.19671474800000002,
+            0.19230270000000002,
+            0.196739182,
+            0.20027259900000002
+          ],
+          "peak_rss_kib": [
+            2320,
+            2392,
+            2320
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 752553704.0,
+              "instructions": 1453441112.0,
+              "cache-references": 31320.0,
+              "cache-misses": 12414.0,
+              "branches": 444002109.0,
+              "branch-misses": 49076.0,
+              "page-faults": 73.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:19 2026\n\n752553704;;cycles:u;0.10%;130366511;66.00;;\n1453441112;;instructions:u;0.16%;130366511;66.00;;\n31320;;cache-references:u;3.71%;131431395;66.00;;\n12414;;cache-misses:u;10.09%;131431395;66.00;;\n444002109;;branches:u;0.17%;130936646;66.00;;\n49076;;branch-misses:u;2.00%;130936646;66.00;;\n73;;page-faults:u;0.68%;196367276;100.00;;\n"
+          }
+        },
+        "rust": {
+          "seconds": [
+            0.21109450800000001,
+            0.20680644,
+            0.21295142600000003,
+            0.213840684,
+            0.203193442,
+            0.19690558800000002,
+            0.19933145100000002,
+            0.21169564400000002,
+            0.20904419700000001,
+            0.210485576
+          ],
+          "peak_rss_kib": [
+            2204,
+            2340,
+            2220
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 738982706.0,
+              "instructions": 1837338485.0,
+              "cache-references": 41792.0,
+              "cache-misses": 15811.0,
+              "branches": 443144210.0,
+              "branch-misses": 145042.0,
+              "page-faults": 73.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:20 2026\n\n738982706;;cycles:u;0.05%;135371951;66.00;;\n1837338485;;instructions:u;0.29%;135371951;66.00;;\n41792;;cache-references:u;4.98%;135389370;66.00;;\n15811;;cache-misses:u;5.49%;135389370;66.00;;\n443144210;;branches:u;0.28%;135976571;66.00;;\n145042;;branch-misses:u;1.63%;135976571;66.00;;\n73;;page-faults:u;0.00%;203368946;100.00;;\n"
+          }
+        },
+        "vita": {
+          "seconds": [
+            0.185383812,
+            0.188514028,
+            0.185889396,
+            0.192936923,
+            0.191447062,
+            0.19152090700000002,
+            0.21364657,
+            0.19125961600000002,
+            0.18599590300000002,
+            0.18854446200000002
+          ],
+          "peak_rss_kib": [
+            1824,
+            1824,
+            1888
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 689094193.0,
+              "instructions": 1829394279.0,
+              "cache-references": 28395.0,
+              "cache-misses": 11613.0,
+              "branches": 444513587.0,
+              "branch-misses": 249285.0,
+              "page-faults": 61.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:21 2026\n\n689094193;;cycles:u;0.59%;126862953;66.00;;\n1829394279;;instructions:u;0.03%;126862953;66.00;;\n28395;;cache-references:u;3.63%;127759674;67.00;;\n11613;;cache-misses:u;9.98%;127759674;67.00;;\n444513587;;branches:u;0.02%;126708507;66.00;;\n249285;;branch-misses:u;11.26%;126708507;66.00;;\n61;;page-faults:u;0.82%;190665567;100.00;;\n"
+          }
+        },
+        "vita_baseline": {
+          "seconds": [
+            0.202980251,
+            0.21344894,
+            0.202674353,
+            0.198541037,
+            0.224446471,
+            0.213653378,
+            0.205292362,
+            0.21234059800000002,
+            0.20953185800000002,
+            0.23802776900000003
+          ],
+          "peak_rss_kib": [
+            1888,
+            1888,
+            1888
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 975147319.0,
+              "instructions": 1844614834.0,
+              "cache-references": 45791.0,
+              "cache-misses": 23383.0,
+              "branches": 440705406.0,
+              "branch-misses": 859395.0,
+              "page-faults": 61.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:22 2026\n\n975147319;;cycles:u;1.41%;184839478;66.00;;\n1844614834;;instructions:u;0.33%;184839478;66.00;;\n45791;;cache-references:u;46.34%;185421456;66.00;;\n23383;;cache-misses:u;51.58%;185421456;66.00;;\n440705406;;branches:u;0.25%;185372598;66.00;;\n859395;;branch-misses:u;63.10%;185372598;66.00;;\n61;;page-faults:u;0.00%;277816766;100.00;;\n"
+          }
+        }
+      }
+    },
+    "tree": {
+      "input": 17,
+      "checksum": "34359607296",
+      "c_flags": [
+        "-std=c11",
+        "-O2",
+        "-ffp-contract=off"
+      ],
+      "sources_sha256": {
+        "main.c": "4c5e64876eb7472e6106fbe23c847e53aeb01c82aa37fea0ddcebb1beb0e587a",
+        "main.rs": "2a5aa1b35b5c9e6523894df8213ed1146eac95cafed9bf7138632365fbd1e8df",
+        "main.vita": "4cc85250baa68b206ffc1aaea519cabd09cbed6341dd47c157937513928cb229"
+      },
+      "languages": {
+        "c": {
+          "seconds": [
+            0.014384831,
+            0.013662134000000001,
+            0.01373732,
+            0.013874286000000001,
+            0.013782124000000001,
+            0.013941626,
+            0.014091259,
+            0.014503758,
+            0.013624375000000001,
+            0.013364484000000001
+          ],
+          "peak_rss_kib": [
+            10584,
+            10560,
+            10592
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 32933575.0,
+              "instructions": 103587713.0,
+              "cache-references": 940867.0,
+              "cache-misses": 23247.0,
+              "branches": 24600275.0,
+              "branch-misses": 97455.0,
+              "page-faults": 2121.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:28 2026\n\n32933575;;cycles:u;1.20%;8329446;62.00;;\n103587713;;instructions:u;1.56%;8329446;62.00;;\n940867;;cache-references:u;1.25%;9237755;69.00;;\n23247;;cache-misses:u;7.69%;9237755;69.00;;\n24600275;;branches:u;1.89%;8888843;67.00;;\n97455;;branch-misses:u;0.74%;8888843;67.00;;\n2121;;page-faults:u;0.02%;13228022;100.00;;\n"
+          }
+        },
+        "rust": {
+          "seconds": [
+            0.031557964,
+            0.015921955,
+            0.016704767000000002,
+            0.017137459,
+            0.017591836,
+            0.016283348,
+            0.016570597,
+            0.017023942,
+            0.016263517,
+            0.016968357
+          ],
+          "peak_rss_kib": [
+            10396,
+            10528,
+            10552
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 45815111.0,
+              "instructions": 131274035.0,
+              "cache-references": 781990.0,
+              "cache-misses": 92740.0,
+              "branches": 25685630.0,
+              "branch-misses": 48566.0,
+              "page-faults": 2121.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:29 2026\n\n45815111;;cycles:u;1.40%;10754434;64.00;;\n131274035;;instructions:u;2.25%;10754434;64.00;;\n781990;;cache-references:u;2.16%;11620902;69.00;;\n92740;;cache-misses:u;3.44%;11620902;69.00;;\n25685630;;branches:u;2.17%;10866022;65.00;;\n48566;;branch-misses:u;2.62%;10866022;65.00;;\n2121;;page-faults:u;0.05%;16620679;100.00;;\n"
+          }
+        },
+        "vita": {
+          "seconds": [
+            0.18834371200000002,
+            0.185686703,
+            0.196868372,
+            0.184299083,
+            0.18669053800000002,
+            0.19097354500000002,
+            0.194822777,
+            0.182710684,
+            0.187742884,
+            0.19109145100000002
+          ],
+          "peak_rss_kib": [
+            124768,
+            124768,
+            124768
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 483262579.0,
+              "instructions": 1028875726.0,
+              "cache-references": 10721854.0,
+              "cache-misses": 2424412.0,
+              "branches": 235139365.0,
+              "branch-misses": 692643.0,
+              "page-faults": 30780.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:29 2026\n\n483262579;;cycles:u;0.18%;122130848;66.00;;\n1028875726;;instructions:u;0.13%;122130848;66.00;;\n10721854;;cache-references:u;0.92%;122199453;66.00;;\n2424412;;cache-misses:u;0.07%;122199453;66.00;;\n235139365;;branches:u;1.10%;121946825;66.00;;\n692643;;branch-misses:u;0.62%;121946825;66.00;;\n30780;;page-faults:u;0.00%;183138563;100.00;;\n"
+          }
+        },
+        "vita_baseline": {
+          "seconds": [
+            0.203713582,
+            0.201377472,
+            0.21343968300000002,
+            0.20483762100000003,
+            0.18751847800000002,
+            0.199356518,
+            0.192778487,
+            0.202554852,
+            0.196613896,
+            0.18116030600000002
+          ],
+          "peak_rss_kib": [
+            124768,
+            124768,
+            124768
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 513711745.0,
+              "instructions": 1050139470.0,
+              "cache-references": 10795940.0,
+              "cache-misses": 2439571.0,
+              "branches": 242040678.0,
+              "branch-misses": 696619.0,
+              "page-faults": 30780.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:30 2026\n\n513711745;;cycles:u;4.04%;130445600;66.00;;\n1050139470;;instructions:u;0.32%;130445600;66.00;;\n10795940;;cache-references:u;0.05%;131356590;66.00;;\n2439571;;cache-misses:u;1.11%;131356590;66.00;;\n242040678;;branches:u;0.18%;130944002;66.00;;\n696619;;branch-misses:u;0.72%;130944002;66.00;;\n30780;;page-faults:u;0.00%;196373096;100.00;;\n"
+          }
+        }
+      }
+    },
+    "matmul": {
+      "input": 256,
+      "checksum": "4227580653",
+      "c_flags": [
+        "-std=c11",
+        "-O2",
+        "-ffp-contract=off"
+      ],
+      "sources_sha256": {
+        "main.c": "3a8362a37bdc184442209b706c9c719057f8d41062d232c86ef20ea8a922f242",
+        "main.rs": "777587d2c12e0e5617e7c00dbc35ec2edb83e1f27c6d2f64f7f1b43a9e166e1d",
+        "main.vita": "f86826f5b42fbeca86021b0d2ec9f688453ab4f3bbb8f18b8bc2f7d92e9ca1dc"
+      },
+      "languages": {
+        "c": {
+          "seconds": [
+            0.013828821000000002,
+            0.013961378000000002,
+            0.015688543000000003,
+            0.020067520000000002,
+            0.014068711000000001,
+            0.013868984,
+            0.013894608000000001,
+            0.013927006,
+            0.01408296,
+            0.015093906
+          ],
+          "peak_rss_kib": [
+            3172,
+            3372,
+            3292
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 46575060.0,
+              "instructions": 66160337.0,
+              "cache-references": 4020211.0,
+              "cache-misses": 47359.0,
+              "branches": 4611662.0,
+              "branch-misses": 2797.0,
+              "page-faults": 331.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:38 2026\n\n46575060;;cycles:u;2.43%;8835432;68.00;;\n66160337;;instructions:u;3.00%;8835432;68.00;;\n4020211;;cache-references:u;0.30%;8833489;68.00;;\n47359;;cache-misses:u;4.19%;8833489;68.00;;\n4611662;;branches:u;2.51%;7993837;62.00;;\n2797;;branch-misses:u;74.19%;7993837;62.00;;\n331;;page-faults:u;0.15%;12831379;100.00;;\n"
+          }
+        },
+        "rust": {
+          "seconds": [
+            0.016613259000000002,
+            0.016517479,
+            0.016490272,
+            0.016410035,
+            0.016203094,
+            0.020280043,
+            0.019439322000000002,
+            0.024263887,
+            0.026591903,
+            0.025592092
+          ],
+          "peak_rss_kib": [
+            3384,
+            3384,
+            3364
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 52128448.0,
+              "instructions": 225170078.0,
+              "cache-references": 3737509.0,
+              "cache-misses": 48062.0,
+              "branches": 52290462.0,
+              "branch-misses": 70869.0,
+              "page-faults": 334.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:38 2026\n\n52128448;;cycles:u;0.63%;10963095;68.00;;\n225170078;;instructions:u;0.76%;10963095;68.00;;\n3737509;;cache-references:u;10.27%;11120597;68.00;;\n48062;;cache-misses:u;22.63%;11120597;68.00;;\n52290462;;branches:u;0.94%;10152566;62.00;;\n70869;;branch-misses:u;0.81%;10152566;62.00;;\n334;;page-faults:u;0.00%;16118129;100.00;;\n"
+          }
+        },
+        "vita": {
+          "seconds": [
+            0.28136256800000004,
+            0.202973853,
+            0.182480144,
+            0.20418912700000003,
+            0.22572265700000002,
+            0.221100326,
+            0.202055118,
+            0.18430559800000001,
+            0.19278761600000002,
+            0.203921761
+          ],
+          "peak_rss_kib": [
+            10464,
+            10464,
+            10464
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 813221992.0,
+              "instructions": 1833687435.0,
+              "cache-references": 52233744.0,
+              "cache-misses": 3748811.0,
+              "branches": 398732896.0,
+              "branch-misses": 589621.0,
+              "page-faults": 2205.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:39 2026\n\n813221992;;cycles:u;2.74%;149948372;66.00;;\n1833687435;;instructions:u;0.00%;149948372;66.00;;\n52233744;;cache-references:u;1.58%;149955031;66.00;;\n3748811;;cache-misses:u;0.09%;149955031;66.00;;\n398732896;;branches:u;0.01%;149964431;66.00;;\n589621;;branch-misses:u;0.28%;149964431;66.00;;\n2205;;page-faults:u;0.02%;224933917;100.00;;\n"
+          }
+        },
+        "vita_baseline": {
+          "seconds": [
+            0.33051435,
+            0.320902723,
+            0.320787569,
+            0.279692063,
+            0.341857729,
+            0.38154373900000005,
+            0.413954929,
+            0.402799887,
+            0.321452524,
+            0.26404267200000003
+          ],
+          "peak_rss_kib": [
+            10464,
+            10464,
+            10464
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 993313673.0,
+              "instructions": 2665937268.0,
+              "cache-references": 51773514.0,
+              "cache-misses": 3477326.0,
+              "branches": 667294916.0,
+              "branch-misses": 589254.0,
+              "page-faults": 2205.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:40 2026\n\n993313673;;cycles:u;2.60%;192465536;66.00;;\n2665937268;;instructions:u;0.19%;192465536;66.00;;\n51773514;;cache-references:u;0.26%;192558898;66.00;;\n3477326;;cache-misses:u;0.61%;192558898;66.00;;\n667294916;;branches:u;0.33%;191858860;66.00;;\n589254;;branch-misses:u;0.10%;191858860;66.00;;\n2205;;page-faults:u;0.02%;288441647;100.00;;\n"
+          }
+        }
+      }
+    },
+    "mandelbrot": {
+      "input": 768,
+      "checksum": "12387494",
+      "c_flags": [
+        "-std=c11",
+        "-O2",
+        "-ffp-contract=off"
+      ],
+      "sources_sha256": {
+        "main.c": "225bdfb72919d35f7f023272c6116e90aa22e986e561746af58a2985498bbd5b",
+        "main.rs": "da75f2f23983ac7a452445319e336588f40b8e118033ac0922e49b7cd9ee831f",
+        "main.vita": "c3fc349da980fc47a0f586c30f193ed60f33b72523e5f949ee8d1d356c97b4d2"
+      },
+      "languages": {
+        "c": {
+          "seconds": [
+            0.030953514,
+            0.031322401,
+            0.030973797,
+            0.030814014,
+            0.030922710000000003,
+            0.030876054000000003,
+            0.030679365000000004,
+            0.030790285,
+            0.031080198000000003,
+            0.031168181000000003
+          ],
+          "peak_rss_kib": [
+            2384,
+            2392,
+            2388
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 122875946.0,
+              "instructions": 187534779.0,
+              "cache-references": 27870.0,
+              "cache-misses": 11450.0,
+              "branches": 20065069.0,
+              "branch-misses": 51005.0,
+              "page-faults": 74.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:43 2026\n\n122875946;;cycles:u;0.72%;20382116;65.00;;\n187534779;;instructions:u;1.77%;20382116;65.00;;\n27870;;cache-references:u;1.83%;21335189;68.00;;\n11450;;cache-misses:u;1.83%;21335189;68.00;;\n20065069;;branches:u;0.53%;20938811;66.00;;\n51005;;branch-misses:u;3.32%;20938811;66.00;;\n74;;page-faults:u;0.00%;31328058;100.00;;\n"
+          }
+        },
+        "rust": {
+          "seconds": [
+            0.031048592000000003,
+            0.030744521,
+            0.030596834000000003,
+            0.031030324,
+            0.031458514,
+            0.031296627,
+            0.030989930000000002,
+            0.030925105,
+            0.030972994,
+            0.031049162
+          ],
+          "peak_rss_kib": [
+            2204,
+            2176,
+            2356
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 121551677.0,
+              "instructions": 184720594.0,
+              "cache-references": 33626.0,
+              "cache-misses": 12408.0,
+              "branches": 21203971.0,
+              "branch-misses": 49373.0,
+              "page-faults": 73.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:43 2026\n\n121551677;;cycles:u;0.61%;21010884;65.00;;\n184720594;;instructions:u;1.86%;21010884;65.00;;\n33626;;cache-references:u;3.35%;21682530;67.00;;\n12408;;cache-misses:u;7.08%;21682530;67.00;;\n21203971;;branches:u;0.48%;21324070;66.00;;\n49373;;branch-misses:u;1.15%;21324070;66.00;;\n73;;page-faults:u;0.68%;32008742;100.00;;\n"
+          }
+        },
+        "vita": {
+          "seconds": [
+            0.037050985,
+            0.036671627000000005,
+            0.036590568000000004,
+            0.036130482000000005,
+            0.036574154000000005,
+            0.0365628,
+            0.036327561,
+            0.036316137000000005,
+            0.033032944,
+            0.033008113
+          ],
+          "peak_rss_kib": [
+            1888,
+            1888,
+            1952
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 123290072.0,
+              "instructions": 188288444.0,
+              "cache-references": 22412.0,
+              "cache-misses": 9295.0,
+              "branches": 20699073.0,
+              "branch-misses": 47930.0,
+              "page-faults": 62.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:43 2026\n\n123290072;;cycles:u;0.37%;20365997;64.00;;\n188288444;;instructions:u;1.61%;20365997;64.00;;\n22412;;cache-references:u;5.57%;21030421;67.00;;\n9295;;cache-misses:u;8.79%;21030421;67.00;;\n20699073;;branches:u;0.30%;21328748;68.00;;\n47930;;branch-misses:u;2.97%;21328748;68.00;;\n62;;page-faults:u;0.00%;31362583;100.00;;\n"
+          }
+        },
+        "vita_baseline": {
+          "seconds": [
+            0.030998117000000002,
+            0.030966300000000002,
+            0.030837813000000002,
+            0.030545857000000003,
+            0.030608807000000002,
+            0.030562361000000003,
+            0.030558753,
+            0.030479449000000002,
+            0.030860340000000003,
+            0.030807030000000003
+          ],
+          "peak_rss_kib": [
+            1888,
+            1888,
+            1888
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 121519042.0,
+              "instructions": 188410238.0,
+              "cache-references": 22985.0,
+              "cache-misses": 9574.0,
+              "branches": 20424318.0,
+              "branch-misses": 49015.0,
+              "page-faults": 62.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:43 2026\n\n121519042;;cycles:u;0.52%;20572844;65.00;;\n188410238;;instructions:u;1.00%;20572844;65.00;;\n22985;;cache-references:u;5.56%;21317276;67.00;;\n9574;;cache-misses:u;11.33%;21317276;67.00;;\n20424318;;branches:u;2.18%;21246416;67.00;;\n49015;;branch-misses:u;2.99%;21246416;67.00;;\n62;;page-faults:u;0.00%;31568268;100.00;;\n"
+          }
+        }
+      }
+    },
+    "string": {
+      "input": 2000000,
+      "checksum": "778614",
+      "c_flags": [
+        "-std=c11",
+        "-O2",
+        "-ffp-contract=off"
+      ],
+      "sources_sha256": {
+        "main.c": "bf3a380f9347b4b25c7465563b94aaf5cf40423462880933418d86fd1e650c87",
+        "main.rs": "29f67341dbfed94c882a7a6e4a1bddc1b16acd3e2daa1a754cf7fd9904580c0e",
+        "main.vita": "c93e46ba6bf58d29a5504b34b5369740946cffee95949e3f502b8c75db11ab3b"
+      },
+      "languages": {
+        "c": {
+          "seconds": [
+            0.222492931,
+            0.21048381400000002,
+            0.209988886,
+            0.215701571,
+            0.21321747800000002,
+            0.20654211400000003,
+            0.205249498,
+            0.203347839,
+            0.20829066100000002,
+            0.21077751700000003
+          ],
+          "peak_rss_kib": [
+            2368,
+            2312,
+            2368
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 779723515.0,
+              "instructions": 1889476230.0,
+              "cache-references": 128928.0,
+              "cache-misses": 50059.0,
+              "branches": 327318289.0,
+              "branch-misses": 5160.0,
+              "page-faults": 73.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:25:58 2026\n\n779723515;;cycles:u;0.91%;140815942;66.00;;\n1889476230;;instructions:u;0.03%;140815942;66.00;;\n128928;;cache-references:u;1.46%;140998297;66.00;;\n50059;;cache-misses:u;4.39%;140998297;66.00;;\n327318289;;branches:u;0.02%;140076847;66.00;;\n5160;;branch-misses:u;34.36%;140076847;66.00;;\n73;;page-faults:u;0.68%;210945543;100.00;;\n"
+          }
+        },
+        "rust": {
+          "seconds": [
+            0.24184018000000002,
+            0.22188673,
+            0.223573252,
+            0.219548806,
+            0.225027154,
+            0.217389727,
+            0.218889831,
+            0.21666464300000002,
+            0.21557535900000002,
+            0.22387353100000001
+          ],
+          "peak_rss_kib": [
+            2312,
+            2304,
+            2224
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 830403718.0,
+              "instructions": 1928247570.0,
+              "cache-references": 53843.0,
+              "cache-misses": 14854.0,
+              "branches": 371939629.0,
+              "branch-misses": 4270.0,
+              "page-faults": 72.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:26:00 2026\n\n830403718;;cycles:u;0.20%;142879293;66.00;;\n1928247570;;instructions:u;0.20%;142879293;66.00;;\n53843;;cache-references:u;0.49%;143229802;66.00;;\n14854;;cache-misses:u;2.40%;143229802;66.00;;\n371939629;;branches:u;0.24%;142293391;66.00;;\n4270;;branch-misses:u;74.24%;142293391;66.00;;\n72;;page-faults:u;0.69%;214201243;100.00;;\n"
+          }
+        },
+        "vita": {
+          "seconds": [
+            0.291389909,
+            0.29758694900000005,
+            0.293384564,
+            0.29690592400000004,
+            0.29539535,
+            0.29373550600000004,
+            0.29794372900000005,
+            0.29078053400000003,
+            0.291672464,
+            0.290558299
+          ],
+          "peak_rss_kib": [
+            1888,
+            1888,
+            1888
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 1064584602.0,
+              "instructions": 3186296704.0,
+              "cache-references": 47637.0,
+              "cache-misses": 10861.0,
+              "branches": 710086754.0,
+              "branch-misses": 7277.0,
+              "page-faults": 61.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:26:01 2026\n\n1064584602;;cycles:u;0.15%;188409732;66.00;;\n3186296704;;instructions:u;0.18%;188409732;66.00;;\n47637;;cache-references:u;17.47%;189170035;66.00;;\n10861;;cache-misses:u;23.51%;189170035;66.00;;\n710086754;;branches:u;0.16%;189207233;66.00;;\n7277;;branch-misses:u;21.71%;189207233;66.00;;\n61;;page-faults:u;0.82%;283393500;100.00;;\n"
+          }
+        },
+        "vita_baseline": {
+          "seconds": [
+            0.401678177,
+            0.40311413100000004,
+            0.40763594400000003,
+            0.40710747700000005,
+            0.40756688,
+            0.40755831400000003,
+            0.40544569700000005,
+            0.40157435,
+            0.40535732100000005,
+            0.40146034700000005
+          ],
+          "peak_rss_kib": [
+            1884,
+            1888,
+            1884
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 1489038652.0,
+              "instructions": 4623754974.0,
+              "cache-references": 64589.0,
+              "cache-misses": 14428.0,
+              "branches": 1252099703.0,
+              "branch-misses": 2005165.0,
+              "page-faults": 61.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:26:03 2026\n\n1489038652;;cycles:u;0.01%;276015818;66.00;;\n4623754974;;instructions:u;0.10%;276015818;66.00;;\n64589;;cache-references:u;12.71%;276016188;66.00;;\n14428;;cache-misses:u;12.88%;276016188;66.00;;\n1252099703;;branches:u;0.05%;275914012;66.00;;\n2005165;;branch-misses:u;0.03%;275914012;66.00;;\n61;;page-faults:u;0.82%;413973009;100.00;;\n"
+          }
+        }
+      }
+    },
+    "quicksort": {
+      "input": 250000,
+      "checksum": "143973938",
+      "c_flags": [
+        "-std=c11",
+        "-O2",
+        "-ffp-contract=off"
+      ],
+      "sources_sha256": {
+        "main.c": "4364e992725a2d546a98e80fbeed560630b8abbda11f6fe22b00b50d9071f88d",
+        "main.rs": "f7435d2285f86f36717cbb2de317bedbd53389d3f5643feffe2ade7e9cc9828b",
+        "main.vita": "b89f6138b8bb9aedf9c666c42add4a199fabdc9cc4851f1648c38e020c16785c"
+      },
+      "languages": {
+        "c": {
+          "seconds": [
+            0.022277396,
+            0.023060948,
+            0.022306136,
+            0.022129680000000002,
+            0.024874884,
+            0.022959729,
+            0.022049293,
+            0.021968727,
+            0.022165925000000003,
+            0.022006435
+          ],
+          "peak_rss_kib": [
+            4308,
+            4408,
+            4316
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 88081581.0,
+              "instructions": 135586037.0,
+              "cache-references": 749136.0,
+              "cache-misses": 14516.0,
+              "branches": 14833945.0,
+              "branch-misses": 1748669.0,
+              "page-faults": 75.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:26:12 2026\n\n88081581;;cycles:u;0.64%;14167286;64.00;;\n135586037;;instructions:u;0.52%;14167286;64.00;;\n749136;;cache-references:u;0.14%;14954051;68.00;;\n14516;;cache-misses:u;1.75%;14954051;68.00;;\n14833945;;branches:u;0.60%;14767823;67.00;;\n1748669;;branch-misses:u;0.45%;14767823;67.00;;\n75;;page-faults:u;0.00%;21944580;100.00;;\n"
+          }
+        },
+        "rust": {
+          "seconds": [
+            0.022913643,
+            0.022689349,
+            0.022679408,
+            0.023007918000000002,
+            0.023022398000000003,
+            0.022982546000000003,
+            0.023474926,
+            0.024323713,
+            0.023972566,
+            0.024710062
+          ],
+          "peak_rss_kib": [
+            4404,
+            4404,
+            4404
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 87213247.0,
+              "instructions": 171341871.0,
+              "cache-references": 821389.0,
+              "cache-misses": 16078.0,
+              "branches": 29502055.0,
+              "branch-misses": 1827585.0,
+              "page-faults": 75.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:26:12 2026\n\n87213247;;cycles:u;1.21%;14619995;64.00;;\n171341871;;instructions:u;3.08%;14619995;64.00;;\n821389;;cache-references:u;8.50%;15141272;66.00;;\n16078;;cache-misses:u;8.22%;15141272;66.00;;\n29502055;;branches:u;1.92%;15490565;68.00;;\n1827585;;branch-misses:u;2.01%;15490565;68.00;;\n75;;page-faults:u;1.33%;22625916;100.00;;\n"
+          }
+        },
+        "vita": {
+          "seconds": [
+            0.23959307300000002,
+            0.247054249,
+            0.241817051,
+            0.24393876800000003,
+            0.240972758,
+            0.240389121,
+            0.24826749,
+            0.25085887700000004,
+            0.257152612,
+            0.251516819
+          ],
+          "peak_rss_kib": [
+            18940,
+            18976,
+            19040
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 882518055.0,
+              "instructions": 2183764559.0,
+              "cache-references": 12100554.0,
+              "cache-misses": 879172.0,
+              "branches": 475070131.0,
+              "branch-misses": 4767743.0,
+              "page-faults": 4350.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:26:13 2026\n\n882518055;;cycles:u;0.00%;160812775;66.00;;\n2183764559;;instructions:u;0.22%;160812775;66.00;;\n12100554;;cache-references:u;0.83%;160840993;66.00;;\n879172;;cache-misses:u;1.40%;160840993;66.00;;\n475070131;;branches:u;0.18%;159970244;66.00;;\n4767743;;branch-misses:u;0.57%;159970244;66.00;;\n4350;;page-faults:u;0.01%;240812006;100.00;;\n"
+          }
+        },
+        "vita_baseline": {
+          "seconds": [
+            0.361554343,
+            0.36074916700000004,
+            0.365931098,
+            0.360490623,
+            0.36124344,
+            0.36398343,
+            0.371956247,
+            0.372871318,
+            0.36736661000000004,
+            0.362322101
+          ],
+          "peak_rss_kib": [
+            19040,
+            19040,
+            19040
+          ],
+          "perf": {
+            "status": "ok",
+            "mean_counts": {
+              "cycles": 1349501025.0,
+              "instructions": 3563103042.0,
+              "cache-references": 12195412.0,
+              "cache-misses": 864145.0,
+              "branches": 963709986.0,
+              "branch-misses": 4483066.0,
+              "page-faults": 4350.0
+            },
+            "raw_csv": "# started on Sun Dec  6 12:26:15 2026\n\n1349501025;;cycles:u;2.04%;254456886;66.00;;\n3563103042;;instructions:u;0.22%;254456886;66.00;;\n12195412;;cache-references:u;0.39%;255459420;66.00;;\n864145;;cache-misses:u;0.03%;255459420;66.00;;\n963709986;;branches:u;0.15%;254905740;66.00;;\n4483066;;branch-misses:u;0.51%;254905740;66.00;;\n4350;;page-faults:u;0.00%;382411023;100.00;;\n"
+          }
+        }
+      }
+    }
+  },
+  "baseline_vitac_sha256": "da91a700f2945c109b3b32c7e015189ccd3b60758c1211e80fb509a222aebf1f",
+  "scaling_governor": "powersave",
+  "energy_performance_preference": "balance_performance"
+}

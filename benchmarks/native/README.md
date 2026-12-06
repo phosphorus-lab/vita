@@ -42,3 +42,5 @@ python3 benchmarks/native/run.py --verify-only \
 The default repeated measurements use smaller numeric inputs to keep a full suite practical. Inspect the actual durations before comparing ratios, especially when a fast binary runs for only a few milliseconds. Read IPC together with instruction count and wall time. Hardware cache events and multiplexing depend on the CPU and kernel.
 
 [Recursive scalar allocation and calling convention benchmark](../results/0.0.1-7708b97-20261206/README.md)
+
+[Six-workload storage and loop optimization comparison](../results/0.0.1-9deb904-20261206/README.md)
