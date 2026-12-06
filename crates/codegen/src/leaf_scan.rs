@@ -299,6 +299,14 @@ pub(super) struct Leaf {
     node: String,
     start: String,
     contiguous: Option<String>,
+    raw: Option<RawSpan>,
+}
+
+#[derive(Clone)]
+struct RawSpan {
+    pointer: String,
+    stride: String,
+    start: String,
 }
 
 pub(super) fn emit(
@@ -413,6 +421,10 @@ fn emit_scan(
 
     let index = emitter.value(format!("load i64, ptr %slot.{}", scan.index));
     let mut limit = end.to_owned();
+    let raw_scan = scan.write.is_none()
+        && maps
+            .values()
+            .all(|(_, scalar)| emitter.packed_read_width(*scalar).is_some());
     for (path, (map, scalar)) in maps {
         let writing = scan.write == Some(path.root);
         let query = if writing {
@@ -432,8 +444,26 @@ fn emit_scan(
         }
         let at = emitter.value(format!("extractvalue {{ptr,i64}} {leaf}, 1"));
         let start = emitter.value(format!("sub i64 {index}, {at}"));
-        let length = emitter.value(format!("call i64 @__vita_node_length(ptr {node})"));
-        let stop = emitter.value(format!("add i64 {start}, {length}"));
+        let (stop, raw) = if raw_scan {
+            let span = emitter.value(format!(
+                "call {{ptr,i64,i64}} @__vita_packed_scan_span(ptr {node}, i64 {at})"
+            ));
+            let pointer = emitter.value(format!("extractvalue {{ptr,i64,i64}} {span}, 0"));
+            let stride = emitter.value(format!("extractvalue {{ptr,i64,i64}} {span}, 1"));
+            let length = emitter.value(format!("extractvalue {{ptr,i64,i64}} {span}, 2"));
+            let stop = emitter.value(format!("add nuw i64 {index}, {length}"));
+            (
+                stop,
+                Some(RawSpan {
+                    pointer,
+                    stride,
+                    start: index.clone(),
+                }),
+            )
+        } else {
+            let length = emitter.value(format!("call i64 @__vita_node_length(ptr {node})"));
+            (emitter.value(format!("add i64 {start}, {length}")), None)
+        };
         let shorter = emitter.value(format!("icmp ult i64 {stop}, {limit}"));
         limit = emitter.value(format!("select i1 {shorter}, i64 {stop}, i64 {limit}"));
         let contiguous = if !writing && emitter.packed_read_width(scalar).is_some() {
@@ -450,6 +480,7 @@ fn emit_scan(
                 node,
                 start,
                 contiguous,
+                raw,
             },
         );
     }
@@ -503,6 +534,28 @@ fn emit_scan(
         ));
         next_value(emitter, scan.index, &limit, &values, &next_chunk);
     } else {
+        if raw_scan {
+            let direct = emitter.fresh_label();
+            let lookup = emitter.fresh_label();
+            let pointers: Vec<_> = emitter
+                .scan_leaves
+                .values()
+                .map(|leaf| leaf.raw.as_ref().unwrap().pointer.clone())
+                .collect();
+            let mut eligible = "true".to_owned();
+            for pointer in pointers {
+                let valid = emitter.value(format!("icmp ne ptr {pointer}, null"));
+                eligible = emitter.value(format!("and i1 {eligible}, {valid}"));
+            }
+            emitter.conditional(&eligible, &direct, &lookup);
+            emitter.label(&direct);
+            emit_read_updates(emitter, statements);
+            next_value(emitter, scan.index, &limit, &direct, &next_chunk);
+            emitter.label(&lookup);
+            for leaf in emitter.scan_leaves.values_mut() {
+                leaf.raw = None;
+            }
+        }
         let contiguous: Vec<_> = emitter
             .scan_leaves
             .values()
@@ -582,6 +635,16 @@ impl Emitter<'_, '_> {
         let leaf = self.scan_leaves.get(&path)?;
         if word_local(index) != Some(leaf.index) {
             return None;
+        }
+        if let Some(raw) = leaf.raw.clone() {
+            let index = self.expression(index).expect("verified induction local");
+            let relative = self.value(format!("sub i64 {index}, {}", raw.start));
+            let offset = self.value(format!("mul i64 {relative}, {}", raw.stride));
+            let address = self.value(format!(
+                "getelementptr inbounds i8, ptr {}, i64 {offset}",
+                raw.pointer
+            ));
+            return Some(self.value(format!("load i{}, ptr {address}, align 4", scalar.bits())));
         }
         let Leaf {
             node,

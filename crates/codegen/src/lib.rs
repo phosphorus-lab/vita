@@ -471,6 +471,7 @@ fn emit_module(
         .unwrap();
         output.push_str(CELL_ARRAY_RUNTIME);
         output.push_str(PACKED_ARRAY_RUNTIME);
+        output.push_str(include_str!("packed_scan.ll"));
     }
     for symbol in &globals.buffer_symbols {
         writeln!(output, "declare void @{symbol}(ptr, i64)").unwrap();
