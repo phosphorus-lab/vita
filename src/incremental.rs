@@ -37,9 +37,10 @@ pub(crate) struct BuildLog<'a> {
 impl BuildLog<'_> {
     fn status(self, word: &str, style: &str, target: &str) {
         if self.color {
-            eprintln!("  \x1b[{style}m{word}\x1b[0m {target}");
+            let padding = 8usize.saturating_sub(word.len());
+            eprintln!("{:padding$}\x1b[{style}m{word}\x1b[0m {target}", "");
         } else {
-            eprintln!("  {word} {target}");
+            eprintln!("{word:>8} {target}");
         }
     }
 }
