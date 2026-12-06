@@ -66,3 +66,5 @@ python3 benchmarks/native/quicksort-phases.py --size 1000000 --cpu 12 \
 [Packed array writes and scans, string formatting and quicksort phases](../results/0.0.1-3e9a745-20261206/README.md)
 
 [Local strings, packed compound updates and allocation sites](../results/0.0.1-efb57d4-20261206/README.md)
+
+[Scalar updates after record construction](../results/0.0.1-2f441f2-20261206/README.md)
