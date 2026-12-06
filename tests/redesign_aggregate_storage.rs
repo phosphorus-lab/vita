@@ -600,3 +600,92 @@ fn scoped_workers_can_destroy_coalesced_enum_payloads() {
     assert!(ir.contains("call ptr @__vita_enum_record_new("));
     assert_program(&program, "4\n10\n");
 }
+
+#[test]
+fn record_capture_before_ordinary_update_preserves_field_identity() {
+    let program = compile(
+        r#"
+        #stdlib::mem;
+        struct Sample { first: i64, second: i64 }
+        enum Wrapped { Value(Sample), Empty }
+        fn capture(x: i64) -> Sample {
+            $record: Sample = .{ first = x, second = 0i64 };
+            x += 1i64;
+            print(x);
+            record
+        }
+        fn main() {
+            $x = 40i64;
+            $record: Sample = .{ first = x, second = 0i64 };
+            x += 1i64;
+            print(record.first);
+            print(mem::same(record.first, x));
+            $saved = record.first;
+            &record.first += 2i64;
+            print(saved);
+            print(x);
+            $double: Sample = .{ first = x, second = x };
+            x -= 1i64;
+            print(mem::same(double.first, double.second));
+            print(mem::same(double.first, x));
+            $other = x;
+            $wrap = Wrapped::Value(.{ first = x, second = 2i64 });
+            x += 1i64;
+            $v = wrap => { Wrapped::Value(v) => v, _ => .{ first = 0i64, second = 0i64 } };
+            print(mem::same(v.first, other));
+            &other = -2i64;
+            print(v.first);
+            $via_grant = capture(&x);
+            print(x);
+            print(mem::same(x, via_grant.first));
+            $z = -9223372036854775807i64;
+            $wide: Sample = .{ first = z, second = 8i64 };
+            z += 1i64;
+            print(wide.first);
+        }
+    "#,
+    );
+    assert!(llvm::emit(&program).contains("call void @__vita_detach_record_scalar("));
+    let expected = "40\nfalse\n42\n41\ntrue\nfalse\ntrue\n-2\n42\n42\ntrue\n-9223372036854775807\n";
+    assert_program(&program, expected);
+    let ir = llvm::emit_with_lowering_options(
+        &program,
+        llvm::LoweringOptions {
+            native_proofs: false,
+            ..Default::default()
+        },
+    );
+    assert!(!ir.contains("call void @__vita_detach_record_scalar("));
+    redesign_support::assert_program_with_ir(&program, expected, 1_000_000, ir);
+}
+
+#[test]
+fn capture_requires_an_ordinary_update_and_a_stable_rhs() {
+    let program = compile(
+        r#"
+        struct Sample { x: i32 }
+        fn bump(r: Sample) -> i32 { &r.x += 3; print(r.x); 1 }
+        $x = 5;
+        $first: Sample = .{ x = x };
+        &x += 1;
+        print(first.x);
+        $second: Sample = .{ x = x };
+        x += bump(second);
+        print(x); print(second.x);
+    "#,
+    );
+    assert!(!llvm::emit(&program).contains("call void @__vita_detach_record_scalar("));
+    assert_program(&program, "6\n9\n7\n9\n");
+
+    let overflow = compile(
+        r#"
+        struct Sample { x: i32 }
+        $x = 2147483647;
+        print(x);
+        $record: Sample = .{ x = x };
+        x += 1;
+        print(record.x);
+    "#,
+    );
+    assert_native_failure(&overflow, FailureKind::Overflow);
+}

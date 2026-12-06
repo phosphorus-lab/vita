@@ -327,6 +327,70 @@ pub(super) fn record_constructor(value: &Expression) -> Option<&Expression> {
     ((1..=32).contains(&elements.len()) && elements.len() == fields.len()).then_some(value)
 }
 
+/// A freshly stored compact record that may own one reference to an updated
+/// scalar. An enum payload is always at slot 1. The runtime also checks the
+/// actual slot and reference count before changing its representation.
+pub(super) struct CapturedField {
+    pub(super) root: usize,
+    pub(super) in_enum: bool,
+    pub(super) field: usize,
+}
+
+pub(super) fn captured_field(
+    preceding: &[vita_core::ir::Statement],
+    source: usize,
+    scalar: Scalar,
+) -> Option<CapturedField> {
+    use vita_core::ir::Statement;
+
+    fn binding(statement: &Statement) -> Option<(usize, &Expression)> {
+        match statement {
+            Statement::Initialize { local, value } | Statement::Assign { local, value } => {
+                Some((*local, value))
+            }
+            _ => None,
+        }
+    }
+
+    if !can_inline_field(scalar) {
+        return None;
+    }
+    let (last, earlier) = preceding.split_last()?;
+    let (root, value) = binding(last)?;
+    let (literal, in_enum) = if let Some(record) = record_constructor(value) {
+        (record, false)
+    } else {
+        let value = copy_operand(value);
+        let ExpressionKind::CellRecordNew(elements) = &value.kind else {
+            return None;
+        };
+        inline_enum_header(&value.ty, elements)?;
+        let [_, payload] = elements.as_slice() else {
+            return None;
+        };
+        let record = if let Some(record) = record_constructor(payload) {
+            record
+        } else {
+            let (record, init) = binding(earlier.last()?)?;
+            local_enum_payload(value, record)?;
+            record_constructor(init)?
+        };
+        (record, true)
+    };
+    let ExpressionKind::CellRecordNew(elements) = &literal.kind else {
+        return None;
+    };
+    let field = elements.iter().position(|element| {
+        element.ty == Type::Cell(scalar)
+            && matches!(copy_operand(element).kind, ExpressionKind::Local(id) if id == source)
+    })?;
+    Some(CapturedField {
+        root,
+        in_enum,
+        field,
+    })
+}
+
 pub(super) fn reusable_records(function: &Function) -> BTreeMap<usize, usize> {
     fn collect(
         function: &Function,

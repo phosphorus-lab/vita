@@ -325,6 +325,37 @@ entry:
   ret i64 %length
 }
 
+; On an ordinary scalar update the local's old slot has been released.
+; The current update and one field must own the only two references.
+; Keep the field's old bits inline so the update can reuse its own cell.
+define internal void @__vita_detach_record_scalar(ptr %map, i64 %field, ptr %cell) {
+entry:
+  %refs = load i64, ptr %cell
+  %pair = icmp eq i64 %refs, 2
+  br i1 %pair, label %check.slot, label %done
+check.slot:
+  %slot = call ptr @__vita_aggregate_initial_slot(ptr %map, i64 %field)
+  %old = load ptr, ptr %slot
+  %matches = icmp eq ptr %old, %cell
+  br i1 %matches, label %check.data, label %done
+check.data:
+  %address = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
+  %data = load i128, ptr %address, align 8
+  %fits = icmp ult i128 %data, 9223372036854775808
+  br i1 %fits, label %detach, label %done
+detach:
+  %bits = trunc i128 %data to i64
+  %shifted = shl i64 %bits, 1
+  %tagged = or i64 %shifted, 1
+  %inline = inttoptr i64 %tagged to ptr
+  store ptr %inline, ptr %slot
+  call void @__vita_mark_inline_fields(ptr %map)
+  call void @__vita_cell_release(ptr %cell)
+  br label %done
+done:
+  ret void
+}
+
 define internal i1 @__vita_node_has_inline_fields(ptr %node) {
 entry:
   %enabled = load i1, ptr @.vita.inline_record_fields

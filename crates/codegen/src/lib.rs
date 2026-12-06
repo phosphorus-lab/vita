@@ -2410,12 +2410,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 None => (1, None),
             };
             let (checked, remaining) = statements.split_at(count);
-            for statement in checked {
+            let start = block.statements.len() - statements.len();
+            for (index, statement) in checked.iter().enumerate() {
                 let depth = self.temporaries.len();
                 if self.globals.native_proofs && self.worker.is_none() {
                     self.path_reuse.begin(statement);
                 }
-                self.statement(statement);
+                self.statement_in_block(statement, &block.statements[..start + index]);
                 self.path_reuse.end(statement);
                 self.temporaries.truncate(depth);
             }
@@ -2486,6 +2487,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     }
 
     fn statement(&mut self, statement: &Statement) -> Option<()> {
+        self.statement_in_block(statement, &[])
+    }
+
+    fn statement_in_block(&mut self, statement: &Statement, preceding: &[Statement]) -> Option<()> {
         match statement {
             Statement::Drop(local) => self.drop(*local),
             Statement::ReleaseCell(local) => self.release_slot(*local),
@@ -2531,6 +2536,20 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let result = self.expression(value)?;
                 let data = self.widen_cell_data(result, value.ty.scalar().unwrap().bits());
                 let layout = self.function.locals[*local].ty.clone();
+                let captured = if self.globals.compact_aggregates
+                    && self.worker.is_none()
+                    && !*shared
+                    && borrowed_load::stable_operand(value)
+                {
+                    aggregate::captured_field(preceding, *local, value.ty.scalar()?).filter(
+                        |field| {
+                            !self.records.contains_key(&field.root)
+                                && !self.deferred_records.contains_key(&field.root)
+                        },
+                    )
+                } else {
+                    None
+                };
                 self.commit_update(
                     *local,
                     &cell,
@@ -2540,6 +2559,23 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                         emitter.release_reference(&pointer, &layout);
                     },
                     |emitter| {
+                        if let Some(field) = captured {
+                            let handle = emitter.load_cell_handle(field.root);
+                            let root = emitter.cell_pointer(&handle);
+                            let record = if field.in_enum {
+                                let slot = emitter.value(format!(
+                                    "call ptr @__vita_aggregate_initial_slot(ptr {root}, i64 1)"
+                                ));
+                                emitter.value(format!("load ptr, ptr {slot}"))
+                            } else {
+                                root
+                            };
+                            emitter.globals.emits_inline_record_fields = true;
+                            emitter.line(format!(
+                                "call void @__vita_detach_record_scalar(ptr {record}, i64 {}, ptr {pointer})",
+                                field.field
+                            ));
+                        }
                         let updated = emitter.value(format!(
                             "call ptr @__vita_cell_update(ptr {pointer}, i1 false, i128 {data})"
                         ));
