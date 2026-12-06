@@ -306,6 +306,28 @@ pub(super) fn local_enum_payload(value: &Expression, local: usize) -> Option<u64
     inline_enum_header(&value.ty, elements)
 }
 
+pub(super) struct EnumPayload<'a> {
+    pub(super) local: usize,
+    pub(super) literal: &'a Expression,
+    pub(super) header: u64,
+}
+
+pub(super) fn enum_payload<'a>(
+    init: &'a vita_core::ir::Statement,
+    variant: &Expression,
+) -> Option<EnumPayload<'a>> {
+    let vita_core::ir::Statement::Initialize { local, value } = init else {
+        return None;
+    };
+    let literal = record_constructor(value)?;
+    let header = local_enum_payload(variant, *local)?;
+    Some(EnumPayload {
+        local: *local,
+        literal,
+        header,
+    })
+}
+
 fn copy_operand(value: &Expression) -> &Expression {
     match &value.kind {
         ExpressionKind::CellAccess {

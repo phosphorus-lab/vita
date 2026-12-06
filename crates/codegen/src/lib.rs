@@ -2386,19 +2386,25 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     fn block(&mut self, block: &Block) {
         self.push_cell_scope(block);
-        self.block_statements(block, true);
+        self.block_statements(block, None);
         self.pop_cell_scope();
     }
 
-    fn block_statements(&mut self, block: &Block, allow_sparse_copy: bool) {
+    fn block_statements(&mut self, block: &Block, tail: Option<&Expression>) -> Option<String> {
         self.path_reuse.reset();
         let mut statements = block.statements.as_slice();
         while !statements.is_empty() {
             if self.terminated {
                 break;
             }
-            if allow_sparse_copy && sparse_copy::emit(self, block, statements) {
+            if tail.is_none() && sparse_copy::emit(self, block, statements) {
                 break;
+            }
+            if let ([init], Some(variant)) = (statements, tail)
+                && let Some(plan) = self.local_enum_plan(init, variant)
+            {
+                self.path_reuse.reset();
+                return self.emit_local_enum(plan);
             }
             if self.coalesce_enum_statements(statements) {
                 self.path_reuse.reset();
@@ -2427,50 +2433,65 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             statements = remaining;
         }
         self.path_reuse.reset();
+        if self.terminated {
+            None
+        } else {
+            tail.and_then(|value| self.expression(value))
+        }
     }
 
     fn coalesce_enum_statements(&mut self, statements: &[Statement]) -> bool {
-        let [
-            Statement::Initialize {
-                local: record,
-                value,
-            },
-            Statement::Initialize {
-                local: dest,
-                value: variant,
+        let [init, consumer, ..] = statements else {
+            return false;
+        };
+        let (variant, dest) = match consumer {
+            Statement::Initialize { local, value } | Statement::Assign { local, value } => {
+                (value, Some(*local))
             }
-            | Statement::Assign {
-                local: dest,
-                value: variant,
-            },
-            ..,
-        ] = statements
-        else {
+            Statement::Return(value) => (value, None),
+            _ => return false,
+        };
+        let Some(plan) = self.local_enum_plan(init, variant) else {
             return false;
         };
-        if !self.globals.compact_aggregates
-            || self.function.locals[*record].drop.is_some()
-            || self.records.contains_key(record)
-            || self.deferred_records.contains_key(record)
-            || self.reusable_records.contains_key(record)
-        {
-            return false;
-        }
-        let Some(literal) = aggregate::record_constructor(value) else {
-            return false;
-        };
-        let Some(header) = aggregate::local_enum_payload(variant, *record) else {
-            return false;
-        };
-
-        let depth = self.temporaries.len();
-        let result = self.coalesced_enum(literal, header);
-        self.temporaries.truncate(depth);
-        if let Some(result) = result {
-            self.release_slot(*record);
-            self.store_local_result(*dest, variant, &result);
+        if let Some(result) = self.emit_local_enum(plan) {
+            if let Some(dest) = dest {
+                self.store_local_result(dest, variant, &result);
+            } else {
+                self.return_value(&result);
+            }
         }
         true
+    }
+
+    fn local_enum_plan<'a>(
+        &self,
+        init: &'a Statement,
+        variant: &Expression,
+    ) -> Option<aggregate::EnumPayload<'a>> {
+        if !self.globals.compact_aggregates {
+            return None;
+        }
+        let plan = aggregate::enum_payload(init, variant)?;
+        let local = plan.local;
+        if self.function.locals[local].drop.is_some()
+            || self.records.contains_key(&local)
+            || self.deferred_records.contains_key(&local)
+            || self.reusable_records.contains_key(&local)
+        {
+            return None;
+        }
+        Some(plan)
+    }
+
+    fn emit_local_enum(&mut self, plan: aggregate::EnumPayload<'_>) -> Option<String> {
+        let depth = self.temporaries.len();
+        let result = self.coalesced_enum(plan.literal, plan.header);
+        self.temporaries.truncate(depth);
+        if result.is_some() {
+            self.release_slot(plan.local);
+        }
+        result
     }
 
     fn store_local_result(&mut self, local: usize, value: &Expression, result: &str) {
@@ -3296,12 +3317,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     fn block_value(&mut self, block: &Block, value: &Expression) -> Option<String> {
         self.push_cell_scope(block);
-        self.block_statements(block, false);
-        let result = if self.terminated {
-            None
-        } else {
-            self.expression(value)
-        };
+        let result = self.block_statements(block, Some(value));
         self.pop_cell_scope();
         result
     }

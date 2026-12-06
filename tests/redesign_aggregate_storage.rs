@@ -689,3 +689,140 @@ fn capture_requires_an_ordinary_update_and_a_stable_rhs() {
     );
     assert_native_failure(&overflow, FailureKind::Overflow);
 }
+
+#[test]
+fn enum_payload_in_block_tail_and_return_shares_fields_with_the_caller() {
+    let program = compile(
+        r#"
+        #stdlib::mem;
+        struct Ticket { id: i64, label: str }
+        enum Reply { Quiet, Sent(Ticket) }
+        fn make(id: i64, explicit: bool) -> Reply {
+            ? explicit {
+                $ticket: Ticket = .{ id = id, label = "return" };
+                return Reply::Sent(ticket);
+            }
+            id > 0 ? {
+                $ticket: Ticket = .{ id = id, label = "tail" };
+                Reply::Sent(ticket)
+            }! { Reply::Quiet }
+        }
+        fn observe(reply: Reply, source: i64) {
+            reply => {
+                Reply::Sent(ticket) => {
+                    print(ticket.label);
+                    print(mem::same(ticket.id, source));
+                    &ticket.id += 1i64;
+                },
+                _ => {},
+            };
+        }
+        $id = 2i64;
+        observe(make(id, true), id);
+        observe(make(id, false), id);
+        print(id);
+    "#,
+    );
+    let call = "call ptr @__vita_enum_record_new(";
+    assert_eq!(llvm::emit(&program).matches(call).count(), 2);
+    let expected = "return\ntrue\ntail\ntrue\n4\n";
+    assert_program(&program, expected);
+    let ordinary = llvm::emit_with_lowering_options(
+        &program,
+        llvm::LoweringOptions {
+            native_proofs: false,
+            ..Default::default()
+        },
+    );
+    assert!(!ordinary.contains(call));
+    redesign_support::assert_program_with_ir(&program, expected, 1_000_000, ordinary);
+}
+
+#[test]
+fn early_return_in_record_field_discards_only_the_evaluated_fields() {
+    let program = compile(
+        r#"
+        struct Message { label: str, code: i32 }
+        enum Reply { Quiet, Sent(Message) }
+        fn label() -> str { print(1); str::format("value {}", 2) }
+        fn make(stop: bool) -> Reply {
+            $m: Message = .{ label = label(), code = {
+                ? stop { return Reply::Quiet; }
+                print(2);
+                3
+            } };
+            return Reply::Sent(m);
+        }
+        fn show(r: Reply) {
+            r => { Reply::Sent(m) => m.code, _ => 0 }
+        }
+        print(show(make(true))); print(show(make(false)));
+    "#,
+    );
+    assert!(llvm::emit(&program).contains("call ptr @__vita_enum_record_new("));
+    assert_program(&program, "1\n0\n1\n2\n3\n");
+}
+
+#[test]
+fn returning_an_enum_whose_record_already_escaped_preserves_the_record_identity() {
+    let program = compile(
+        r#"
+        #stdlib::mem;
+        struct Ticket { id: i32 }
+        enum Reply { Quiet, Sent(Ticket) }
+        fn send(ticket: Ticket) -> Reply { return Reply::Sent(ticket); }
+        $ticket: Ticket = .{ id = 3 };
+        $reply = send(ticket);
+        reply => {
+            Reply::Sent(received) => {
+                print(mem::same(received, ticket));
+                &received.id = 8;
+            },
+            _ => {},
+        };
+        print(ticket.id);
+    "#,
+    );
+    assert!(!llvm::emit(&program).contains("call ptr @__vita_enum_record_new("));
+    assert_program(&program, "true\n8\n");
+}
+
+#[test]
+fn return_plan_rejects_a_constructor_without_its_last_use_proof() {
+    use vita::ir::{ExpressionKind as Expr, Statement};
+    let mut program = compile(
+        r#"
+        struct Packet { address: str }
+        enum Delivery { Empty, Out(Packet) }
+        fn send(address: str) -> Delivery {
+            $p: Packet = .{ address = address };
+            return Delivery::Out(p);
+        }
+        $sent = send("local");
+    "#,
+    );
+    let call = "call ptr @__vita_enum_record_new(";
+    assert!(llvm::emit(&program).contains(call));
+    let send = program
+        .functions
+        .iter_mut()
+        .find(|f| f.name == "send")
+        .unwrap();
+    let Some(Statement::Return(result)) = send.body.statements.last_mut() else {
+        panic!("expected explicit return")
+    };
+    let Expr::CellAccess { cell, .. } = &mut result.kind else {
+        panic!("expected enum access")
+    };
+    let Expr::CellRecordNew(fields) = &mut cell.kind else {
+        panic!("expected enum constructor")
+    };
+    let Expr::CellAccess { cell, .. } = &mut fields[1].kind else {
+        panic!("expected payload access")
+    };
+    let Expr::ReleaseCells { locals, .. } = &mut cell.kind else {
+        panic!("expected last use")
+    };
+    locals.clear();
+    assert!(!llvm::emit(&program).contains(call));
+}
