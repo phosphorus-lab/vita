@@ -1,17 +1,17 @@
 //! Verified promotion of nonescaping, unshared redesign scalar bindings.
 //!
 //! Promote only cells created from raw values or acquired from other promoted
-//! bindings. Every read of such a binding must consume a raw value, copy it to
-//! another promoted binding, or release it. Identity and shared mutation remain
-//! observable for cells outside this proof.
+//! bindings. A promoted string must have a fresh cell on each binding, and
+//! its unboxed descriptor keeps the ownership and cleanup of the original
+//! binding. Identity and shared mutation remain observable for other cells.
 use crate::ir::{
-    Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Program, Statement,
-    Type,
+    Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Program, Scalar,
+    Statement, Type,
 };
 use crate::scalar_abi::Target;
 use std::{cell::Cell, fmt};
 
-pub const RULE: &str = "scalar-locals/v2";
+pub const RULE: &str = "scalar-locals/v3";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
@@ -50,7 +50,7 @@ fn propose_for(program: &Program, index: usize) -> Option<Certificate> {
             .iter()
             .enumerate()
             .filter_map(|(index, local)| {
-                (eligible(local) && !function.parameters.contains(&index)).then_some(index)
+                (eligible_local(local) && !function.parameters.contains(&index)).then_some(index)
             })
             .collect(),
     };
@@ -67,8 +67,12 @@ fn propose_for(program: &Program, index: usize) -> Option<Certificate> {
     None
 }
 
-fn eligible(local: &crate::ir::Local) -> bool {
+fn eligible_plain(local: &crate::ir::Local) -> bool {
     local.drop.is_none() && matches!(local.ty, Type::Cell(scalar) if !scalar.managed_bytes())
+}
+
+fn eligible_local(local: &crate::ir::Local) -> bool {
+    eligible_plain(local) || local.drop.is_none() && local.ty == Type::Cell(Scalar::Str)
 }
 
 /// Replay the checked rewrite against the original program. A profile, the
@@ -101,7 +105,8 @@ fn verified_function(program: &Program, certificate: &Certificate) -> Option<Fun
         function.result,
         Type::Unit | Type::Scalar(_) | Type::Cell(_)
     ) || certificate.locals.iter().any(|&local| {
-        function.parameters.contains(&local) || !function.locals.get(local).is_some_and(eligible)
+        function.parameters.contains(&local)
+            || !function.locals.get(local).is_some_and(eligible_local)
     }) {
         return None;
     }
@@ -114,7 +119,7 @@ fn rewrite(function: &Function, locals: &[usize]) -> Result<Function, Rejected> 
 
 /// An unchanged body under promotion contains no observable use of the cell.
 pub(crate) fn unused_cell(function: &Function, local: usize) -> bool {
-    function.locals.get(local).is_some_and(eligible)
+    function.locals.get(local).is_some_and(eligible_plain)
         && rewrite(function, &[local]).is_ok_and(|rewritten| rewritten.body == function.body)
 }
 
@@ -133,7 +138,7 @@ pub(crate) fn abi_candidate(function: &Function, variant: usize) -> Option<Targe
         .parameters
         .iter()
         .skip(usize::from(erased_receiver))
-        .map(|&id| function.locals.get(id).is_some_and(eligible))
+        .map(|&id| function.locals.get(id).is_some_and(eligible_plain))
         .collect();
     (scalar_result || scalar_parameters.iter().any(|&scalar| scalar)).then_some(Target {
         variant,
@@ -172,7 +177,7 @@ pub(crate) fn rewrite_abi(
                 .iter()
                 .position(|&param| param == id)
                 .is_none_or(|ordinal| target.scalar_parameters[ordinal]);
-            (eligible(local) && by_value).then_some(id)
+            (eligible_plain(local) && by_value).then_some(id)
         })
         .collect();
     while target.scalar_result || target.scalar_parameters.iter().any(|&scalar| scalar) {
@@ -214,16 +219,20 @@ fn rewrite_body(
     erased_receiver: Option<usize>,
 ) -> Result<(Function, bool), Rejected> {
     let mut result = function.clone();
-    let mut promoted = vec![false; result.locals.len()];
+    let mut promoted = vec![Promotion::None; result.locals.len()];
     for &local in locals {
         let Type::Cell(scalar) = result.locals[local].ty else {
             unreachable!("validated promoted local type");
         };
         result.locals[local].ty = Type::Scalar(scalar);
-        promoted[local] = true;
+        promoted[local] = if scalar == Scalar::Str {
+            Promotion::Text
+        } else {
+            Promotion::Plain
+        };
     }
     if let Some(receiver) = erased_receiver {
-        promoted[receiver] = true;
+        promoted[receiver] = Promotion::Plain;
         result.parameters.remove(0);
         result.receiver = false;
     }
@@ -247,8 +256,15 @@ enum Rejected {
     Borrowed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Promotion {
+    None,
+    Plain,
+    Text,
+}
+
 struct Rewriter<'a> {
-    promoted: Vec<bool>,
+    promoted: Vec<Promotion>,
     raw_calls: &'a [Option<Target>],
     raw_result: bool,
     fresh_result: &'a Cell<bool>,
@@ -256,7 +272,11 @@ struct Rewriter<'a> {
 
 impl Rewriter<'_> {
     fn is_promoted(&self, local: usize) -> bool {
-        self.promoted[local]
+        self.promoted[local] != Promotion::None
+    }
+
+    fn needs_release(&self, local: usize) -> bool {
+        self.promoted[local] != Promotion::Plain
     }
 
     fn require_unpromoted(&self, local: usize) -> Result<(), Rejected> {
@@ -271,7 +291,7 @@ impl Rewriter<'_> {
         block.statements.reserve(original.len());
         for mut statement in original {
             match &mut statement {
-                Statement::ReleaseCell(local) if self.is_promoted(*local) => continue,
+                Statement::ReleaseCell(local) if !self.needs_release(*local) => continue,
                 Statement::ReleaseCell(_) => {}
                 Statement::Drop(local) => self.require_unpromoted(*local)?,
                 Statement::Initialize { local, value } | Statement::Assign { local, value } => {
@@ -289,7 +309,7 @@ impl Rewriter<'_> {
                     value,
                     shared,
                 } => {
-                    if *shared {
+                    if *shared || self.promoted[*local] == Promotion::Text {
                         self.require_unpromoted(*local)?;
                     }
                     self.expression(value)?;
@@ -403,7 +423,7 @@ impl Rewriter<'_> {
             return Err(Rejected::Borrowed);
         };
         match &mut expression.kind {
-            ExpressionKind::Local(local) if self.is_promoted(*local) => {}
+            ExpressionKind::Local(local) if self.promoted[*local] == Promotion::Plain => {}
             ExpressionKind::Call {
                 function,
                 arguments,
@@ -442,7 +462,7 @@ impl Rewriter<'_> {
             }
             ExpressionKind::ReleaseCells { value, locals } => {
                 self.value_cell(value)?;
-                locals.retain(|&local| !self.is_promoted(local));
+                locals.retain(|&local| self.needs_release(local));
                 if locals.is_empty() {
                     *expression = (**value).clone();
                     return Ok(());
@@ -496,15 +516,42 @@ impl Rewriter<'_> {
         &self,
         block: &Block,
         value: &mut Expression,
-        scalar: crate::ir::Scalar,
+        scalar: Scalar,
     ) -> Result<(), Rejected> {
-        if self.raw_result && block.returns {
+        if (self.raw_result || scalar == Scalar::Str) && block.returns {
             value.ty = Type::Scalar(scalar);
             value.kind = ExpressionKind::Unit;
             Ok(())
         } else {
             self.value_cell(value)
         }
+    }
+
+    /// Keep a string descriptor owned while its consumer evaluates. The
+    /// original cell read snapshots the contents before later operands run.
+    fn text_read(&self, expression: &mut Expression) -> Result<(), Rejected> {
+        match &mut expression.kind {
+            ExpressionKind::Local(local) if self.promoted[*local] == Promotion::Text => {}
+            ExpressionKind::CellAccess {
+                cell,
+                shared: false,
+            } => {
+                self.text_read(cell)?;
+                *expression = (**cell).clone();
+                return Ok(());
+            }
+            ExpressionKind::ReleaseCells { value, locals } => {
+                self.text_read(value)?;
+                locals.retain(|&local| self.needs_release(local));
+                if locals.is_empty() {
+                    *expression = (**value).clone();
+                    return Ok(());
+                }
+            }
+            _ => return Err(Rejected::Borrowed),
+        }
+        expression.ty = Type::Scalar(Scalar::Str);
+        Ok(())
     }
 
     fn expression(&self, expression: &mut Expression) -> Result<(), Rejected> {
@@ -518,10 +565,15 @@ impl Rewriter<'_> {
             | IncrementProven(local) => self.require_unpromoted(*local)?,
             CellRead(cell) => {
                 if let Type::Scalar(scalar) = expression.ty
-                    && !scalar.managed_bytes()
+                    && (scalar == Scalar::Str || !scalar.managed_bytes())
                 {
                     let mut raw = (**cell).clone();
-                    if self.value_cell(&mut raw).is_ok() {
+                    let changed = if scalar == Scalar::Str {
+                        self.text_read(&mut raw).is_ok()
+                    } else {
+                        self.value_cell(&mut raw).is_ok()
+                    };
+                    if changed {
                         *expression = raw;
                         return Ok(());
                     }
@@ -530,7 +582,7 @@ impl Rewriter<'_> {
             }
             ReleaseCells { value, locals } => {
                 self.expression(value)?;
-                locals.retain(|&local| !self.is_promoted(local));
+                locals.retain(|&local| self.needs_release(local));
                 if locals.is_empty() {
                     *expression = (**value).clone();
                 }

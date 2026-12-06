@@ -50,7 +50,6 @@ fn forged_certificates_cannot_elide_shared_or_escaping_storage() {
     for source in [
         "fn echo(x: i32) { x } $a = 5; echo(a)",
         "$a = [1, 2]; a[0]",
-        "$a = \"text\"; a",
         "fn bump(x: i32) { x += 1; } $a = 5; bump(&a); a",
     ] {
         let program = redesign::check(source).unwrap();
