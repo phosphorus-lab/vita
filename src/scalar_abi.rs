@@ -6,6 +6,7 @@
 //! for a fresh cell when every original return is known to allocate one.
 mod calls;
 pub(crate) mod components;
+mod recurrence;
 
 use crate::ir::{ExpressionKind, Function, Program};
 use std::fmt;
@@ -204,11 +205,9 @@ fn replay(
         } else {
             sources[id - program.functions.len()]
         };
-        calls::rewrite(
-            function,
-            &for_caller(targets, units, source),
-            &fresh_results,
-        );
+        let available = for_caller(targets, units, source);
+        calls::rewrite(function, &available, &fresh_results);
+        recurrence::rewrite(function, &available, &fresh_results);
     }
     let graph = call_graph(
         &mut optimized.functions[program.functions.len()..],

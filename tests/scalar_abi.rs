@@ -529,7 +529,7 @@ fn mapped_fold_feeds_packed_elements_directly_to_scalar_closures() {
         "#,
     );
     let (optimized, proofs) = scalar_abi::optimize(&original);
-    let (optimized, locals) = vita::scalar_locals::optimize(&optimized);
+    assert!(scalar_abi::verify(&original, &optimized, &proofs).is_ok());
     assert_eq!(
         proofs.iter().filter(|proof| proof.erased_receiver).count(),
         2
@@ -539,11 +539,87 @@ fn mapped_fold_feeds_packed_elements_directly_to_scalar_closures() {
         .iter()
         .position(|function| function.name.ends_with("Map:fold"))
         .unwrap();
+    let accumulator = optimized.functions[fold]
+        .locals
+        .iter()
+        .position(|local| local.name == "#scalar recurrence value")
+        .expect("fresh recurrence is carried by value");
+    let mut forged = optimized.clone();
+    forged.functions[fold].locals[accumulator].ty = Type::Unit;
+    assert!(scalar_abi::verify(&original, &forged, &proofs).is_err());
+    let (optimized, locals) = vita::scalar_locals::optimize(&optimized);
     assert!(locals.iter().any(|proof| proof.function == fold));
     let native = llvm::emit(&optimized);
     assert!(native_function(&native, fold).contains("call i32 @__vita_array_read_i32("));
     assert_program(&original, "936\ntrue\n");
     assert_program(&optimized, "936\ntrue\n");
+}
+
+#[test]
+fn mapped_recurrence_reads_initial_after_transform_and_preserves_aliasing_returns() {
+    let original = checked(
+        r#"
+        #stdlib::{iter, mem};
+        $initial: i32 = 19;
+        $transform = |item: i32| {
+            &initial += 1;
+            print(initial);
+            item
+        };
+        $mapped = iter::map([3, 3], transform);
+        print(mapped.fold(initial, |acc: i32, item: i32| {
+            print(acc);
+            acc + item
+        }));
+        print(mem::same(initial, mapped.fold(initial, |acc: i32, item: i32| acc)));
+        "#,
+    );
+    let (optimized, proofs) = scalar_abi::optimize(&original);
+    assert!(scalar_abi::verify(&original, &optimized, &proofs).is_ok());
+    let folds: Vec<_> = optimized
+        .functions
+        .iter()
+        .filter(|function| function.name.ends_with("Map:fold"))
+        .collect();
+    assert_eq!(folds.len(), 2);
+    assert_eq!(
+        folds
+            .iter()
+            .filter(|fold| fold
+                .locals
+                .iter()
+                .any(|slot| slot.name == "#scalar recurrence value"))
+            .count(),
+        1
+    );
+    let expected = "20\n20\n21\n23\n26\n22\n23\ntrue\n";
+    assert_program(&original, expected);
+    assert_program(&optimized, expected);
+}
+
+#[test]
+fn mapped_recurrence_preserves_effects_and_span_on_later_iteration_failure() {
+    let original = checked(
+        r#"
+        #stdlib::iter;
+        $mapped = iter::map([3, 3, 3], |item: i32| {
+            print(item);
+            item + 0
+        });
+        print(mapped.fold(2147483640, |acc: i32, item: i32| {
+            print(acc);
+            acc + item
+        }));
+        "#,
+    );
+    let (optimized, proofs) = scalar_abi::optimize(&original);
+    assert!(scalar_abi::verify(&original, &optimized, &proofs).is_ok());
+    let (original_error, original_output) = interpreter::execute(&original, 10000);
+    let (optimized_error, optimized_output) = interpreter::execute(&optimized, 10000);
+    assert_eq!(original_error.unwrap_err(), optimized_error.unwrap_err());
+    assert_eq!(original_output, optimized_output);
+    assert_native_failure(&original, FailureKind::Overflow);
+    assert_native_failure(&optimized, FailureKind::Overflow);
 }
 
 #[test]

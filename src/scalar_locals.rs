@@ -112,6 +112,12 @@ fn rewrite(function: &Function, locals: &[usize]) -> Result<Function, Rejected> 
     rewrite_body(function, locals, &[], false, None).map(|(function, _)| function)
 }
 
+/// An unchanged body under promotion contains no observable use of the cell.
+pub(crate) fn unused_cell(function: &Function, local: usize) -> bool {
+    function.locals.get(local).is_some_and(eligible)
+        && rewrite(function, &[local]).is_ok_and(|rewritten| rewritten.body == function.body)
+}
+
 /// Reuse the nonescaping-local proof under an ABI that supplies ungranted
 /// values for each parameter and consumes the result by value.
 pub(crate) fn abi_candidate(function: &Function, variant: usize) -> Option<Target> {
