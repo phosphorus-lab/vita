@@ -1,0 +1,746 @@
+{
+  "list": {
+    "1": {
+      "allocation_sites": {
+        "__vita_cell_update+0x71": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "__vita_scalar_result+0x25": {
+          "calls": 2,
+          "requested_bytes": 128
+        },
+        "__vita_scalar_result+0x51": {
+          "calls": 2,
+          "requested_bytes": 48
+        },
+        "__vita_scalar_result+0x7a": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0xc9": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "main+0x161": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x1b8": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x25": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x318": {
+          "calls": 1,
+          "requested_bytes": 19
+        },
+        "main+0x4b8": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x53e": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x79c": {
+          "calls": 1,
+          "requested_bytes": 72
+        },
+        "main+0x85b": {
+          "calls": 1,
+          "requested_bytes": 184
+        },
+        "main+0x9a0": {
+          "calls": 1,
+          "requested_bytes": 32
+        }
+      },
+      "cell_update_callers": {
+        "main+0x928": {
+          "calls": 1,
+          "requested_bytes": 32
+        }
+      },
+      "checksum": "1",
+      "free_sites": {
+        "__vita_node_release+0xe5": 3,
+        "__vita_project_owned_field+0x98": 2,
+        "__vita_project_owned_field+0xb7": 2,
+        "__vita_rt_memory_cell_release+0x4f": 1,
+        "main+0x1a3": 1,
+        "main+0x302": 1,
+        "main+0x30e": 1,
+        "main+0x528": 1,
+        "main+0x5b7": 1,
+        "main+0x61d": 1,
+        "main+0x94a": 1,
+        "main+0xca8": 2,
+        "main+0xd22": 1
+      },
+      "malloc_calls": 18,
+      "nonnull_frees": 18,
+      "requested_bytes": 757
+    },
+    "2": {
+      "allocation_sites": {
+        "__vita_cell_update+0x71": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0x25": {
+          "calls": 2,
+          "requested_bytes": 128
+        },
+        "__vita_scalar_result+0x51": {
+          "calls": 2,
+          "requested_bytes": 48
+        },
+        "__vita_scalar_result+0x7a": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0xc9": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "main+0x161": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x1b8": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x25": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x318": {
+          "calls": 1,
+          "requested_bytes": 19
+        },
+        "main+0x4b8": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x53e": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x79c": {
+          "calls": 1,
+          "requested_bytes": 72
+        },
+        "main+0x85b": {
+          "calls": 2,
+          "requested_bytes": 368
+        },
+        "main+0x9a0": {
+          "calls": 1,
+          "requested_bytes": 32
+        }
+      },
+      "cell_update_callers": {
+        "main+0x928": {
+          "calls": 2,
+          "requested_bytes": 64
+        }
+      },
+      "checksum": "5",
+      "free_sites": {
+        "__vita_node_release+0xe5": 4,
+        "__vita_project_owned_field+0x98": 2,
+        "__vita_project_owned_field+0xb7": 2,
+        "__vita_rt_memory_cell_release+0x4f": 1,
+        "main+0x1a3": 1,
+        "main+0x302": 1,
+        "main+0x30e": 1,
+        "main+0x528": 1,
+        "main+0x5b7": 1,
+        "main+0x61d": 1,
+        "main+0x94a": 1,
+        "main+0xca8": 3,
+        "main+0xd22": 1
+      },
+      "malloc_calls": 20,
+      "nonnull_frees": 20,
+      "requested_bytes": 973
+    },
+    "10000": {
+      "allocation_sites": {
+        "__vita_cell_update+0x71": {
+          "calls": 10000,
+          "requested_bytes": 320000
+        },
+        "__vita_scalar_result+0x25": {
+          "calls": 2,
+          "requested_bytes": 128
+        },
+        "__vita_scalar_result+0x51": {
+          "calls": 2,
+          "requested_bytes": 48
+        },
+        "__vita_scalar_result+0x7a": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0xc9": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "main+0x161": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x1b8": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x25": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x318": {
+          "calls": 1,
+          "requested_bytes": 19
+        },
+        "main+0x4b8": {
+          "calls": 1,
+          "requested_bytes": 13
+        },
+        "main+0x53e": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x79c": {
+          "calls": 1,
+          "requested_bytes": 72
+        },
+        "main+0x85b": {
+          "calls": 10000,
+          "requested_bytes": 1840000
+        },
+        "main+0x9a0": {
+          "calls": 1,
+          "requested_bytes": 32
+        }
+      },
+      "cell_update_callers": {
+        "main+0x928": {
+          "calls": 10000,
+          "requested_bytes": 320000
+        }
+      },
+      "checksum": "333383335000",
+      "free_sites": {
+        "__vita_node_release+0xe5": 10002,
+        "__vita_project_owned_field+0x98": 2,
+        "__vita_project_owned_field+0xb7": 2,
+        "__vita_rt_memory_cell_release+0x4f": 1,
+        "main+0x1a3": 1,
+        "main+0x302": 1,
+        "main+0x30e": 1,
+        "main+0x528": 1,
+        "main+0x5b7": 1,
+        "main+0x61d": 1,
+        "main+0x94a": 1,
+        "main+0xca8": 10001,
+        "main+0xd22": 1
+      },
+      "malloc_calls": 20016,
+      "nonnull_frees": 20016,
+      "requested_bytes": 2160545
+    },
+    "1000000": {
+      "allocation_sites": {
+        "__vita_cell_update+0x71": {
+          "calls": 1000000,
+          "requested_bytes": 32000000
+        },
+        "__vita_scalar_result+0x25": {
+          "calls": 2,
+          "requested_bytes": 128
+        },
+        "__vita_scalar_result+0x51": {
+          "calls": 2,
+          "requested_bytes": 48
+        },
+        "__vita_scalar_result+0x7a": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0xc9": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "main+0x161": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x1b8": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x25": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x318": {
+          "calls": 1,
+          "requested_bytes": 19
+        },
+        "main+0x4b8": {
+          "calls": 1,
+          "requested_bytes": 15
+        },
+        "main+0x53e": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x79c": {
+          "calls": 1,
+          "requested_bytes": 72
+        },
+        "main+0x85b": {
+          "calls": 1000000,
+          "requested_bytes": 184000000
+        },
+        "main+0x9a0": {
+          "calls": 1,
+          "requested_bytes": 32
+        }
+      },
+      "cell_update_callers": {
+        "main+0x928": {
+          "calls": 1000000,
+          "requested_bytes": 32000000
+        }
+      },
+      "checksum": "333333833333500000",
+      "free_sites": {
+        "__vita_node_release+0xe5": 1000002,
+        "__vita_project_owned_field+0x98": 2,
+        "__vita_project_owned_field+0xb7": 2,
+        "__vita_rt_memory_cell_release+0x4f": 1,
+        "main+0x1a3": 1,
+        "main+0x302": 1,
+        "main+0x30e": 1,
+        "main+0x528": 1,
+        "main+0x5b7": 1,
+        "main+0x61d": 1,
+        "main+0x94a": 1,
+        "main+0xca8": 1000001,
+        "main+0xd22": 1
+      },
+      "malloc_calls": 2000016,
+      "nonnull_frees": 2000016,
+      "requested_bytes": 216000547
+    }
+  },
+  "tree": {
+    "0": {
+      "allocation_sites": {
+        "__vita_function_22+0x1e5": {
+          "calls": 2,
+          "requested_bytes": 144
+        },
+        "__vita_scalar_result+0x25": {
+          "calls": 2,
+          "requested_bytes": 128
+        },
+        "__vita_scalar_result+0x51": {
+          "calls": 2,
+          "requested_bytes": 48
+        },
+        "__vita_scalar_result+0x7a": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0xc9": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "main+0x161": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x1b3": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x22": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x3b7": {
+          "calls": 1,
+          "requested_bytes": 19
+        },
+        "main+0x558": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x5ca": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x8ba": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x94a": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x9dc": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0xa4e": {
+          "calls": 1,
+          "requested_bytes": 104
+        },
+        "main+0xabc": {
+          "calls": 1,
+          "requested_bytes": 88
+        }
+      },
+      "checksum": "1",
+      "free_sites": {
+        "__vita_cell_release+0x4f": 1,
+        "__vita_function_23+0x1a8": 4,
+        "__vita_node_release+0xc5": 3,
+        "__vita_project_owned_field+0x98": 2,
+        "__vita_project_owned_field+0xb7": 2,
+        "main+0x19e": 1,
+        "main+0x3a1": 1,
+        "main+0x3ad": 1,
+        "main+0x5b5": 1,
+        "main+0x63c": 1,
+        "main+0x6ae": 1,
+        "main+0x9ad": 1,
+        "main+0xa44": 1,
+        "main+0xb7b": 1
+      },
+      "malloc_calls": 21,
+      "nonnull_frees": 21,
+      "requested_bytes": 869
+    },
+    "1": {
+      "allocation_sites": {
+        "__vita_function_22+0x13a": {
+          "calls": 2,
+          "requested_bytes": 208
+        },
+        "__vita_function_22+0x192": {
+          "calls": 2,
+          "requested_bytes": 176
+        },
+        "__vita_function_22+0x1e5": {
+          "calls": 4,
+          "requested_bytes": 288
+        },
+        "__vita_function_22+0x4c": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_function_22+0xca": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0x25": {
+          "calls": 2,
+          "requested_bytes": 128
+        },
+        "__vita_scalar_result+0x51": {
+          "calls": 2,
+          "requested_bytes": 48
+        },
+        "__vita_scalar_result+0x7a": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0xc9": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "main+0x161": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x1b3": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x22": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x3b7": {
+          "calls": 1,
+          "requested_bytes": 19
+        },
+        "main+0x558": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x5ca": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x8ba": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x94a": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x9dc": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0xa4e": {
+          "calls": 1,
+          "requested_bytes": 104
+        },
+        "main+0xabc": {
+          "calls": 1,
+          "requested_bytes": 88
+        }
+      },
+      "checksum": "6",
+      "free_sites": {
+        "__vita_cell_release+0x4f": 1,
+        "__vita_function_22+0x130": 2,
+        "__vita_function_22+0xaf": 2,
+        "__vita_function_23+0x1a8": 10,
+        "__vita_node_release+0xc5": 5,
+        "__vita_project_owned_field+0x98": 2,
+        "__vita_project_owned_field+0xb7": 2,
+        "main+0x19e": 1,
+        "main+0x3a1": 1,
+        "main+0x3ad": 1,
+        "main+0x5b5": 1,
+        "main+0x63c": 1,
+        "main+0x6ae": 1,
+        "main+0xb7b": 1
+      },
+      "malloc_calls": 31,
+      "nonnull_frees": 31,
+      "requested_bytes": 1525
+    },
+    "6": {
+      "allocation_sites": {
+        "__vita_function_22+0x13a": {
+          "calls": 126,
+          "requested_bytes": 13104
+        },
+        "__vita_function_22+0x192": {
+          "calls": 126,
+          "requested_bytes": 11088
+        },
+        "__vita_function_22+0x1e5": {
+          "calls": 128,
+          "requested_bytes": 9216
+        },
+        "__vita_function_22+0x4c": {
+          "calls": 126,
+          "requested_bytes": 4032
+        },
+        "__vita_function_22+0xca": {
+          "calls": 126,
+          "requested_bytes": 4032
+        },
+        "__vita_scalar_result+0x25": {
+          "calls": 2,
+          "requested_bytes": 128
+        },
+        "__vita_scalar_result+0x51": {
+          "calls": 2,
+          "requested_bytes": 48
+        },
+        "__vita_scalar_result+0x7a": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0xc9": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "main+0x161": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x1b3": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x22": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x3b7": {
+          "calls": 1,
+          "requested_bytes": 19
+        },
+        "main+0x558": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x5ca": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x8ba": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x94a": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x9dc": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0xa4e": {
+          "calls": 1,
+          "requested_bytes": 104
+        },
+        "main+0xabc": {
+          "calls": 1,
+          "requested_bytes": 88
+        }
+      },
+      "checksum": "8128",
+      "free_sites": {
+        "__vita_cell_release+0x4f": 1,
+        "__vita_function_22+0x130": 64,
+        "__vita_function_22+0xaf": 64,
+        "__vita_function_23+0x1a8": 382,
+        "__vita_node_release+0xc5": 129,
+        "__vita_project_owned_field+0x98": 2,
+        "__vita_project_owned_field+0xb7": 2,
+        "main+0x19e": 1,
+        "main+0x3a1": 1,
+        "main+0x3ad": 1,
+        "main+0x5b5": 1,
+        "main+0x63c": 1,
+        "main+0x6ae": 1,
+        "main+0xb7b": 1
+      },
+      "malloc_calls": 651,
+      "nonnull_frees": 651,
+      "requested_bytes": 42197
+    },
+    "19": {
+      "allocation_sites": {
+        "__vita_function_22+0x13a": {
+          "calls": 1048574,
+          "requested_bytes": 109051696
+        },
+        "__vita_function_22+0x192": {
+          "calls": 1048574,
+          "requested_bytes": 92274512
+        },
+        "__vita_function_22+0x1e5": {
+          "calls": 1048576,
+          "requested_bytes": 75497472
+        },
+        "__vita_function_22+0x4c": {
+          "calls": 1048574,
+          "requested_bytes": 33554368
+        },
+        "__vita_function_22+0xca": {
+          "calls": 1048574,
+          "requested_bytes": 33554368
+        },
+        "__vita_scalar_result+0x25": {
+          "calls": 2,
+          "requested_bytes": 128
+        },
+        "__vita_scalar_result+0x51": {
+          "calls": 2,
+          "requested_bytes": 48
+        },
+        "__vita_scalar_result+0x7a": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "__vita_scalar_result+0xc9": {
+          "calls": 2,
+          "requested_bytes": 64
+        },
+        "main+0x161": {
+          "calls": 1,
+          "requested_bytes": 9
+        },
+        "main+0x1b3": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x22": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x3b7": {
+          "calls": 1,
+          "requested_bytes": 19
+        },
+        "main+0x558": {
+          "calls": 1,
+          "requested_bytes": 10
+        },
+        "main+0x5ca": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x8ba": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x94a": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0x9dc": {
+          "calls": 1,
+          "requested_bytes": 32
+        },
+        "main+0xa4e": {
+          "calls": 1,
+          "requested_bytes": 104
+        },
+        "main+0xabc": {
+          "calls": 1,
+          "requested_bytes": 88
+        }
+      },
+      "checksum": "549755289600",
+      "free_sites": {
+        "__vita_cell_release+0x4f": 1,
+        "__vita_function_22+0x130": 524288,
+        "__vita_function_22+0xaf": 524288,
+        "__vita_function_23+0x1a8": 3145726,
+        "__vita_node_release+0xc5": 1048577,
+        "__vita_project_owned_field+0x98": 2,
+        "__vita_project_owned_field+0xb7": 2,
+        "main+0x19e": 1,
+        "main+0x3a1": 1,
+        "main+0x3ad": 1,
+        "main+0x5b5": 1,
+        "main+0x63c": 1,
+        "main+0x6ae": 1,
+        "main+0xb7b": 1
+      },
+      "malloc_calls": 5242891,
+      "nonnull_frees": 5242891,
+      "requested_bytes": 343933142
+    }
+  }
+}
