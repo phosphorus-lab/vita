@@ -34,6 +34,10 @@ pub fn assert_program(program: &vita::Program, expected: &str) {
 }
 
 pub fn assert_program_with_fuel(program: &vita::Program, expected: &str, fuel: u64) {
+    assert_program_with_ir(program, expected, fuel, vita::llvm::emit(program));
+}
+
+pub fn assert_program_with_ir(program: &vita::Program, expected: &str, fuel: u64, ir: String) {
     let (value, mut printed) = interpreter::execute(program, fuel);
     match value.unwrap() {
         Value::Unit => (),
@@ -42,7 +46,7 @@ pub fn assert_program_with_fuel(program: &vita::Program, expected: &str, fuel: u
     assert_eq!(printed, expected);
     let scratch = Scratch::new();
     let ll = scratch.0.join("test.ll");
-    std::fs::write(&ll, vita::llvm::emit(program)).unwrap();
+    std::fs::write(&ll, ir).unwrap();
     assert!(
         Command::new("opt")
             .args(["-passes=verify", "-disable-output"])

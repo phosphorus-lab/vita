@@ -674,6 +674,51 @@ entry:
   ret i1 %repeat
 }
 
+; A run of compound stores reads the backing cache by absolute page, while
+; reading its own detached entries from the writable table.
+define internal ptr @__vita_repeat_cached_entries(ptr %backing, i64 %offset) {
+entry:
+  %cache.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 2
+  %cache = load ptr, ptr %cache.slot
+  %empty = icmp eq ptr %cache, null
+  br i1 %empty, label %missing, label %locate
+locate:
+  %page = lshr i64 %offset, 5
+  %slot = call ptr @__vita_repeat_page_slot(ptr %cache, i64 %page)
+  %absent = icmp eq ptr %slot, null
+  br i1 %absent, label %missing, label %found
+found:
+  %entries = load ptr, ptr %slot
+  ret ptr %entries
+missing:
+  ret ptr null
+}
+
+define internal i64 @__vita_repeat_read_scalar(ptr %table, ptr %cached, i64 %lane, i64 %default) alwaysinline {
+entry:
+  %mask = load i64, ptr %table
+  %bit = shl i64 1, %lane
+  %selected = and i64 %mask, %bit
+  %present = icmp ne i64 %selected, 0
+  br i1 %present, label %override, label %cache
+override:
+  %slot = call ptr @__vita_packed_table_slot(ptr %table, i64 %lane)
+  %overridden = call i64 @__vita_packed_read_i64_slot(ptr %slot)
+  ret i64 %overridden
+cache:
+  %empty = icmp eq ptr %cached, null
+  br i1 %empty, label %base, label %lookup
+lookup:
+  %cell = call ptr @__vita_packed_find(ptr %cached, i64 %lane)
+  %missing = icmp eq ptr %cell, null
+  br i1 %missing, label %base, label %materialized
+materialized:
+  %shared = call i64 @__vita_read_i64_slot(ptr %cell)
+  ret i64 %shared
+base:
+  ret i64 %default
+}
+
 define internal ptr @__vita_packed_lookup(ptr %backing, ptr %entries, i64 %offset) {
 entry:
   %empty = icmp eq ptr %entries, null

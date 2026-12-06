@@ -2159,13 +2159,17 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 emitter.release_reference(&pointer, &layout);
             },
             |emitter| {
-                let updated = emitter.value(format!(
-                    "call ptr @__vita_map_write_scalar(ptr {pointer}, i64 {index}, i128 {data})"
-                ));
+                let updated = emitter.write_map_scalar(&pointer, index, &data);
                 emitter.store_cell(local, &updated);
             },
         );
         Some(())
+    }
+
+    fn write_map_scalar(&mut self, map: &str, index: &str, data: &str) -> String {
+        self.value(format!(
+            "call ptr @__vita_map_write_scalar(ptr {map}, i64 {index}, i128 {data})"
+        ))
     }
 
     fn update_path<'a>(
@@ -2268,6 +2272,25 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     emitter.release_reference(selected, &Type::Cell(scalar));
                 }
                 emitter.release_path_parent(&projected);
+                if compound.is_some()
+                    && field.is_none()
+                    && emitter.globals.extended_packed
+                    && emitter.packed_read_width(scalar).is_some()
+                    && projected.snapshots.is_empty()
+                {
+                    // The old value was read before evaluating the RHS. Only
+                    // an ordinary write can replace the selected cell with bits.
+                    let (at, parents) = projected.offsets.split_last().unwrap();
+                    let updated = if parents.is_empty() {
+                        emitter.write_map_scalar(&pointer, at, &data)
+                    } else {
+                        emitter.detach_path(&pointer, parents, &mut |emitter, parent| {
+                            emitter.write_map_scalar(parent, at, &data)
+                        })
+                    };
+                    emitter.store_cell(local, &updated);
+                    return;
+                }
                 let updated =
                     emitter.detach_projected_path(&pointer, &projected, &mut |emitter, child| {
                         if emitter.packed_read_width(scalar).is_some() {

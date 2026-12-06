@@ -409,11 +409,12 @@ fn scalar_writes_cross_units_with_the_legacy_layout() {
             $a: i32[65] = [5; 65];
             $alias = a;
             a[32] = 9;
+            a[31] += 2;
             a
         }
         fn inspect(a: i32[]) {
             &a[32] += 1;
-            print(a[32]); print(a[33]);
+            print(a[31]); print(a[32]); print(a[33]);
         }
         fn main() {
             $a = make();
@@ -442,7 +443,17 @@ fn scalar_writes_cross_units_with_the_legacy_layout() {
         .iter()
         .map(|function| function.name.clone())
         .collect::<Vec<_>>();
-    let units = llvm::emit_units(&program, &owners, &keys);
+    let mut units = llvm::emit_units(&program, &owners, &keys);
+    let legacy = llvm::emit_units_with_lowering_options(
+        &program,
+        &owners,
+        &keys,
+        llvm::LoweringOptions {
+            native_proofs: false,
+            ..llvm::LoweringOptions::default()
+        },
+    );
+    units.insert("provider".to_owned(), legacy["provider"].clone());
     let scratch = Scratch::new();
     let mut paths = Vec::new();
     for (name, unit) in units {
@@ -468,6 +479,131 @@ fn scalar_writes_cross_units_with_the_legacy_layout() {
         );
         let run = Command::new(&binary).output().unwrap();
         assert!(run.status.success());
-        assert_eq!(run.stdout, b"10\n7\n10\n5\n");
+        assert_eq!(run.stdout, b"7\n10\n7\n10\n5\n");
     }
+}
+
+#[test]
+fn ordinary_compound_updates_use_packed_slots_and_preserve_saved_cells() {
+    let program = redesign::check(
+        r#"
+        fn make(n: usize) -> i64[] { [5; n] }
+        fn update(a: i64[], index: usize, delta: i64) {
+            a[index] += delta;
+            print(a[index]);
+        }
+        $a = make(131);
+        $old = a[40];
+        $alias = a;
+        a[40] += 2i64;
+        a[65] *= 3i64;
+        print(a[40]); print(a[65]); print(old); print(alias[40]);
+        $view = a[39..99];
+        $saved = view[1];
+        &view[1] += 2i64;
+        update(&view, 1, 1i64);
+        update(view, 1, 3i64);
+        print(a[40]); print(saved); print(view[1]);
+        "#,
+    )
+    .unwrap();
+    assert!(
+        llvm::emit(&program).contains("call ptr @__vita_map_write_scalar"),
+        "ordinary compound update should store a detached packed payload"
+    );
+    assert_program(&program, "7\n15\n5\n5\n10\n13\n10\n10\n10\n");
+}
+
+#[test]
+fn compound_leaf_scan_preserves_page_and_slice_boundaries() {
+    let program = redesign::check(
+        r#"
+        fn make(n: usize) -> i32[] { [5; n] }
+        $source = make(135);
+        $result = source[29..130];
+        $held = result[3];
+        &held = 9;
+        result[35] = 12;
+        $i: usize = 0;
+        * i < 100 { result[i] += 3; i += 1; }
+        print(result[0]); print(result[3]); print(result[35]); print(result[99]); print(result[100]);
+        print(source[29]); print(source[32]); print(source[64]); print(held);
+        "#,
+    )
+    .unwrap();
+    let (optimized, _) = vita::scalar_locals::optimize(&program);
+    let ir = llvm::emit(&optimized);
+    assert!(ir.contains("; array leaf write scan/v1"));
+    assert!(ir.contains("call i64 @__vita_repeat_read_scalar"));
+    const EXPECTED: &str = "8\n12\n15\n8\n5\n5\n9\n5\n9\n";
+    assert_program(&optimized, EXPECTED);
+
+    let ir = llvm::emit_with_lowering_options(
+        &program,
+        llvm::LoweringOptions {
+            native_proofs: false,
+            ..llvm::LoweringOptions::default()
+        },
+    );
+    assert!(!ir.contains("; array leaf write scan/v1"));
+    redesign_support::assert_program_with_ir(&program, EXPECTED, 1_000_000, ir);
+}
+
+#[test]
+fn compound_rhs_observes_the_old_value_and_selected_identity() {
+    assert_output(
+        r#"
+        fn replace(a: i32[], saved: i32) -> i32 {
+            print(a[31]);
+            &saved = 60;
+            &a = [90; 65];
+            7
+        }
+        $ordinary = [5; 65];
+        $target = ordinary[31];
+        ordinary[31] += replace(ordinary, target);
+        print(ordinary[31]); print(ordinary[32]); print(target);
+        $shared = [5; 65];
+        $target2 = shared[31];
+        &shared[31] += replace(shared, target2);
+        print(shared[31]); print(shared[32]); print(target2);
+        "#,
+        "5\n12\n5\n60\n5\n90\n90\n12\n",
+    );
+}
+
+#[test]
+fn compound_array_checks_match_interpreter_failure_order() {
+    use redesign_support::assert_native_failure;
+    use vita::diagnostic::FailureKind;
+
+    for (index, expected) in [(64, FailureKind::Overflow), (65, FailureKind::Bounds)] {
+        let program = redesign::check(&format!(
+            r#"
+            fn rhs() -> i32 {{ print(11); 1 }}
+            fn update(index: usize) {{
+                $a = [2147483647; 65];
+                print(7);
+                a[index] += rhs();
+            }}
+            update({index});
+            "#
+        ))
+        .unwrap();
+        assert_native_failure(&program, expected);
+    }
+
+    let program = redesign::check(
+        r#"
+        $a = [9; 65];
+        a[23] = 2147483647;
+        $i: usize = 0;
+        print(7);
+        * i < a.len() { a[i] += 1; i += 1; }
+        "#,
+    )
+    .unwrap();
+    let (program, _) = vita::scalar_locals::optimize(&program);
+    assert!(llvm::emit(&program).contains("; array leaf write scan/v1"));
+    assert_native_failure(&program, FailureKind::Overflow);
 }

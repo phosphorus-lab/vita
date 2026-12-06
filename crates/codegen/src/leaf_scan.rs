@@ -1,8 +1,8 @@
 //! Verified scans resolve a read or unique write leaf once per chunk.
 
 use super::{
-    Binary, Block, CellProjection, Emitter, Expression, ExpressionKind as Expr, Scalar, Statement,
-    Type, dense_array::word_local, dense_count::increment,
+    Binary, Block, CellProjection, Emitter, Expression, ExpressionKind as Expr, Scalar, Span,
+    Statement, Type, dense_array::word_local, dense_count::increment,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use vita_core::ir::Local;
@@ -12,7 +12,13 @@ struct Scan {
     index: usize,
     bound: LoopBound,
     arrays: BTreeMap<ArrayPath, Scalar>,
-    write: Option<usize>,
+    write: Option<Write>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Write {
+    local: usize,
+    compound: Option<Binary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -173,14 +179,22 @@ impl Scan {
         let [store] = updates else {
             return None;
         };
-        let (target, at, value) = plain_store(store)?;
+        let Store {
+            local: target,
+            index: at,
+            value,
+            compound,
+            ..
+        } = scan_store(store)?;
+        let scalar = value.ty.scalar()?;
         let info = locals.get(target)?;
         let Type::CellArray(element, _) = &info.ty else {
             return None;
         };
         if word_local(at) != Some(index)
             || info.drop.is_some()
-            || **element != Type::Cell(value.ty.scalar()?)
+            || **element != Type::Cell(scalar)
+            || compound.is_some() && super::packed_width(scalar).is_none()
         {
             return None;
         }
@@ -188,7 +202,10 @@ impl Scan {
             index,
             bound,
             arrays: BTreeMap::new(),
-            write: Some(target),
+            write: Some(Write {
+                local: target,
+                compound,
+            }),
         };
         scan.expression(locals, value)?;
         // No alias reads or reference creation can observe this leaf
@@ -196,8 +213,7 @@ impl Scan {
         if !scan.arrays.is_empty() {
             return None;
         }
-        scan.arrays
-            .insert(ArrayPath::root(target), value.ty.scalar()?);
+        scan.arrays.insert(ArrayPath::root(target), scalar);
         Some(scan)
     }
 
@@ -286,6 +302,58 @@ pub(super) fn plain_store(statement: &Statement) -> Option<(usize, &Expression, 
     }
 }
 
+struct Store<'a> {
+    local: usize,
+    index: &'a Expression,
+    value: &'a Expression,
+    compound: Option<Binary>,
+    span: Span,
+}
+
+fn scan_store(statement: &Statement) -> Option<Store<'_>> {
+    let (local, at, value, operation, span) = match statement {
+        Statement::CellArrayUpdate {
+            local,
+            index,
+            value,
+            compound: Some(operation),
+            shared: false,
+            span,
+        } => (*local, index, value, *operation, *span),
+        Statement::CellPathUpdate {
+            local,
+            path,
+            value,
+            compound: Some(operation),
+            shared: false,
+            span,
+        } => {
+            let [CellProjection::Index(at)] = path.as_slice() else {
+                return None;
+            };
+            (*local, at.as_ref(), value, *operation, *span)
+        }
+        Statement::CellPathRebind { span, .. } => {
+            let (local, at, value) = plain_store(statement)?;
+            return Some(Store {
+                local,
+                index: at,
+                value,
+                compound: None,
+                span: *span,
+            });
+        }
+        _ => return None,
+    };
+    Some(Store {
+        local,
+        index: at,
+        value,
+        compound: Some(operation),
+        span,
+    })
+}
+
 fn local_scalar(locals: &[Local], local: usize) -> Option<Scalar> {
     let info = locals.get(local)?;
     if info.drop.is_some() {
@@ -320,6 +388,8 @@ pub(super) fn emit(
     let locals = &emitter.function.locals;
     let scan = Scan::derive(locals, condition, body)?;
     if !scan.verify(locals, condition, body)
+        || scan.write.is_some_and(|write| write.compound.is_some())
+            && !emitter.globals.extended_packed
         || scan
             .arrays
             .keys()
@@ -386,7 +456,7 @@ fn emit_scan(
     for (path, scalar) in scan.arrays {
         let root = path.root;
         let handle = emitter.value(format!("load {{ptr,i1}}, ptr %slot.{root}"));
-        if scan.write == Some(root) {
+        if scan.write.is_some_and(|write| write.local == root) {
             let granted = emitter.value(format!("extractvalue {{ptr,i1}} {handle}, 1"));
             let ordinary = emitter.fresh_label();
             emitter.conditional(&granted, &checked, &ordinary);
@@ -426,7 +496,7 @@ fn emit_scan(
             .values()
             .all(|(_, scalar)| emitter.packed_read_width(*scalar).is_some());
     for (path, (map, scalar)) in maps {
-        let writing = scan.write == Some(path.root);
+        let writing = scan.write.is_some_and(|write| write.local == path.root);
         let query = if writing {
             "find_unique_leaf"
         } else {
@@ -484,8 +554,8 @@ fn emit_scan(
             },
         );
     }
-    if let Some(target) = scan.write {
-        let leaf = &emitter.scan_leaves[&ArrayPath::root(target)];
+    if let Some(write) = scan.write {
+        let leaf = &emitter.scan_leaves[&ArrayPath::root(write.local)];
         let (node, start) = (leaf.node.clone(), leaf.start.clone());
         let backing = emitter.value(format!("call ptr @__vita_node_right(ptr {node})"));
         let relative = emitter.value(format!("sub i64 {index}, {start}"));
@@ -500,9 +570,15 @@ fn emit_scan(
         let write_page = emitter.fresh_label();
         emitter.conditional(&has_page, &prepare_page, &values);
 
+        let load_leaf = |emitter: &mut Emitter<'_, '_>, index: &str, width| {
+            let relative = emitter.value(format!("sub i64 {index}, {start}"));
+            emitter.value(format!(
+                "call i{width} @__vita_leaf_read_i{width}(ptr {node}, i64 {relative})"
+            ))
+        };
         emitter.label(&prepare_page);
         // The first value can fail before any storage for this page is needed.
-        let (index, data) = emit_store_value(emitter, &statements[0]);
+        let (index, data) = emit_store_value(emitter, &statements[0], load_leaf);
         let offset = emitter.value(format!(
             "call i64 @__vita_packed_offset(ptr {node}, i64 {relative})"
         ));
@@ -516,9 +592,29 @@ fn emit_scan(
         emitter.line(format!(
             "call void @__vita_repeat_write_scalar(ptr {table}, i64 {lane}, i64 {bits})"
         ));
+        let repeat = write.compound.map(|_| {
+            let cache = emitter.value(format!(
+                "call ptr @__vita_repeat_cached_entries(ptr {backing}, i64 {offset})"
+            ));
+            let seed = emitter.value(format!(
+                "call i64 @__vita_packed_value(ptr {backing}, i64 {offset})"
+            ));
+            (cache, seed)
+        });
         next_value(emitter, scan.index, &limit, &write_page, &next_chunk);
         emitter.label(&write_page);
-        let (index, data) = emit_store_value(emitter, &statements[0]);
+        let (index, data) = emit_store_value(emitter, &statements[0], |emitter, index, width| {
+            let (cache, seed) = repeat.as_ref().expect("verified compound page");
+            let lane = emitter.value(format!("sub i64 {index}, {page}"));
+            let data = emitter.value(format!(
+                "call i64 @__vita_repeat_read_scalar(ptr {table}, ptr {cache}, i64 {lane}, i64 {seed})"
+            ));
+            if width == 64 {
+                data
+            } else {
+                emitter.value(format!("trunc i64 {data} to i{width}"))
+            }
+        });
         let lane = emitter.value(format!("sub i64 {index}, {page}"));
         let bits = emitter.value(format!("trunc i128 {data} to i64"));
         emitter.line(format!(
@@ -527,7 +623,7 @@ fn emit_scan(
         next_value(emitter, scan.index, &limit, &write_page, &next_chunk);
 
         emitter.label(&values);
-        let (index, data) = emit_store_value(emitter, &statements[0]);
+        let (index, data) = emit_store_value(emitter, &statements[0], load_leaf);
         let relative = emitter.value(format!("sub i64 {index}, {start}"));
         emitter.line(format!(
             "call void @__vita_leaf_write_scalar(ptr {node}, ptr {backing}, i64 {relative}, i128 {data})"
@@ -600,14 +696,35 @@ fn emit_read_updates(emitter: &mut Emitter<'_, '_>, statements: &[Statement]) {
     }
 }
 
-fn emit_store_value(emitter: &mut Emitter<'_, '_>, statement: &Statement) -> (String, String) {
-    let (_, at, payload) = plain_store(statement).expect("verified fresh store");
+fn emit_store_value(
+    emitter: &mut Emitter<'_, '_>,
+    statement: &Statement,
+    load_left: impl FnOnce(&mut Emitter<'_, '_>, &str, u32) -> String,
+) -> (String, String) {
+    let Store {
+        index: at,
+        value: payload,
+        compound,
+        span,
+        ..
+    } = scan_store(statement).expect("verified scalar store");
     let index = emitter.expression(at).expect("verified induction local");
-    let value = emitter
+    let scalar = payload.ty.scalar().unwrap();
+    let left = compound.map(|_| {
+        let width = emitter
+            .packed_read_width(scalar)
+            .expect("verified packed scalar");
+        load_left(emitter, &index, width)
+    });
+    let right = emitter
         .expression(payload)
         .expect("verified scalar expression");
-    let bits = payload.ty.scalar().unwrap().bits();
-    let data = emitter.widen_cell_data(value, bits);
+    let value = if let Some(operation) = compound {
+        emitter.arithmetic(operation, &left.unwrap(), &right, scalar, span)
+    } else {
+        right
+    };
+    let data = emitter.widen_cell_data(value, scalar.bits());
     (index, data)
 }
 
@@ -678,7 +795,6 @@ impl Emitter<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vita_core::diagnostic::Span;
 
     const WORD: Type = Type::Scalar(Scalar::Usize);
 
@@ -753,8 +869,48 @@ mod tests {
         };
         let proof = Scan::derive(&locals, &condition, &body).unwrap();
         assert!(proof.verify(&locals, &condition, &body));
+        let mut write_locals = locals.clone();
+        let scalar = Scalar::Integer {
+            bits: 32,
+            signed: true,
+        };
+        write_locals[3].ty = Type::CellArray(Box::new(Type::Cell(scalar)), None);
+        let mut writer = body.clone();
+        writer.statements[0] = Statement::CellArrayUpdate {
+            local: 3,
+            index: index(),
+            value: expression(Type::Scalar(scalar), Expr::Integer(2)),
+            compound: Some(Binary::Add),
+            shared: false,
+            span: condition.span,
+        };
+        let write_proof = Scan::derive(&write_locals, &condition, &writer).unwrap();
+        assert!(write_proof.verify(&write_locals, &condition, &writer));
+        let mut forged_operation = Scan::derive(&write_locals, &condition, &writer).unwrap();
+        forged_operation.write.as_mut().unwrap().compound = Some(Binary::Multiply);
+        assert!(!forged_operation.verify(&write_locals, &condition, &writer));
+
+        let mut shared_writer = writer.clone();
+        let Statement::CellArrayUpdate { shared, .. } = &mut shared_writer.statements[0] else {
+            unreachable!()
+        };
+        *shared = true;
+        assert!(!write_proof.verify(&write_locals, &condition, &shared_writer));
+
+        let Statement::CellArrayUpdate { value, .. } = &mut writer.statements[0] else {
+            unreachable!()
+        };
+        value.kind = Expr::Call {
+            function: 0,
+            arguments: vec![],
+        };
+        assert!(!write_proof.verify(&write_locals, &condition, &writer));
+
         let mut forged = Scan::derive(&locals, &condition, &body).unwrap();
-        forged.write = Some(3);
+        forged.write = Some(Write {
+            local: 3,
+            compound: None,
+        });
         assert!(!forged.verify(&locals, &condition, &body));
         forged.write = None;
         forged.arrays.clear();
