@@ -178,7 +178,9 @@ pub(crate) fn walk_expr(v: &mut (impl Visit + ?Sized), e: &mut Expr) -> Result<(
             v.expr(base)?;
             v.expr(index)?;
         }
-        ExprKind::Slice { base, start, end } => {
+        ExprKind::Slice {
+            base, start, end, ..
+        } => {
             v.expr(base)?;
             v.expr(start)?;
             v.expr(end)?;

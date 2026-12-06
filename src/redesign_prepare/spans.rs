@@ -181,7 +181,9 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
             remap_expression(array, remap);
             remap_expression(index, remap);
         }
-        ExpressionKind::CellArraySlice { array, start, end } => {
+        ExpressionKind::CellArraySlice {
+            array, start, end, ..
+        } => {
             remap_expression(array, remap);
             remap_expression(start, remap);
             remap_expression(end, remap);

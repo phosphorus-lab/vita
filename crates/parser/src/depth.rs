@@ -135,7 +135,9 @@ pub(super) fn validate(program: &Program) -> Result<(), ParseError> {
                     push(Node::Expression(base));
                     push(Node::Expression(index));
                 }
-                ExprKind::Slice { base, start, end } => {
+                ExprKind::Slice {
+                    base, start, end, ..
+                } => {
                     push(Node::Expression(base));
                     push(Node::Expression(start));
                     push(Node::Expression(end));

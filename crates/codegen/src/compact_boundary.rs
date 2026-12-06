@@ -179,7 +179,9 @@ fn expression(expr: &Expression, can_reference: &impl Fn(usize) -> bool) -> bool
             slice: array,
             index,
         } => e(array) && e(index),
-        ExpressionKind::CellArraySlice { array, start, end } => e(array) && e(start) && e(end),
+        ExpressionKind::CellArraySlice {
+            array, start, end, ..
+        } => e(array) && e(start) && e(end),
         ExpressionKind::CheckedBinary { left, right, .. }
         | ExpressionKind::BinaryProven { left, right, .. }
         | ExpressionKind::Compare { left, right, .. }

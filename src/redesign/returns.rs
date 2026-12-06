@@ -94,9 +94,9 @@ pub(super) fn find_operand<T>(
         ExprKind::Call { callee, args } => visit(callee).or_else(|| args.iter().find_map(visit)),
         ExprKind::Binary { left, right, .. } => visit(left).or_else(|| visit(right)),
         ExprKind::Index { base, index } => visit(base).or_else(|| visit(index)),
-        ExprKind::Slice { base, start, end } => {
-            visit(base).or_else(|| visit(start)).or_else(|| visit(end))
-        }
+        ExprKind::Slice {
+            base, start, end, ..
+        } => visit(base).or_else(|| visit(start)).or_else(|| visit(end)),
         ExprKind::Field { receiver, .. } => receiver.as_deref().and_then(visit),
         ExprKind::Share(value)
         | ExprKind::Unary { value, .. }

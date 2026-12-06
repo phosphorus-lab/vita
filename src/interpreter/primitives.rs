@@ -101,12 +101,13 @@ pub(super) fn evaluate(
             )
         }
         (
-            TextSlice | TextCharSlice,
+            TextSlice | TextCharSlice { .. },
             [Value::Text(text), Value::Integer(from), Value::Integer(to)],
         ) => {
             let (from, to) = (*from as usize, *to as usize);
-            let slice = if op == TextCharSlice {
+            let slice = if let TextCharSlice { inclusive } = op {
                 to.checked_sub(from).and_then(|width| {
+                    let width = width.checked_add(usize::from(inclusive))?;
                     let start = char_offset(text, from)?;
                     let tail = &text[start..];
                     Some(&tail[..char_offset(tail, width)?])
@@ -115,7 +116,7 @@ pub(super) fn evaluate(
                 text.get(from..to)
             }
             .ok_or(RuntimeError::Failure {
-                kind: if op == TextCharSlice {
+                kind: if matches!(op, TextCharSlice { .. }) {
                     crate::diagnostic::FailureKind::Bounds
                 } else {
                     crate::diagnostic::FailureKind::InvalidUtf8Slice

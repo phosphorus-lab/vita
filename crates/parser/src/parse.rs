@@ -674,10 +674,12 @@ impl Parser<'_> {
                 }
             } else if self.eat("[") {
                 let first = Box::new(self.enclosed_expr()?);
-                if self.eat("..") {
+                let inclusive = self.eat("..=");
+                if inclusive || self.eat("..") {
                     let end = Box::new(self.enclosed_expr()?);
                     self.expect("]")?;
                     ExprKind::Slice {
+                        inclusive,
                         base: Box::new(expression),
                         start: first,
                         end,

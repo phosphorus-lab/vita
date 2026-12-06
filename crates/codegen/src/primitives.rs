@@ -80,7 +80,7 @@ impl Emitter<'_, '_> {
             let value = if matches!(
                 op,
                 PrimitiveOp::TextSlice
-                    | PrimitiveOp::TextCharSlice
+                    | PrimitiveOp::TextCharSlice { .. }
                     | PrimitiveOp::TextCharAt
                     | PrimitiveOp::TextCharAtByte
                     | PrimitiveOp::TextCheckOffset
@@ -215,7 +215,7 @@ impl Emitter<'_, '_> {
                 self.guard(&valid, FailureKind::Bounds, expression.span);
                 self.value(format!("trunc i64 {scalar} to i32"))
             }
-            PrimitiveOp::TextSlice | PrimitiveOp::TextCharSlice => {
+            PrimitiveOp::TextSlice | PrimitiveOp::TextCharSlice { .. } => {
                 let (base, length) = self.text_descriptor_parts(&values[0]);
                 let (data, bytes) = self.checked_text_range(
                     op,
@@ -349,9 +349,19 @@ impl Emitter<'_, '_> {
     ) -> (String, String) {
         self.globals.text_storage = true;
         let ordered = self.value(format!("icmp ule i64 {from}, {to}"));
-        if op == PrimitiveOp::TextCharSlice {
+        if let PrimitiveOp::TextCharSlice { inclusive } = op {
             self.use_primitive_runtime();
-            self.guard(&ordered, FailureKind::Bounds, span);
+            let to = if inclusive {
+                // A scalar index is always below the UTF-8 byte length. This also
+                // establishes that converting the endpoint cannot wrap.
+                let below = self.value(format!("icmp ult i64 {to}, {length}"));
+                let valid = self.value(format!("and i1 {ordered}, {below}"));
+                self.guard(&valid, FailureKind::Bounds, span);
+                self.value(format!("add nuw i64 {to}, 1"))
+            } else {
+                self.guard(&ordered, FailureKind::Bounds, span);
+                to.to_owned()
+            };
             let address = self.value(format!("ptrtoint ptr {base} to i64"));
             let start = self.value(format!("call i64 @__vita_rt_primitives_char_offset(i64 {address}, i64 {length}, i64 0, i64 {from})"));
             let steps = self.value(format!("sub i64 {to}, {from}"));
@@ -384,7 +394,7 @@ impl Emitter<'_, '_> {
     ) -> Option<(PrimitiveOp, &'a [Expression])> {
         if self.globals.native_proofs
             && let ExpressionKind::Primitive {
-                op: op @ (PrimitiveOp::TextSlice | PrimitiveOp::TextCharSlice),
+                op: op @ (PrimitiveOp::TextSlice | PrimitiveOp::TextCharSlice { .. }),
                 args,
             } = &operand.kind
         {

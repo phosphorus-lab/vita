@@ -538,7 +538,9 @@ pub enum PrimitiveOp {
     ArrayExtent(usize),
     Octets(OctetOp),
     TextSlice,
-    TextCharSlice,
+    TextCharSlice {
+        inclusive: bool,
+    },
     TextCharAt,
     TextCharAtByte,
     CharUtf8Width,
@@ -652,6 +654,7 @@ pub enum ExpressionKind {
         index: Box<Expression>,
     },
     CellArraySlice {
+        inclusive: bool,
         array: Box<Expression>,
         start: Box<Expression>,
         end: Box<Expression>,

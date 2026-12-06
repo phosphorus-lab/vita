@@ -613,7 +613,9 @@ impl Audit<'_> {
                 self.expression(left);
                 self.expression(right);
             }
-            CellArraySlice { array, start, end } => {
+            CellArraySlice {
+                array, start, end, ..
+            } => {
                 self.expression(array);
                 self.expression(start);
                 self.expression(end);

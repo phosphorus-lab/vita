@@ -1113,14 +1113,24 @@ impl Interpreter<'_, '_> {
                 let i = self.expression(index, locals)?.integer() as usize;
                 cell_map_index(&array, i, index.span)?
             }
-            ExpressionKind::CellArraySlice { array, start, end } => {
+            ExpressionKind::CellArraySlice {
+                array,
+                start,
+                end,
+                inclusive,
+            } => {
                 let Value::CellMap(array, _) = self.expression(array, locals)? else {
                     unreachable!("checked array slice operand")
                 };
                 let first = self.expression(start, locals)?.integer() as usize;
                 let last = self.expression(end, locals)?.integer() as usize;
                 let entries = array.borrow();
-                let slice = entries.get(first..last).ok_or(RuntimeError::Failure {
+                let slice = if *inclusive {
+                    (first <= last).then(|| entries.get(first..=last)).flatten()
+                } else {
+                    entries.get(first..last)
+                }
+                .ok_or(RuntimeError::Failure {
                     kind: FailureKind::Bounds,
                     span,
                 })?;

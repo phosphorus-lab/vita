@@ -1337,7 +1337,12 @@ impl<'a, 'b> Checker<'a, 'b> {
                 expression(Type::Scalar(Scalar::Str), IrExpr::Text(value.clone()), span)
             }
             ExprKind::Literal(Literal::Float(raw)) => scalars::float(raw, expected_scalar, span)?,
-            ExprKind::Slice { base, start, end } => self.slice(base, start, end, span)?,
+            ExprKind::Slice {
+                base,
+                start,
+                end,
+                inclusive,
+            } => self.slice(base, start, end, *inclusive, span)?,
             ExprKind::Match { subjects, cases } => {
                 self.match_value(subjects, cases, expected, span)?
             }
@@ -1596,6 +1601,7 @@ impl<'a, 'b> Checker<'a, 'b> {
         base: &Expr,
         start: &Expr,
         end: &Expr,
+        inclusive: bool,
         span: Span,
     ) -> Result<Expression, Diagnostic> {
         let base = read(self.expr(base, None)?);
@@ -1608,7 +1614,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             Type::Scalar(Scalar::Str) => expression(
                 Type::Scalar(Scalar::Str),
                 IrExpr::Primitive {
-                    op: ir::PrimitiveOp::TextCharSlice,
+                    op: ir::PrimitiveOp::TextCharSlice { inclusive },
                     args: vec![base, start, end],
                 },
                 span,
@@ -1616,6 +1622,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             Type::CellArray(element, _) => expression(
                 Type::CellArray(element.clone(), None),
                 IrExpr::CellArraySlice {
+                    inclusive,
                     array: Box::new(base),
                     start: Box::new(start),
                     end: Box::new(end),
@@ -2694,7 +2701,9 @@ fn expression_terminates(value: &Expression) -> bool {
             expression_terminates(left) || expression_terminates(right)
         }
         IrExpr::Logical { left, .. } => expression_terminates(left),
-        IrExpr::CellArraySlice { array, start, end } => [array, start, end]
+        IrExpr::CellArraySlice {
+            array, start, end, ..
+        } => [array, start, end]
             .into_iter()
             .any(|value| expression_terminates(value)),
         IrExpr::CellMethodCall {

@@ -286,6 +286,8 @@ A slice such as `a[0..2]` initially shares the current cells of elements `0` and
 
 Strings use zero-based Unicode scalar indices. For a `str` value `s`, `s[i]` yields a `char` when `i < s.char_count()`, and `s[start..end]` yields a `str` when `start <= end <= s.char_count()`. Violations raise an index bounds error. For example, if `s = "Aก🙂B"`, then `s[2]` is `'🙂'` and `s[1..3]` is `"ก🙂"`. Combining marks occupy their own indices. `s.byte_at(i)` and `s.slice(from, to)` use byte offsets, and the byte slice checks UTF-8 boundaries.
 
+`a[start..=end]` includes both endpoints for arrays and strings. The indices must satisfy `start <= end < length`, with string length measured in Unicode scalars. Equal endpoints select one element. For example, `"Aก🙂B"[1..=2]` yields `"ก🙂"`. An inclusive array slice shares element cells in the same way as a half-open slice.
+
 Both endpoints of `a[start..end]` have type `usize`. The range is valid when `start <= end <= len`, where `len` is the length of the view being sliced. Equal endpoints give an empty slice, including `a[len..len]`. A reversed range or an endpoint beyond the view's length is a bounds failure.
 
 For a three-element array, `a[1..1]` and `a[3..3]` are empty. The ranges `a[2..1]` and `a[1..4]` fail the bounds check. For an empty array, `a[0..0]` is valid.

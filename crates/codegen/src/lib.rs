@@ -676,9 +676,9 @@ fn may_replace_map(expression: &Expression) -> bool {
         | BinaryProven { left, right, .. }
         | Compare { left, right, .. }
         | Logical { left, right, .. } => may_replace_map(left) || may_replace_map(right),
-        CellArraySlice { array, start, end } => {
-            may_replace_map(array) || may_replace_map(start) || may_replace_map(end)
-        }
+        CellArraySlice {
+            array, start, end, ..
+        } => may_replace_map(array) || may_replace_map(start) || may_replace_map(end),
         Integer(_)
         | Text(_)
         | ReadInput { .. }
@@ -3775,7 +3775,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.release_reference(&pointer, &array.ty);
                 self.wrap_cell(&result)
             }
-            ExpressionKind::CellArraySlice { array, start, end } => {
+            ExpressionKind::CellArraySlice {
+                array,
+                start,
+                end,
+                inclusive,
+            } => {
                 let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
                 self.track_reference(&pointer, &array.ty);
@@ -3783,9 +3788,15 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let end = self.expression(end)?;
                 let length = self.value(format!("call i64 @__vita_map_header(ptr {pointer})"));
                 let valid_start = self.value(format!("icmp ule i64 {start}, {end}"));
-                let valid_end = self.value(format!("icmp ule i64 {end}, {length}"));
+                let predicate = if *inclusive { "ult" } else { "ule" };
+                let valid_end = self.value(format!("icmp {predicate} i64 {end}, {length}"));
                 let valid = self.value(format!("and i1 {valid_start}, {valid_end}"));
                 self.guard(&valid, FailureKind::Bounds, expression.span);
+                let end = if *inclusive {
+                    self.value(format!("add nuw i64 {end}, 1"))
+                } else {
+                    end
+                };
                 let rank = expression.ty.array_dimensions().skip(1).count();
                 let result = self.value(format!(
                     "call ptr @__vita_array_slice(ptr {pointer}, i64 {start}, i64 {end}, i64 {rank})"

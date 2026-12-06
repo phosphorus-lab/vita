@@ -199,3 +199,48 @@ fn string_iteration_decodes_once_per_scalar_and_preserves_control_flow() {
     );
     redesign_support::assert_program_with_ir(&program, expected, 1_000_000, baseline);
 }
+
+#[test]
+fn inclusive_slices_include_the_last_scalar_or_array_element() {
+    let program = vita::redesign::check(
+        r#"
+        fn bound(label: str, i: usize) { print(label); i }
+        $s = "Aก🙂B";
+        * ch: s[bound("from", 1)..=bound("to", 2)] { print(ch); }
+        print(s[3..=3]); print(s[1..=2][1..=1].byte_len());
+        $values = [10, 20, 30];
+        $view = values[bound("m", 1)..=bound("n", 2)];
+        &view[1] = 99; print(values[2]); print(view.len());
+        print(values[2..=2][0]);
+        $matrix = [[1, 2], [3, 4]];
+        print(matrix[1..=1][0][0..=1][1]);
+        "#,
+    )
+    .unwrap();
+    let expected = "from\nto\nก\n🙂\nB\n4\nm\nn\n99\n2\n99\n4\n";
+    assert_program(&program, expected);
+    let baseline = vita::llvm::emit_with_lowering_options(
+        &program,
+        vita::llvm::LoweringOptions {
+            native_proofs: false,
+            ..Default::default()
+        },
+    );
+    redesign_support::assert_program_with_ir(&program, expected, 1_000_000, baseline);
+}
+
+#[test]
+fn inclusive_slices_report_invalid_endpoints_as_bounds_errors() {
+    for expr in [
+        r#""ก🙂"[1..=0]"#,
+        r#""ก🙂"[0..=2].byte_len()"#,
+        r#"""[0..=0]"#,
+        r#""a"[0..=18446744073709551615usize]"#,
+        "[10, 20][1..=0]",
+        "[10, 20][0..=2]",
+        "[10][0..=18446744073709551615usize]",
+    ] {
+        let program = vita::redesign::check(&format!("$slice = {expr};")).unwrap();
+        redesign_support::assert_native_failure(&program, vita::diagnostic::FailureKind::Bounds);
+    }
+}

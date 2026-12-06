@@ -442,7 +442,9 @@ pub(crate) fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(
             map_expression(array, visit);
             map_expression(index, visit);
         }
-        ExpressionKind::CellArraySlice { array, start, end } => {
+        ExpressionKind::CellArraySlice {
+            array, start, end, ..
+        } => {
             map_expression(array, visit);
             map_expression(start, visit);
             map_expression(end, visit);

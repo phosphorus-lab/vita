@@ -373,7 +373,9 @@ impl Pass<'_> {
                 let rhs = self.expr(right, live.clone(), jumps);
                 self.expr(left, &rhs | &live, jumps)
             }
-            ExpressionKind::CellArraySlice { array, start, end } => {
+            ExpressionKind::CellArraySlice {
+                array, start, end, ..
+            } => {
                 let live = self.expr(end, live, jumps);
                 let live = self.expr(start, live, jumps);
                 self.expr(array, live, jumps)

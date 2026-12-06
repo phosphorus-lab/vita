@@ -164,7 +164,9 @@ fn children(expression: &Expression) -> Vec<&Expression> {
             ..
         }
         | ExpressionKind::CellArrayIndex { array, index } => vec![array, index],
-        ExpressionKind::CellArraySlice { array, start, end } => vec![array, start, end],
+        ExpressionKind::CellArraySlice {
+            array, start, end, ..
+        } => vec![array, start, end],
         ExpressionKind::IndexChecked { slice, index }
         | ExpressionKind::IndexProven { slice, index } => vec![slice, index],
         ExpressionKind::CheckedBinary { left, right, .. }
@@ -438,7 +440,9 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
             rewrite_expression(array, certificates, site);
             rewrite_expression(index, certificates, site);
         }
-        ExpressionKind::CellArraySlice { array, start, end } => {
+        ExpressionKind::CellArraySlice {
+            array, start, end, ..
+        } => {
             rewrite_expression(array, certificates, site);
             rewrite_expression(start, certificates, site);
             rewrite_expression(end, certificates, site);

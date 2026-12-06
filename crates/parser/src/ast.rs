@@ -203,6 +203,7 @@ pub enum ExprKind {
         index: Box<Expr>,
     },
     Slice {
+        inclusive: bool,
         base: Box<Expr>,
         start: Box<Expr>,
         end: Box<Expr>,
