@@ -89,3 +89,44 @@ fn standalone_planet_replaces_the_dependency_object_in_a_hosted_executable() {
         }
     }
 }
+
+#[test]
+fn standalone_manifest_keeps_workspace_keys_and_normalizes_import_names() {
+    let work = Scratch::new();
+    for dir in ["app", "lib"] {
+        fs::create_dir(work.0.join(dir)).unwrap();
+    }
+    fs::write(
+        work.0.join("venus.toml"),
+        "[workspace.members]\napp = \"app\"\nmy-tools = \"lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        work.0.join("lib/venus.toml"),
+        "[project]\nname = \"small-lib\"\nnamespace = \"demo\"\n[lib]\n",
+    )
+    .unwrap();
+    fs::write(work.0.join("lib/lib.vita"), "@fn value() { 21 }").unwrap();
+    let manifest = work.0.join("app/venus.toml");
+    let dependency = "[dependencies]\nmy-tools = { workspace = true }\n";
+    fs::write(&manifest, dependency).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .current_dir(&work.0)
+            .args(["run", "app/main.vita"])
+            .output()
+            .unwrap()
+    };
+    for (import, call) in [("my_tools", "my_tools"), ("demo::small_lib", "small_lib")] {
+        fs::write(
+            work.0.join("app/main.vita"),
+            format!("#{import}; print({call}::value());"),
+        )
+        .unwrap();
+        assert_eq!(success(run()), b"21\n");
+    }
+    fs::write(&manifest, format!("{dependency}my_tools = \"../lib\"\n")).unwrap();
+    let rejected = run();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("duplicate dependency my_tools"));
+}

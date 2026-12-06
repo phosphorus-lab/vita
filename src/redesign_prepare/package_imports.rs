@@ -166,8 +166,8 @@ fn project_imports(root: &Path) -> Result<Aliases, Diagnostic> {
         let qualified = project
             .get("namespace")
             .zip(project.get("name"))
-            .map(|(ns, n)| format!("{ns}::{n}"));
-        for name in std::iter::once(alias.to_owned()).chain(qualified) {
+            .map(|(ns, n)| format!("{ns}::{}", n.replace('-', "_")));
+        for name in std::iter::once(alias.replace('-', "_")).chain(qualified) {
             if aliases.insert(name.clone(), entry.clone()).is_some() {
                 return Err(problem(format!(
                     "duplicate dependency {name} in {}",
