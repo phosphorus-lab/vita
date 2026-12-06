@@ -2141,11 +2141,15 @@ impl<'a, 'b> Checker<'a, 'b> {
         expected: Option<&Type>,
         span: Span,
     ) -> Result<Expression, Diagnostic> {
-        let function = *self
-            .compiler
-            .names
-            .get(name)
-            .ok_or_else(|| Diagnostic::new(span, format!("unknown function `{name}`")))?;
+        let Some(&function) = self.compiler.names.get(name) else {
+            if receiver.is_none()
+                && let Some(path) = self.compiler.enums.result_shorthand(name)
+                && let Some(value) = self.enum_variant(&path, arguments, expected, span)?
+            {
+                return Ok(value);
+            }
+            return Err(Diagnostic::new(span, format!("unknown function `{name}`")));
+        };
         if function == self.compiler.entry {
             return Err(Diagnostic::new(span, "the entry function cannot be called"));
         }

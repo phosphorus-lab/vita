@@ -87,6 +87,22 @@ impl EnumDefinitions {
         Ok(Self(definitions))
     }
 
+    /// The loader prefixes module-local names. Select the same nominal Result
+    /// that an explicit Result::Ok or Result::Err would select in that module.
+    pub(super) fn result_shorthand(&self, name: &str) -> Option<[String; 2]> {
+        let (prefix, variant) = name
+            .rsplit_once('.')
+            .map_or((None, name), |(p, v)| (Some(p), v));
+        if !ast::is_result_variant(variant) {
+            return None;
+        }
+        let result = prefix
+            .map(|p| format!("{p}.Result"))
+            .filter(|local| self.contains(local))
+            .unwrap_or_else(|| "Result".into());
+        Some([result, variant.into()])
+    }
+
     pub(super) fn contains(&self, name: &str) -> bool {
         self.0.contains_key(name)
     }
@@ -800,10 +816,9 @@ impl Checker<'_, '_> {
         let Some(first) = cases.next() else {
             return Ok(None);
         };
-        let Some((parent, _, _)) = Self::constructor_payload(&first.body) else {
+        let Some((base, _, _)) = self.constructor_payload(first) else {
             return Ok(None);
         };
-        let base = parent.join("::");
         let Some(definition) = self.compiler.enums.0.get(&base) else {
             return Ok(None);
         };
@@ -812,10 +827,10 @@ impl Checker<'_, '_> {
         }
         let mut samples: Vec<Option<(&Case, &Expr)>> = vec![None; definition.parameters.len()];
         for case in std::iter::once(first).chain(cases) {
-            let Some((parent, variant, argument)) = Self::constructor_payload(&case.body) else {
+            let Some((parent, variant, argument)) = self.constructor_payload(case) else {
                 return Ok(None);
             };
-            if parent.join("::") != base {
+            if parent != base {
                 return Ok(None);
             }
             let Some(ast::Type::Named { path, args }) = definition
@@ -874,8 +889,8 @@ impl Checker<'_, '_> {
             .map(Some)
     }
 
-    fn constructor_payload(body: &Expr) -> Option<(&[String], &str, &Expr)> {
-        let ExprKind::Call { callee, args } = &body.kind else {
+    fn constructor_payload<'a>(&self, case: &'a Case) -> Option<(String, String, &'a Expr)> {
+        let ExprKind::Call { callee, args } = &case.body.kind else {
             return None;
         };
         let ExprKind::Name(path) = &callee.kind else {
@@ -885,7 +900,19 @@ impl Checker<'_, '_> {
         let [argument] = args.as_slice() else {
             return None;
         };
-        (!parent.is_empty()).then_some((parent, variant, argument))
+        if !parent.is_empty() {
+            return Some((parent.join("::"), variant.clone(), argument));
+        }
+        let [base, short] = self.compiler.enums.result_shorthand(variant)?;
+        if self.compiler.names.contains_key(variant)
+            || self.scopes.iter().any(|scope| scope.contains_key(variant))
+            || case.patterns.iter().flatten().any(|pattern| {
+                matches!(pattern, Pattern::Variant { payload: Some(name), .. } if name == variant)
+            })
+        {
+            return None;
+        }
+        Some((base, short, argument))
     }
 
     pub(super) fn probe_pattern(&mut self, pattern: &Pattern, source: &Type) {

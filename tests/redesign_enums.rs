@@ -39,6 +39,41 @@ fn result_match_can_forward_an_error() {
 }
 
 #[test]
+fn result_shorthand_constructs_and_matches_both_spellings() {
+    assert_output(
+        r#"
+        fn read(ok: bool) -> Result<i32, str> {
+            ? ok { return Ok(42); }
+            Err("bad")
+        }
+        read(true) => { Ok(n) => print(n), Result::Err(_) => print(0) };
+        read(false) => { Result::Ok(_) => print("ok"), Err(e) => print(e) };
+        $pair: Result<i32, str> = Result::Ok(7);
+        (pair, read(false)) => { Ok(n), Err(_) => print(n), _, _ => print(0) };
+    "#,
+        "42\nbad\n7\n",
+    );
+    assert_error("$r = Ok(1);");
+    assert_error(r#"$r: Result<i32, str> = Err(42);"#);
+    assert_error("enum Other { Ok(i32) } Other::Ok(1) => { Ok(n) => print(n) };");
+}
+
+#[test]
+fn ordinary_callables_can_shadow_result_constructors() {
+    assert_output(
+        r#"
+        fn Ok(n: i32) { n + 1 }
+        $Err = |n: i32| n * 2;
+        print(Ok(4));
+        print(Err(4));
+        $r: Result<i32, str> = Result::Ok(9);
+        r => { Ok(n) => print(n), Err(_) => print(0) };
+    "#,
+        "5\n8\n9\n",
+    );
+}
+
+#[test]
 fn evaluates_the_matched_value_once_in_source_order() {
     assert_output(
         "
@@ -143,7 +178,7 @@ fn paired_result_arms_infer_success_and_error_types_independently() {
         }
         fn parse_label(fail: bool) {
             parse(fail) => {
-                Result::Ok(n) => Result::Ok(n * 2i32 > 10),
+                Ok(n) => Ok(n * 2i32 > 10),
                 Result::Err(error) => Result::Err(error),
             }
         }

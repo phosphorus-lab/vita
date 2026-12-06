@@ -116,7 +116,7 @@ Records and enums can refer to themselves or each other through fields and paylo
 
 ### Result
 
-`Result<D, E>` carries either a successful value of type `D` or an error of type `E`. Match patterns use the qualified `Enum::Variant` form even when the matched value's type is known.
+`Result<D, E>` carries either a successful value of type `D` or an error of type `E`. Write `Ok(value)` and `Err(error)` to construct a result or match its payload. The qualified spellings `Result::Ok` and `Result::Err` work in either position. In a call, a local callable or function of the same name takes precedence.
 
 ```text
 enum Result<D, E> {
@@ -137,10 +137,10 @@ Vita has no `try` keyword. A function can pass an error to its caller by returni
 An explicit `return` inside a block, conditional expression or match arm exits the current function, method or closure. Its operand must match that function's result type. Only arms that reach the end of the expression must agree on the expression's type. For example, in `$n = ready ? { 4 }! { return "unavailable"; };` the binding receives an integer on the first path, and the function returns a string immediately on the second. Already evaluated effects are preserved and pending operands and assignments are skipped.
 
 ```text
-fn parse_double(input: str) {
+fn parse_double(input: str) -> Result<i32, str> {
     parse_int(input) => {
-        Result::Ok(n)    => Result::Ok(n * 2),
-        Result::Err(err) => Result::Err(err),
+        Ok(n)    => Ok(n * 2),
+        Err(err) => Err(err),
     }
 }
 ```

@@ -945,9 +945,12 @@ impl Parser<'_> {
         if let Some(literal) = self.literal() {
             return Ok(Pattern::Literal(literal));
         }
-        let path = self.path()?;
-        if path.len() < 2 {
-            return Err(self.error("expected a qualified enum variant pattern"));
+        let mut path = self.path()?;
+        if let [name] = path.as_slice() {
+            if !is_result_variant(name) {
+                return Err(self.error("expected a qualified enum variant pattern"));
+            }
+            path.insert(0, "Result".into());
         }
         let (payload, payload_span) = if self.eat("(") {
             if self.is("$") {

@@ -264,6 +264,10 @@ pub struct Case {
     pub patterns: Vec<Vec<Pattern>>,
     pub body: Expr,
 }
+pub fn is_result_variant(name: &str) -> bool {
+    matches!(name, "Ok" | "Err")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pattern {
     Wildcard,

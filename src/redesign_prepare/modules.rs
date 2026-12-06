@@ -1385,6 +1385,40 @@ mod tests {
     }
 
     #[test]
+    fn result_shorthand_uses_the_defining_modules_result() {
+        let scratch = Scratch::new();
+        let dir = scratch.planet("constructors");
+        fs::write(
+            dir.join("local.vita"),
+            r#"
+            @enum Result { Ok(i32), Err(str) }
+            @fn read() -> Result { Ok(7) }
+            @fn use_local(r: Result) { r => { Ok(n) => n, Err(_) => 0 } }
+        "#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("builtin.vita"),
+            r#"
+            @fn read() -> Result<i32, str> { Err("bad") }
+        "#,
+        )
+        .unwrap();
+        let program = compile_path(
+            &dir.join("main.vita"),
+            r#"
+            #local; #builtin;
+            print(local::use_local(local::read()));
+            builtin::read() => { Ok(_) => print("ok"), Result::Err(e) => print(e) };
+        "#,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(crate::interpreter::execute(&program, 1000).1, "7\nbad\n");
+    }
+
+    #[test]
     fn public_imports_forward_definitions_and_reject_name_collisions() {
         let scratch = Scratch::new();
         let dir = scratch.planet("exports");
