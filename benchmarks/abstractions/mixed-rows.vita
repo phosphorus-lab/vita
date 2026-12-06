@@ -1,0 +1,19 @@
+#stdlib::process;
+
+fn row() -> f64[] { [0.0; 256] }
+
+fn main() {
+    $n = usize::parse(process::arg(1)).unwrap();
+    $matrix = [row(), row()];
+    $i: usize = 0;
+    * i < 256 {
+        matrix[1][i] = 2.5;
+        i += 1;
+    }
+
+    $values: f64[] = [1.25; n];
+    $sum: f64 = 0.0;
+    i = 0;
+    * i < n { sum += values[i]; i += 1; }
+    print(sum + matrix[1][255]);
+}

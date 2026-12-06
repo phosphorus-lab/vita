@@ -1,0 +1,17 @@
+#stdlib::process;
+
+fn main() {
+    $rounds = usize::parse(process::arg(1)).unwrap();
+    $row: i64[] = [5; 1024];
+    $matrix = [row];
+    $total: i64 = 0;
+    $i: usize = 0;
+    * i < rounds {
+        $copy = matrix;
+        $index = i % 1024;
+        copy[0][index] = 9;
+        total += matrix[0][index] + copy[0][index];
+        i += 1;
+    }
+    print(total);
+}
