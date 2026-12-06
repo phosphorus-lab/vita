@@ -534,6 +534,8 @@ pub enum PrimitiveOp {
     ArrayRepeat,
     /// Set one inner extent on a freshly constructed, possibly empty array.
     InitializeEmptyExtent(usize),
+    /// Read the runtime extent of an array axis.
+    ArrayExtent(usize),
     Octets(OctetOp),
     TextSlice,
     TextCheckOffset,
@@ -651,6 +653,8 @@ pub enum ExpressionKind {
         cell: Box<Expression>,
         shared: bool,
     },
+    /// Read the current write permission carried by an owned cell reference.
+    CellGrant(Box<Expression>),
     /// Evaluate a lexical block and transfer its result before clearing its locals.
     BlockValue {
         block: Block,

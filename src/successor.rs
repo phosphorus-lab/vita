@@ -152,6 +152,7 @@ fn children(expression: &Expression) -> Vec<&Expression> {
         | ExpressionKind::CellRead(value)
         | ExpressionKind::CTextCall { value, .. }
         | ExpressionKind::CellAccess { cell: value, .. }
+        | ExpressionKind::CellGrant(value)
         | ExpressionKind::Length(value)
         | ExpressionKind::Field { base: value, .. }
         | ExpressionKind::Try(value, _)
@@ -421,6 +422,7 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
         | ExpressionKind::CellRead(value)
         | ExpressionKind::CTextCall { value, .. }
         | ExpressionKind::CellAccess { cell: value, .. }
+        | ExpressionKind::CellGrant(value)
         | ExpressionKind::Length(value)
         | ExpressionKind::Field { base: value, .. }
         | ExpressionKind::Try(value, _)

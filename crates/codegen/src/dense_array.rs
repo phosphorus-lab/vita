@@ -388,6 +388,7 @@ impl Audit {
             | CellArrayLength(value)
             | UnwrapResult(value)
             | CellAccess { cell: value, .. }
+            | CellGrant(value)
             | Field { base: value, .. }
             | Try(value, _)
             | Length(value)

@@ -15,6 +15,15 @@ pub(super) fn evaluate(
     if let Octets(op) = op {
         return super::octets::evaluate(op, values, span);
     }
+    if let ArrayExtent(axis) = op {
+        let Value::CellMap(map, _) = &values[0] else {
+            unreachable!("checked array")
+        };
+        let length = super::dimensions(map.clone())
+            .nth(axis)
+            .expect("checked array axis");
+        return Ok(Value::Integer(length as i128));
+    }
     if let InitializeEmptyExtent(axis) = op {
         let array = std::mem::replace(&mut values[0], Value::Unit);
         let Value::CellMap(map, _) = &array else {

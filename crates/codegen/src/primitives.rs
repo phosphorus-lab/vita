@@ -78,6 +78,12 @@ impl Emitter<'_, '_> {
             PrimitiveOp::Format => self.primitive_format(args, &values),
             PrimitiveOp::Parse(scalar) => self.primitive_parse(&values[0], scalar),
             PrimitiveOp::ArrayRepeat => unreachable!("array repeat operands are not eager"),
+            PrimitiveOp::ArrayExtent(axis) => {
+                let map = self.cell_pointer(&values[0]);
+                self.value(format!(
+                    "call i64 @__vita_array_extent(ptr {map}, i64 {axis})"
+                ))
+            }
             PrimitiveOp::InitializeEmptyExtent(axis) => {
                 let map = self.cell_pointer(&values[0]);
                 let length = self.value(format!("call i64 @__vita_array_length(ptr {map})"));

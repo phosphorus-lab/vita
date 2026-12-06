@@ -1032,6 +1032,10 @@ impl Interpreter<'_, '_> {
                 Value::CellMap(array, _) => Value::CellMap(array, *shared),
                 _ => unreachable!("checked cell access operand"),
             },
+            ExpressionKind::CellGrant(cell) => match self.expression(cell, locals)? {
+                Value::Cell(_, shared) | Value::CellMap(_, shared) => Value::Boolean(shared),
+                _ => unreachable!("checked cell grant operand"),
+            },
             ExpressionKind::CellArrayNew(elements) | ExpressionKind::CellRecordNew(elements) => {
                 let depth = match &expression.ty {
                     Type::CellArray(element, _) => element.dynamic_shape_depth(),

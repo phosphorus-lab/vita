@@ -16,12 +16,22 @@ impl Compiler<'_> {
             instance.parameters.clone(),
             instance.generics.clone(),
         );
+        self.infer_signature(function, &parameters, &generics, allow_defaults)
+    }
+
+    pub(super) fn infer_signature(
+        &mut self,
+        function: usize,
+        parameters: &[Type],
+        generics: &HashMap<String, Type>,
+        allow_defaults: bool,
+    ) -> Option<Type> {
         self.return_probe = Some(Probe {
             path: Vec::new(),
             allow_defaults,
             remaining: 4096,
         });
-        let result = self.probe_signature(function, &parameters, &generics);
+        let result = self.probe_signature(function, parameters, generics);
         self.return_probe = None;
         result
     }
@@ -73,7 +83,10 @@ enum ProbeGoal {
 
 // Immediate expression operands. Blocks and match arms have lexical bindings
 // and are visited separately. A closure's returns belong to its own function.
-fn find_operand<T>(value: &Expr, mut visit: impl FnMut(&Expr) -> Option<T>) -> Option<T> {
+pub(super) fn find_operand<T>(
+    value: &Expr,
+    mut visit: impl FnMut(&Expr) -> Option<T>,
+) -> Option<T> {
     match &value.kind {
         ExprKind::Array(values) => values.iter().find_map(visit),
         ExprKind::ArrayRepeat { value, count } => visit(count).or_else(|| visit(value)),
@@ -97,7 +110,7 @@ fn find_operand<T>(value: &Expr, mut visit: impl FnMut(&Expr) -> Option<T>) -> O
     }
 }
 
-fn loop_input(header: &LoopHeader) -> Option<&Expr> {
+pub(super) fn loop_input(header: &LoopHeader) -> Option<&Expr> {
     match header {
         LoopHeader::While(value)
         | LoopHeader::Each {

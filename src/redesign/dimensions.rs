@@ -36,6 +36,44 @@ pub(super) fn binding_layout(ty: &ast::Type) -> std::borrow::Cow<'_, ast::Type> 
     std::borrow::Cow::Borrowed(ty)
 }
 
+fn named_axes(ty: Option<&ast::Type>) -> impl Iterator<Item = (usize, &Expr, &str)> {
+    let mut current = ty;
+    let mut axis = 0;
+    std::iter::from_fn(move || {
+        while let Some(ast::Type::Array { element, len }) = current {
+            let index = axis;
+            axis += 1;
+            current = Some(element);
+            if let Some(ast::ArrayLength::Binding(bound)) = len
+                && let ExprKind::Name(path) = &bound.kind
+                && let [name] = path.as_slice()
+            {
+                return Some((index, &**bound, name.as_str()));
+            }
+        }
+        None
+    })
+}
+
+pub(super) fn mapped_witnesses(function: &ast::Function) -> Vec<usize> {
+    let names: std::collections::HashSet<_> = function
+        .params
+        .iter()
+        .filter_map(|param| param.ty.as_ref())
+        .chain(function.return_type.as_ref())
+        .flat_map(|ty| named_axes(Some(ty)).map(|(_, _, name)| name))
+        .collect();
+    function
+        .params
+        .iter()
+        .take_while(|param| param.variadic.is_none())
+        .enumerate()
+        .filter_map(|(index, param)| names.contains(param.name.as_str()).then_some(index))
+        .collect()
+}
+
+pub(super) type Witnesses = HashMap<String, usize>;
+
 impl Compiler<'_> {
     pub(super) fn binding_annotation(
         &self,
@@ -51,22 +89,106 @@ impl Checker<'_, '_> {
     /// Save scalar values before evaluating the initializer or entering the body.
     pub(super) fn capture_dimensions(
         &mut self,
-        mut ty: Option<&ast::Type>,
+        ty: Option<&ast::Type>,
+        setup: &mut Vec<Statement>,
+    ) -> Result<Vec<(usize, usize)>, Diagnostic> {
+        self.capture_signature_dimensions(ty, &Witnesses::new(), setup)
+    }
+
+    pub(super) fn capture_signature_dimensions(
+        &mut self,
+        ty: Option<&ast::Type>,
+        witnesses: &Witnesses,
         setup: &mut Vec<Statement>,
     ) -> Result<Vec<(usize, usize)>, Diagnostic> {
         let mut dimensions = Vec::new();
-        let mut axis = 0;
-        while let Some(ast::Type::Array { element, len }) = ty {
-            if let Some(ast::ArrayLength::Binding(bound)) = len {
+        for (axis, bound, name) in named_axes(ty) {
+            let local = if let Some(&local) = witnesses.get(name) {
+                local
+            } else {
                 let value = self.scalar(bound, Some(Scalar::Usize))?;
                 let local = self.temporary(Type::Scalar(Scalar::Usize), false, "<array length>");
                 setup.push(Statement::Initialize { local, value });
-                dimensions.push((axis, local));
-            }
-            axis += 1;
-            ty = Some(element);
+                local
+            };
+            dimensions.push((axis, local));
         }
         Ok(dimensions)
+    }
+
+    pub(super) fn dimension_parameters(
+        &mut self,
+        function: &ast::Function,
+        parameters: &[usize],
+        span: Span,
+    ) -> Result<(Witnesses, Vec<usize>), Diagnostic> {
+        let mut witnesses = Witnesses::new();
+        let mut hidden = Vec::new();
+        for index in mapped_witnesses(function) {
+            require_type(
+                Some(&Type::Cell(Scalar::Usize)),
+                &self.locals[parameters[index]].ty,
+                span,
+            )?;
+            let local = self.temporary(Type::Scalar(Scalar::Usize), false, "<input array length>");
+            witnesses.insert(function.params[index].name.clone(), local);
+            hidden.push(local);
+        }
+        Ok((witnesses, hidden))
+    }
+
+    pub(super) fn check_mapper_dimensions(
+        &mut self,
+        function: &ast::Function,
+        prefix: &[usize],
+        witnesses: &Witnesses,
+        has_return: bool,
+        setup: &mut Vec<Statement>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        for (param, &local) in function.params.iter().zip(prefix) {
+            let mut bounds = Vec::new();
+            for (axis, _, name) in named_axes(param.ty.as_ref()) {
+                let bound = if let Some(&bound) = witnesses.get(name) {
+                    let checked =
+                        self.check_dimensions(self.local(local, span), &[(axis, bound)], span);
+                    setup.push(Statement::Evaluate(checked));
+                    bound
+                } else {
+                    // The suffix has yet to run. Preserve the incoming extent
+                    // until the target can check it against that suffix value.
+                    let value = expression(
+                        Type::Scalar(Scalar::Usize),
+                        IrExpr::Primitive {
+                            op: ir::PrimitiveOp::ArrayExtent(axis),
+                            args: vec![self.local(local, span)],
+                        },
+                        span,
+                    );
+                    let bound =
+                        self.temporary(Type::Scalar(Scalar::Usize), false, "<array length>");
+                    setup.push(Statement::Initialize {
+                        local: bound,
+                        value,
+                    });
+                    bound
+                };
+                bounds.push((axis, bound));
+            }
+            if !bounds.is_empty() {
+                self.binding_dimensions.insert(local, bounds);
+            }
+        }
+        if has_return {
+            self.result_dimensions = named_axes(function.return_type.as_ref())
+                .map(|(axis, bound, name)| {
+                    witnesses.get(name).copied().map(|local| (axis, local)).ok_or_else(|| {
+                        Diagnostic::new(self.span(bound), "a mapper return cannot use an array length from a trailing parameter")
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(())
     }
 
     // A match expression initializes its synthetic result slot in the selected
@@ -262,10 +384,12 @@ impl Checker<'_, '_> {
         param: &ast::Param,
         ty: Type,
         values: Vec<Expression>,
+        witnesses: &Witnesses,
         setup: &mut ir::Block,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let mut bounds = self.capture_dimensions(param.ty.as_ref(), &mut setup.statements)?;
+        let mut bounds =
+            self.capture_signature_dimensions(param.ty.as_ref(), witnesses, &mut setup.statements)?;
         for (axis, _) in &mut bounds {
             *axis += 1;
         }

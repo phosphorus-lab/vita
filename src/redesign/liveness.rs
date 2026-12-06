@@ -318,6 +318,7 @@ impl Pass<'_> {
             | ExpressionKind::CheckedNegate(inner)
             | ExpressionKind::Not(inner)
             | ExpressionKind::CellAccess { cell: inner, .. }
+            | ExpressionKind::CellGrant(inner)
             | ExpressionKind::CellRecordField {
                 receiver: inner, ..
             } => self.expr(inner, live, jumps),

@@ -23,6 +23,12 @@ impl Checker<'_, '_> {
         diverging: Expression,
         span: Span,
     ) -> Result<Expression, Diagnostic> {
+        if self.mapper_preview {
+            return match self.preview_partial_mapping(&call, span)? {
+                Some(result) => Ok(expression(result, IrExpr::Unit, span)),
+                None => Ok(self.diverging_call(receiver, arguments, diverging, span)),
+            };
+        }
         let Some((mappers, result)) = self.partial_mappers(
             call.declaration,
             call.parameters,
@@ -62,6 +68,9 @@ impl Checker<'_, '_> {
         span: Span,
     ) -> Expression {
         let first = call.mappers[0].ordinal;
+        let declaration = self.compiler.instances[call.mappers[0].function].declaration;
+        let witness_sources = dimensions::mapped_witnesses(&self.compiler.functions[declaration]);
+        let mut witnesses = Vec::new();
         let bool_ty = Type::Scalar(Scalar::Bool);
         let boolean = |value| expression(bool_ty.clone(), IrExpr::Boolean(value), span);
         let call_result = (call.result != Type::Unit)
@@ -82,6 +91,19 @@ impl Checker<'_, '_> {
             .map(|local| self.local(local, span))
             .into_iter()
             .collect();
+        let fixed_start = usize::from(receiver_binding.is_some());
+        let fixed_fields =
+            if let Some(mapper) = call.mappers.iter().find(|mapper| mapper.forward_fixed) {
+                let Type::CellEnum { variants, .. } = &mapper.outcome else {
+                    unreachable!("checked mapper returns a tagged outcome")
+                };
+                let Some(Type::CellRecord { fields, .. }) = &variants[0].1 else {
+                    unreachable!("mapped prefix envelope")
+                };
+                &fields[..]
+            } else {
+                &[]
+            };
         // Each conversion is part of its raw argument's evaluation stage.
         // A returned result bypasses all later stages and the target body.
         let mut terminal_mapper = false;
@@ -94,7 +116,14 @@ impl Checker<'_, '_> {
                 self.append_mapped_stage(&mut block, stage, may_have_returned, finished, span);
                 break;
             }
-            let raw = self.temporary(argument.ty.clone(), false, "#call argument");
+            // A rebound fixed parameter can have a different extent from its
+            // original argument, so keep the declaration's type in its slot.
+            let ty = if ordinal < first && !fixed_fields.is_empty() {
+                fixed_fields[(ordinal - fixed_start) * 2 + 1].1.clone()
+            } else {
+                argument.ty.clone()
+            };
+            let raw = self.temporary(ty, false, "#call argument");
             block.locals.push(raw);
             stage.statements.push(Statement::Initialize {
                 local: raw,
@@ -105,6 +134,21 @@ impl Checker<'_, '_> {
                 .get(ordinal.saturating_sub(first))
                 .filter(|mapper| mapper.ordinal == ordinal);
             if let Some(mapper) = mapper {
+                if ordinal == first {
+                    for &source in &witness_sources {
+                        let local = self.temporary(
+                            Type::Scalar(Scalar::Usize),
+                            false,
+                            "<input array length>",
+                        );
+                        block.locals.push(local);
+                        stage.statements.push(Statement::Initialize {
+                            local,
+                            value: read(values[source].clone()),
+                        });
+                        witnesses.push(self.local(local, span));
+                    }
+                }
                 let Type::CellEnum { variants, .. } = &mapper.outcome else {
                     unreachable!("checked mapper returns a tagged outcome");
                 };
@@ -112,20 +156,35 @@ impl Checker<'_, '_> {
                 let kind = mapped_target(
                     mapper.function,
                     receiver_binding,
-                    prefix.chain([self.local(raw, span)]),
+                    prefix
+                        .chain([self.local(raw, span)])
+                        .chain(witnesses.iter().cloned()),
                 );
                 let outcome = expression(mapper.outcome.clone(), kind, span);
-                let mapped =
-                    self.temporary(variants[0].1.clone().unwrap(), false, "#mapped argument");
+                let payload = variants[0].1.as_ref().unwrap();
+                let mapped_ty = if mapper.forward_fixed {
+                    let Type::CellRecord { fields, .. } = payload else {
+                        unreachable!("mapped prefix envelope")
+                    };
+                    fields[0].1.clone()
+                } else {
+                    payload.clone()
+                };
+                let mapped = self.temporary(mapped_ty, false, "#mapped argument");
                 block.locals.push(mapped);
                 let mut returned = self.mapper_arm(1, call_result, span);
                 returned.body.statements.push(Statement::Assign {
                     local: finished,
                     value: boolean(true),
                 });
+                let completed = if mapper.forward_fixed {
+                    self.mapped_prefix_arm(payload, mapped, &values[fixed_start..first], span)
+                } else {
+                    self.mapper_arm(0, Some(mapped), span)
+                };
                 stage.statements.push(Statement::Match {
                     value: outcome,
-                    arms: vec![self.mapper_arm(0, Some(mapped), span), returned],
+                    arms: vec![completed, returned],
                 });
                 values.push(self.local(mapped, span));
                 terminal_mapper = mapper.terminates;
@@ -143,7 +202,11 @@ impl Checker<'_, '_> {
 
         if let Some(function) = call.target.filter(|_| !terminal_mapper) {
             let mut invoke = empty_block();
-            let kind = mapped_target(function, receiver_binding, values);
+            let kind = mapped_target(
+                function,
+                receiver_binding,
+                values.into_iter().chain(witnesses),
+            );
             let value = expression(call.result.clone(), kind, span);
             invoke.statements.push(match call_result {
                 Some(local) => Statement::Assign { local, value },
@@ -169,6 +232,60 @@ impl Checker<'_, '_> {
             )
         } else {
             body
+        }
+    }
+
+    fn mapped_prefix_arm(
+        &mut self,
+        payload: &Type,
+        mapped: usize,
+        fixed: &[Expression],
+        span: Span,
+    ) -> ir::Arm {
+        let binding = self.temporary(payload.clone(), false, "#mapped prefix");
+        let field = |index, ty| {
+            expression(
+                ty,
+                IrExpr::CellRecordField {
+                    receiver: Box::new(self.local(binding, span)),
+                    field: index,
+                },
+                span,
+            )
+        };
+        let Type::CellRecord { fields, .. } = payload else {
+            unreachable!("mapped prefix envelope")
+        };
+        let mut body = empty_block();
+        body.locals.push(binding);
+        body.statements.push(Statement::Assign {
+            local: mapped,
+            value: field(0, fields[0].1.clone()),
+        });
+        for (index, existing) in fixed.iter().enumerate() {
+            let IrExpr::Local(local) = existing.kind else {
+                unreachable!("fixed arguments are staged in local bindings")
+            };
+            let slot = index * 2 + 1;
+            let value = field(slot, fields[slot].1.clone());
+            let grant = read(field(slot + 1, Type::Cell(Scalar::Bool)));
+            let value = expression(
+                value.ty.clone(),
+                IrExpr::IfValue {
+                    condition: Box::new(grant),
+                    then_block: empty_block(),
+                    then_value: Box::new(cell(value.clone(), true)),
+                    else_block: empty_block(),
+                    else_value: Box::new(value),
+                },
+                span,
+            );
+            body.statements.push(Statement::Assign { local, value });
+        }
+        ir::Arm {
+            variant: Some(0),
+            bindings: vec![Some(binding)],
+            body,
         }
     }
 

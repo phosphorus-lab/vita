@@ -7,13 +7,14 @@ pub(super) struct Mapper {
     pub outcome: Type,
     pub terminates: bool,
     pub may_return: bool,
+    pub forward_fixed: bool,
 }
 
-pub(super) struct MapperDraft<'a> {
+pub(super) struct MapperDraft {
     ordinal: usize,
     input: Type,
     element: Type,
-    arm: &'a ast::MappingArm,
+    arm: ast::MappingArm,
     terminates: bool,
 }
 
@@ -69,28 +70,101 @@ fn mapping_prefix_names<'a>(params: &'a [ast::Param], pack: &'a ast::Variadic) -
         .collect()
 }
 
-fn fixed_mapper_slots(params: &[ast::Param]) -> std::ops::Range<usize> {
+fn first_forwarded_parameter(function: &ast::Function) -> usize {
     usize::from(
-        params
-            .first()
-            .is_some_and(|param| param.name == records::RECEIVER),
-    )..params.len()
+        !function.name.starts_with(records::SCALAR_METHOD)
+            && function
+                .params
+                .first()
+                .is_some_and(|param| param.name == records::RECEIVER),
+    )
 }
 
-pub(super) struct ParameterSetup<'a> {
+fn mapped_payload_type(fixed: &[Type], element: Type) -> Type {
+    if fixed.is_empty() {
+        return element;
+    }
+    let mut fields = vec![("element".into(), element)];
+    for (index, ty) in fixed.iter().enumerate() {
+        fields.push((format!("binding{index}"), return_abi(ty.clone(), false)));
+        fields.push((format!("grant{index}"), Type::Cell(Scalar::Bool)));
+    }
+    Type::CellRecord {
+        name: "#mapped-prefix".into(),
+        fields,
+    }
+}
+
+// Only writes to a binding slot can change the cell or its grant. A shared
+// write through a slot can already be observed through the old cell.
+fn fixed_place(value: &Expr, fixed: &[&str]) -> bool {
+    match &value.kind {
+        ExprKind::Name(path) => matches!(path.as_slice(), [name] if fixed.contains(&name.as_str())),
+        ExprKind::Index { base, .. } | ExprKind::Share(base) => fixed_place(base, fixed),
+        ExprKind::Field { receiver, .. } => receiver
+            .as_deref()
+            .is_some_and(|base| fixed_place(base, fixed)),
+        _ => false,
+    }
+}
+
+fn may_rebind_fixed(value: &Expr, fixed: &[&str]) -> bool {
+    let nested = |value: &Expr| may_rebind_fixed(value, fixed);
+    returns::find_operand(value, |value| nested(value).then_some(())).is_some()
+        || match &value.kind {
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                    fixed_place(callee, fixed)
+                }
+                _ => true,
+            },
+            ExprKind::Block(block) => block_may_rebind_fixed(block, fixed),
+            ExprKind::If { yes, no, .. } => {
+                block_may_rebind_fixed(yes, fixed) || block_may_rebind_fixed(no, fixed)
+            }
+            ExprKind::Match { cases, .. } => cases.iter().any(|case| nested(&case.body)),
+            _ => false,
+        }
+}
+
+fn block_may_rebind_fixed(block: &ast::Block, fixed: &[&str]) -> bool {
+    let nested = |value: &Expr| may_rebind_fixed(value, fixed);
+    let branch = |block: &ast::Block| block_may_rebind_fixed(block, fixed);
+    block.statements.iter().any(|statement| match statement {
+        Stmt::Assign { target, value, .. } => {
+            (!matches!(target.kind, ExprKind::Share(_)) && fixed_place(target, fixed))
+                || nested(target)
+                || nested(value)
+        }
+        Stmt::Bind { value, .. } | Stmt::Expr(value) => nested(value),
+        Stmt::If { branches, fallback } => {
+            branches
+                .iter()
+                .any(|(condition, body)| nested(condition) || branch(body))
+                || fallback.as_ref().is_some_and(branch)
+        }
+        Stmt::Loop { header, body } => {
+            returns::loop_input(header).is_some_and(nested) || branch(body)
+        }
+        Stmt::Return(value) => value.as_ref().is_some_and(nested),
+        Stmt::Break | Stmt::Continue => false,
+    }) || block.tail.as_deref().is_some_and(nested)
+}
+
+pub(super) struct ParameterSetup {
     pub locals: Vec<usize>,
     pub prelude: ir::Block,
-    pub drafts: Vec<MapperDraft<'a>>,
+    pub drafts: Vec<MapperDraft>,
 }
 
 impl Checker<'_, '_> {
     #[inline(never)]
-    pub(super) fn prepare_parameters<'a>(
+    pub(super) fn prepare_parameters(
         &mut self,
-        function: &'a ast::Function,
+        function: &ast::Function,
         parameters: Vec<Type>,
         span: Span,
-    ) -> Result<ParameterSetup<'a>, Diagnostic> {
+    ) -> Result<ParameterSetup, Diagnostic> {
         let mut parameter_locals = Vec::new();
         let expanded = variadics::parameters(&function.params, parameters.len())
             .expect("call arity checked before specialization");
@@ -122,9 +196,21 @@ impl Checker<'_, '_> {
             };
             parameter_locals.push(local);
         }
+        let (witnesses, hidden) = if !pack_inputs.is_empty()
+            && function.params.iter().any(|param| {
+                param
+                    .variadic
+                    .as_ref()
+                    .is_some_and(|pack| pack.mapping.is_some())
+            }) {
+            self.dimension_parameters(function, &parameter_locals, span)?
+        } else {
+            (dimensions::Witnesses::new(), Vec::new())
+        };
         let mut setup = Vec::new();
         for (param, local) in fixed {
-            let bounds = self.capture_dimensions(param.ty.as_ref(), &mut setup)?;
+            let bounds =
+                self.capture_signature_dimensions(param.ty.as_ref(), &witnesses, &mut setup)?;
             if !bounds.is_empty() {
                 let at = param
                     .name_span
@@ -134,8 +220,11 @@ impl Checker<'_, '_> {
                 self.binding_dimensions.insert(local, bounds);
             }
         }
-        self.result_dimensions =
-            self.capture_dimensions(function.return_type.as_ref(), &mut setup)?;
+        self.result_dimensions = self.capture_signature_dimensions(
+            function.return_type.as_ref(),
+            &witnesses,
+            &mut setup,
+        )?;
         let mut prelude = ir::Block {
             statements: setup,
             locals: Vec::new(),
@@ -153,10 +242,12 @@ impl Checker<'_, '_> {
                 param,
                 &pack_inputs,
                 &mut parameter_locals,
+                &witnesses,
                 &mut prelude,
                 at,
             )?;
         }
+        parameter_locals.extend(hidden);
         Ok(ParameterSetup {
             locals: parameter_locals,
             prelude,
@@ -168,7 +259,7 @@ impl Checker<'_, '_> {
     pub(super) fn prepare_recursive_mappers(
         &mut self,
         index: usize,
-        drafts: &mut Vec<MapperDraft<'_>>,
+        drafts: Vec<MapperDraft>,
     ) -> Result<(), Diagnostic> {
         if drafts.is_empty() {
             return Ok(());
@@ -179,23 +270,24 @@ impl Checker<'_, '_> {
             .clone()
             .or_else(|| self.compiler.infer_result(index, false))
             .or_else(|| self.compiler.infer_result(index, true));
+        self.compiler.instances[index].pending_mappers = drafts;
         if let Some(ty) = provisional {
             let result = return_abi(ty, self.entry);
-            self.compiler.instances[index].result = Some(result.clone());
-            self.compiler
-                .prepare_mappers(index, std::mem::take(drafts), &result)?;
+            self.compiler.instances[index].result = Some(result);
+            self.compiler.activate_mappers(index)?;
         }
         Ok(())
     }
 
-    pub(super) fn variadic_parameter<'a>(
+    pub(super) fn variadic_parameter(
         &mut self,
-        param: &'a ast::Param,
+        param: &ast::Param,
         inputs: &[(usize, usize)],
         parameters: &mut [usize],
+        witnesses: &dimensions::Witnesses,
         setup: &mut ir::Block,
         span: Span,
-    ) -> Result<Vec<MapperDraft<'a>>, Diagnostic> {
+    ) -> Result<Vec<MapperDraft>, Diagnostic> {
         let pack = param.variadic.as_ref().unwrap();
         let element =
             self.compiler
@@ -223,13 +315,11 @@ impl Checker<'_, '_> {
                         .zip(parameters.iter())
                         .map(|(&name, &local)| (name.to_owned(), local)),
                 );
-                self.mapper_fixed = fixed_mapper_slots(&prefix);
                 self.mapper_preview = true;
                 self.scopes.push(HashMap::new());
                 self.mapping_binding(arm, input);
                 let value = self.expr(&arm.body, Some(&element))?;
                 self.scopes.pop();
-                self.mapper_fixed = 0..0;
                 self.mapper_preview = false;
                 self.scopes[0] = scope;
                 let terminates = expression_terminates(&value);
@@ -237,7 +327,7 @@ impl Checker<'_, '_> {
                     ordinal,
                     input: actual,
                     element: element.clone(),
-                    arm,
+                    arm: arm.clone(),
                     terminates,
                 });
                 if terminates {
@@ -260,8 +350,45 @@ impl Checker<'_, '_> {
             values.push(cell(self.local(local, span), false));
         }
         let ty = array_type(element, Some(inputs.len()), span)?;
-        self.bind_variadic_shape(param, ty, values, setup, span)?;
+        self.bind_variadic_shape(param, ty, values, witnesses, setup, span)?;
         Ok(drafts)
+    }
+
+    pub(super) fn preview_partial_mapping(
+        &self,
+        call: &super::variadic_call::PartialCall<'_>,
+        span: Span,
+    ) -> Result<Option<Type>, Diagnostic> {
+        let function = &self.compiler.functions[call.declaration];
+        let Some((ordinal, arms)) =
+            function
+                .params
+                .iter()
+                .enumerate()
+                .find_map(|(ordinal, param)| {
+                    Some((ordinal, param.variadic.as_ref()?.mapping.as_ref()?))
+                })
+        else {
+            return Ok(None);
+        };
+        let count = call.total - (function.params.len() - 1);
+        for actual in call.parameters.iter().skip(ordinal).take(count) {
+            let arm = self
+                .compiler
+                .select_mapping_arm(arms, actual, call.generics, span)?;
+            if returns::contains_return(&arm.body) {
+                let annotation = function
+                    .return_type
+                    .as_ref()
+                    .map(|ty| self.compiler.binding_annotation(ty, call.generics, span))
+                    .transpose()?;
+                let result = annotation
+                    .or_else(|| call.expected.cloned())
+                    .unwrap_or(Type::Unit);
+                return Ok(Some(return_abi(result, false)));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn partial_mappers(
@@ -312,7 +439,6 @@ impl Checker<'_, '_> {
         for (name, ty) in prefix_names.into_iter().zip(parameters) {
             draft_checker.declare(name, return_abi(ty.clone(), false), span)?;
         }
-        draft_checker.mapper_fixed = fixed_mapper_slots(prefix);
         draft_checker.mapper_preview = true;
         let mut drafts = Vec::new();
         for (ordinal, actual) in parameters.iter().enumerate().take(end).skip(pack_ordinal) {
@@ -328,7 +454,7 @@ impl Checker<'_, '_> {
                 ordinal,
                 input: actual,
                 element: element.clone(),
-                arm,
+                arm: arm.clone(),
                 terminates,
             });
             if terminates {
@@ -345,6 +471,41 @@ impl Checker<'_, '_> {
         let mappers = self.compiler.reserve_mappers(&owner, &drafts)?;
         self.compiler.compile_mappers(&owner, drafts, &mappers)?;
         Ok(Some((mappers, result)))
+    }
+
+    fn mapped_payload(
+        &mut self,
+        value: Expression,
+        payload: &Type,
+        fixed: &[usize],
+        span: Span,
+    ) -> Expression {
+        if fixed.is_empty() {
+            return value;
+        }
+        let Type::CellRecord { fields, .. } = payload else {
+            unreachable!("mapped prefix envelope")
+        };
+        // Evaluate the mapping before reading its final fixed bindings.
+        let element = self.temporary(fields[0].1.clone(), false, "#mapped element");
+        let mut setup = empty_block();
+        setup.locals.push(element);
+        setup.statements.push(Statement::Initialize {
+            local: element,
+            value: cell(value, false),
+        });
+        let mut values = vec![self.local(element, span)];
+        for &binding in fixed {
+            let value = self.local(binding, span);
+            let grant = expression(
+                Type::Scalar(Scalar::Bool),
+                IrExpr::CellGrant(Box::new(value.clone())),
+                span,
+            );
+            values.extend([value, cell(grant, false)]);
+        }
+        let payload = expression(payload.clone(), IrExpr::CellRecordNew(values), span);
+        block_value(setup, payload, span)
     }
 
     fn mapping_binding(&mut self, arm: &ast::MappingArm, input: usize) {
@@ -377,17 +538,52 @@ pub(super) struct MapperOwner<'a> {
 }
 
 impl Compiler<'_> {
-    #[inline(never)]
-    pub(super) fn prepare_mappers(
+    pub(super) fn preview_mapping_call(
         &mut self,
-        index: usize,
-        drafts: Vec<MapperDraft<'_>>,
-        result: &Type,
-    ) -> Result<(), Diagnostic> {
+        declaration: usize,
+        parameters: &[Type],
+        generics: &HashMap<String, Type>,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        let function = &self.functions[declaration];
+        self.classes.check_bounds(function, generics, span)?;
+        if let Some(&index) = self.active_calls.iter().find(|&&index| {
+            let instance = &self.instances[index];
+            !instance.synthetic && instance.declaration == declaration
+        }) {
+            let instance = &self.instances[index];
+            check_recursive_call(
+                function,
+                instance.parameters == parameters && &instance.generics == generics,
+                span,
+            )?;
+        }
+        self.infer_signature(declaration, parameters, generics, false)
+            .or_else(|| self.infer_signature(declaration, parameters, generics, true))
+            .or_else(|| expected.cloned())
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    span,
+                    format!(
+                        "cannot infer the return type of `{}`; add a return type",
+                        function.name
+                    ),
+                )
+            })
+    }
+
+    #[inline(never)]
+    pub(super) fn activate_mappers(&mut self, index: usize) -> Result<(), Diagnostic> {
+        let drafts = std::mem::take(&mut self.instances[index].pending_mappers);
         if drafts.is_empty() {
             return Ok(());
         }
         let instance = &self.instances[index];
+        let result = instance
+            .result
+            .clone()
+            .expect("mapper requires the resolved callee result");
         let declaration = instance.declaration;
         let parameters = instance.parameters.clone();
         let generics = instance.generics.clone();
@@ -395,7 +591,7 @@ impl Compiler<'_> {
             declaration,
             parameters: &parameters,
             generics: &generics,
-            result,
+            result: &result,
         };
         let mappers = self.reserve_mappers(&owner, &drafts)?;
         self.instances[index].mappers = mappers.clone();
@@ -405,31 +601,49 @@ impl Compiler<'_> {
     pub(super) fn reserve_mappers(
         &mut self,
         owner: &MapperOwner<'_>,
-        drafts: &[MapperDraft<'_>],
+        drafts: &[MapperDraft],
     ) -> Result<Vec<Mapper>, Diagnostic> {
         let result = owner.result;
+        let function = &self.functions[owner.declaration];
+        let first = function
+            .params
+            .iter()
+            .position(|param| param.variadic.is_some())
+            .unwrap();
+        let fixed_start = first_forwarded_parameter(function);
+        let prefix_names = mapping_prefix_names(
+            &function.params[..first],
+            function.params[first].variadic.as_ref().unwrap(),
+        );
+        let fixed_names = &prefix_names[fixed_start..];
         let mut mappers = Vec::new();
         for draft in drafts {
             let span = self.locations.span(draft.arm.body.span.start);
+            let forward_fixed =
+                !fixed_names.is_empty() && may_rebind_fixed(&draft.arm.body, fixed_names);
+            let fixed = if forward_fixed {
+                &owner.parameters[fixed_start..first]
+            } else {
+                &[]
+            };
             let variants = vec![
                 (
                     "Mapped".into(),
-                    Some(return_abi(draft.element.clone(), false)),
+                    Some(mapped_payload_type(
+                        fixed,
+                        return_abi(draft.element.clone(), false),
+                    )),
                 ),
                 (
                     "Returned".into(),
                     (*result != Type::Unit).then(|| result.clone()),
                 ),
             ];
-            let name = format!(
-                "{}#mapper.{}",
-                self.functions[owner.declaration].name, draft.ordinal
-            );
             let previous = self.instances.iter().enumerate().find(|(_, instance)| {
                 instance.synthetic && instance.declaration == owner.declaration
                     && instance.parameters == owner.parameters
                     && &instance.generics == owner.generics
-                    && instance.body.as_ref().is_some_and(|body| body.name == name)
+                    && instance.mapper_ordinal == Some(draft.ordinal)
                     && matches!(&instance.result, Some(Type::CellEnum { variants: existing, .. }) if *existing == variants)
             });
             if let Some((id, instance)) = previous {
@@ -439,6 +653,7 @@ impl Compiler<'_> {
                     outcome: instance.result.clone().unwrap(),
                     terminates: draft.terminates,
                     may_return: returns::contains_return(&draft.arm.body),
+                    forward_fixed,
                 });
                 continue;
             }
@@ -454,7 +669,9 @@ impl Compiler<'_> {
             let generics = owner.generics.clone();
             self.instances.push(Instance {
                 synthetic: true,
+                mapper_ordinal: Some(draft.ordinal),
                 mappers: Vec::new(),
+                pending_mappers: Vec::new(),
                 worker_effect: None,
                 call_depth: 1,
                 callees: Vec::new(),
@@ -471,6 +688,7 @@ impl Compiler<'_> {
                 outcome,
                 terminates: draft.terminates,
                 may_return: returns::contains_return(&draft.arm.body),
+                forward_fixed,
             });
         }
         Ok(mappers)
@@ -479,7 +697,7 @@ impl Compiler<'_> {
     pub(super) fn compile_mappers(
         &mut self,
         owner: &MapperOwner<'_>,
-        drafts: Vec<MapperDraft<'_>>,
+        drafts: Vec<MapperDraft>,
         mappers: &[Mapper],
     ) -> Result<(), Diagnostic> {
         let function = &self.functions[owner.declaration];
@@ -487,7 +705,7 @@ impl Compiler<'_> {
         for (draft, assigned) in drafts.into_iter().zip(mappers) {
             let span = self.locations.span(draft.arm.body.span.start);
             let id = assigned.function;
-            if self.instances[id].body.is_some() {
+            if self.instances[id].body.is_some() || self.active_calls.contains(&id) {
                 if let Some(&parent) = self.active_calls.last() {
                     self.instances[parent].callees.push((id, span));
                 }
@@ -518,19 +736,40 @@ impl Compiler<'_> {
                 let local = mapper.declare(name, return_abi(ty.clone(), false), span)?;
                 parameters.push(local);
             }
-            mapper.mapper_fixed = fixed_mapper_slots(prefix);
             let input = mapper.temporary(draft.input, true, "#argument");
             parameters.push(input);
+            let (witnesses, hidden) = mapper.dimension_parameters(function, &parameters, span)?;
+            let mut setup = Vec::new();
+            mapper.check_mapper_dimensions(
+                function,
+                &parameters[..ordinal],
+                &witnesses,
+                returns::contains_return(&draft.arm.body),
+                &mut setup,
+                span,
+            )?;
+            parameters.extend(hidden);
             mapper.scopes.push(HashMap::new());
-            mapper.mapping_binding(draft.arm, input);
+            mapper.mapping_binding(&draft.arm, input);
             let value = mapper.expr(&draft.arm.body, Some(&draft.element))?;
             let statement = if expression_terminates(&value) {
                 Statement::Evaluate(value)
             } else {
+                let Type::CellEnum { variants, .. } = outcome else {
+                    unreachable!("checked mapper outcome")
+                };
+                let payload = variants[0].1.as_ref().unwrap();
+                let fixed = &parameters[first_forwarded_parameter(function)..ordinal];
+                let value = if assigned.forward_fixed {
+                    mapper.mapped_payload(value, payload, fixed, span)
+                } else {
+                    value
+                };
                 Statement::Return(mapping_outcome(outcome.clone(), false, value, span))
             };
+            setup.push(statement);
             let body = ir::Block {
-                statements: vec![statement],
+                statements: setup,
                 locals: Vec::new(),
                 returns: true,
             };

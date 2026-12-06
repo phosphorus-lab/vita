@@ -166,6 +166,7 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
         | ExpressionKind::CellRead(value)
         | ExpressionKind::CTextCall { value, .. }
         | ExpressionKind::CellAccess { cell: value, .. }
+        | ExpressionKind::CellGrant(value)
         | ExpressionKind::Length(value)
         | ExpressionKind::Field { base: value, .. }
         | ExpressionKind::Try(value, _)

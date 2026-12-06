@@ -1495,6 +1495,43 @@ mod tests {
     }
 
     #[test]
+    fn mapped_worker_links_once_for_local_and_imported_calls() {
+        let scratch = Scratch::new();
+        let app = scratch.planet("app");
+        let tasks = scratch.planet("tasks");
+        fs::write(
+            tasks.join("lib.vita"),
+            r#"
+            #stdlib::thread;
+            @fn work(xs: i64... => { i64(n) => n + 1i64 }) { xs[0] }
+            @fn local() { thread::parallel(work, 1, 2)[0] }
+        "#,
+        )
+        .unwrap();
+        fs::write(
+            app.join("venus.toml"),
+            "[dependencies]\ntasks = \"../tasks\"\n",
+        )
+        .unwrap();
+        let source = "#tasks; #stdlib::thread; print(tasks::local()); print(thread::parallel(tasks::work, 3, 4)[0]);";
+        let (program, provenance) = prepare_path(&app.join("main.vita"), source, None, false)
+            .unwrap()
+            .lower()
+            .unwrap();
+        let workers: Vec<_> = program
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, function)| function.name.ends_with("#parallel"))
+            .collect();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(provenance.owners[workers[0].0], tasks.to_str().unwrap());
+        let (result, output) = crate::interpreter::execute(&program, 10_000);
+        result.unwrap();
+        assert_eq!(output, "2\n4\n");
+    }
+
+    #[test]
     fn stable_specialized_keys_survive_import_reordering() {
         let scratch = Scratch::new();
         let app = scratch.planet("app");

@@ -419,6 +419,41 @@ fn worker_groups_snapshot_slices_and_return_results_in_input_order() {
 }
 
 #[test]
+fn direct_mapped_workers_apply_mapping_to_each_runtime_input() {
+    assert_modes(
+        r#"
+        #stdlib::thread;
+        fn work(items: i64... => {
+            i64(n) => { ? n < 0 { return -99i64; } &n += 1; n },
+        }) -> i64 {
+            items[0] * 2
+        }
+        $source: i64[] = [0, 20, -1, 3];
+        $results = thread::parallel(work, source[1..4]);
+        print(results[0]);
+        print(results[1]);
+        print(results[2]);
+        print(source[1]);
+        print(thread::parallel(work, 10, 5)[1]);
+        print(thread::parallel(work, source[1..1]).len());
+        "#,
+        "42\n-99\n8\n20\n12\n0\n",
+    );
+}
+
+#[test]
+fn direct_mapped_worker_effect_checks_follow_the_mapper_and_body() {
+    for declaration in [
+        "fn work(items:i64... => { i64(n) => { print(n); n } }) -> i64 { items[0] }",
+        "fn work(items:i64... => { i64(n) => n }) -> i64 { print(items[0]); items[0] }",
+    ] {
+        let source = format!("#stdlib::thread; {declaration} thread::parallel(work, 1, 2);");
+        let error = vita::redesign::check(&source).unwrap_err();
+        assert!(error.message.contains("console output"), "{error}");
+    }
+}
+
+#[test]
 fn partial_group_launch_joins_without_invoking_callbacks() {
     let dir = Scratch::new();
     std::fs::write(dir.0.join("fail.vita"),

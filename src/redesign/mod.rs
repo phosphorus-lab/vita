@@ -231,7 +231,9 @@ const MAX_LOWERING_DEPTH: usize = 32;
 
 struct Instance {
     synthetic: bool,
+    mapper_ordinal: Option<usize>,
     mappers: Vec<variadics::Mapper>,
+    pending_mappers: Vec<variadics::MapperDraft>,
     worker_effect: Option<String>,
     call_depth: usize,
     callees: Vec<(usize, Span)>,
@@ -292,11 +294,10 @@ impl Compiler<'_> {
         self.classes.check_bounds(function, &generics, span)?;
         // A recursive edge calls the existing instance with its resolved ABI.
         // Check active declarations first, even if another specialization is cached.
-        if let Some(&index) = self
-            .active_calls
-            .iter()
-            .find(|&&index| self.instances[index].declaration == declaration)
-        {
+        if let Some(&index) = self.active_calls.iter().find(|&&index| {
+            let instance = &self.instances[index];
+            !instance.synthetic && instance.declaration == declaration
+        }) {
             let active = &self.instances[index];
             check_recursive_call(
                 function,
@@ -312,6 +313,7 @@ impl Compiler<'_> {
                     )))?;
                 self.instances[index].result = Some(return_abi(ty, false));
             }
+            self.activate_mappers(index)?;
             return Ok(index);
         }
         if let Some(index) = self.instances.iter().position(|instance| {
@@ -351,7 +353,9 @@ impl Compiler<'_> {
         let index = self.instances.len();
         self.instances.push(Instance {
             synthetic: false,
+            mapper_ordinal: None,
             mappers: Vec::new(),
+            pending_mappers: Vec::new(),
             worker_effect: None,
             call_depth: 1,
             callees: Vec::new(),
@@ -367,9 +371,9 @@ impl Compiler<'_> {
         let variadics::ParameterSetup {
             locals: parameter_locals,
             prelude,
-            mut drafts,
+            drafts,
         } = checker.prepare_parameters(function, parameters, span)?;
-        checker.prepare_recursive_mappers(index, &mut drafts)?;
+        checker.prepare_recursive_mappers(index, drafts)?;
         let mut body = if prelude.returns {
             prelude
         } else {
@@ -391,11 +395,11 @@ impl Compiler<'_> {
         }
         let result = return_abi(checker.result.clone().unwrap_or(Type::Unit), entry);
         let locals = checker.locals;
-        self.prepare_mappers(index, drafts, &result)?;
         if let Some(provisional) = &self.instances[index].result {
             require_type(Some(&source_type(provisional)), &source_type(&result), span)?;
         }
         self.instances[index].result = Some(result.clone());
+        self.activate_mappers(index)?;
         self.instances[index].body = Some(ir::Function {
             name: function.name.clone(),
             parameters: parameter_locals,
@@ -467,7 +471,6 @@ enum Tail {
 
 struct Checker<'a, 'b> {
     mapped_return: Option<Type>,
-    mapper_fixed: std::ops::Range<usize>,
     mapper_preview: bool,
     lowering_depth: usize,
     compiler: &'a mut Compiler<'b>,
@@ -494,7 +497,6 @@ impl<'a, 'b> Checker<'a, 'b> {
     ) -> Self {
         Self {
             mapped_return: None,
-            mapper_fixed: 0..0,
             mapper_preview: false,
             lowering_depth: 0,
             module: compiler
@@ -987,7 +989,6 @@ impl<'a, 'b> Checker<'a, 'b> {
         let operation = compound(op);
         if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
             let (local, path, ty) = self.place(target)?;
-            self.check_mapper_write(local, shared, span)?;
             if operation.is_none() && (!shared || !matches!(ty, Type::Cell(_))) {
                 let mut value = cell(self.expr(value, Some(&source_type(&ty)))?, false);
                 if matches!(ty, Type::CellArray(..))
@@ -1033,7 +1034,6 @@ impl<'a, 'b> Checker<'a, 'b> {
             ));
         };
         let local = self.lookup(path, span)?;
-        self.check_mapper_write(local, shared, span)?;
         self.hover_local(target.span, local);
         let declared = self.locals[local].ty.clone();
         let Type::Cell(scalar) = declared else {
@@ -1088,16 +1088,6 @@ impl<'a, 'b> Checker<'a, 'b> {
             local,
             value: cell(value, false),
         })
-    }
-
-    fn check_mapper_write(&self, local: usize, shared: bool, span: Span) -> Result<(), Diagnostic> {
-        if !shared && self.mapper_fixed.contains(&local) {
-            return Err(Diagnostic::new(
-                span,
-                "ordinary writes to fixed parameters in a variadic mapper are unsupported; use a shared write with `&`",
-            ));
-        }
-        Ok(())
     }
 
     fn scalar(&mut self, value: &Expr, expected: Option<Scalar>) -> Result<Expression, Diagnostic> {
@@ -2169,12 +2159,19 @@ impl<'a, 'b> Checker<'a, 'b> {
             // Only the type is inspected during a probe. This expression is discarded.
             return Ok(expression(return_abi(ty, false), IrExpr::Unit, span));
         }
-        let needs_mappers = template.params.iter().any(|param| {
-            param
-                .variadic
-                .as_ref()
-                .is_some_and(|pack| pack.mapping.is_some())
-        }) && parameters.len() >= template.params.len();
+        if self.mapper_preview {
+            // Previewing an arm only establishes its type and control flow.
+            // Checking another body here can re-enter the current function
+            // before its mapper signatures have been registered.
+            let ty = self.compiler.preview_mapping_call(
+                function,
+                &parameters,
+                &generics,
+                expected,
+                span,
+            )?;
+            return Ok(expression(return_abi(ty, false), IrExpr::Unit, span));
+        }
         let function = self
             .compiler
             .ensure(function, parameters, generics, expected, span)?;
@@ -2196,15 +2193,6 @@ impl<'a, 'b> Checker<'a, 'b> {
             lowered.insert(0, cell(value, false));
         }
         let mappers = self.compiler.instances[function].mappers.clone();
-        if needs_mappers && mappers.is_empty() {
-            if self.mapper_preview {
-                return Ok(expression(result, IrExpr::Unit, span));
-            }
-            return Err(Diagnostic::new(
-                span,
-                "cannot establish the mapping ABI for this recursive call",
-            ));
-        }
         if !mappers.is_empty() {
             return Ok(self.mapped_call(
                 receiver,
@@ -2531,6 +2519,7 @@ fn expression_terminates(value: &Expression) -> bool {
             ..
         } => expression_terminates(condition) || then_block.returns && else_block.returns,
         IrExpr::CellAccess { cell: value, .. }
+        | IrExpr::CellGrant(value)
         | IrExpr::CellNew(value)
         | IrExpr::CellRead(value)
         | IrExpr::CTextCall { value, .. }

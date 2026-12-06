@@ -174,3 +174,88 @@ fn a_conditional_mapper_return_can_skip_the_callers_returning_argument() {
         "20\n10\n",
     );
 }
+
+#[test]
+fn a_mapping_arm_can_recurse_through_another_function_body() {
+    assert_output(
+        r#"
+        fn steps(n: i32, xs: i32... => {
+            Integer(x) => n == 0 ? { x }! { bridge(n - 1, x) + 1 },
+        }) -> i32 {
+            xs[0]
+        }
+        fn bridge(n: i32, x: i32) -> i32 {
+            steps(n, x)
+        }
+        print(steps(4, 0));
+        "#,
+        "4\n",
+    );
+}
+
+#[test]
+fn mutually_recursive_mapping_arms_infer_their_function_results() {
+    assert_output(
+        r#"
+        fn left(n: i32, xs: i32... => {
+            Integer(x) => n == 0 ? { x }! { right(n - 1, x) + 1 },
+        }) {
+            xs[0]
+        }
+        fn right(n: i32, xs: i32... => {
+            Integer(x) => n == 0 ? { x }! { left(n - 1, x) + 1 },
+        }) {
+            xs[0]
+        }
+        print(left(5, 3));
+        "#,
+        "8\n",
+    );
+}
+
+#[test]
+fn recursive_conversions_still_require_an_inferable_result() {
+    let failure = vita::redesign::check(
+        r#"
+        fn first(xs: i32... => { Integer(x) => x }) { second(xs[0]) }
+        fn second(x: i32) { first(x) }
+        first(1);
+        "#,
+    )
+    .unwrap_err();
+    assert!(failure.to_string().contains("cannot infer the return type"));
+}
+
+#[test]
+fn recursive_mapper_can_call_with_a_later_returning_argument() {
+    assert_output(
+        r#"
+        fn fold(n: i32, xs: i32... => {
+            Integer(x) => n == 0 ? { x }! { fold(n - 1, x, { return 77; }) },
+        }) -> i32 {
+            xs[0]
+        }
+        print(fold(2, 4));
+        "#,
+        "77\n",
+    );
+}
+
+#[test]
+fn caller_result_context_can_resolve_a_recursive_mapper_abi() {
+    let program = vita::redesign::check(
+        r#"
+        fn recurse(xs: i32... => { str(text) => 1 }) {
+            recurse("again")
+        }
+        $result: i32 = recurse("first");
+        "#,
+    )
+    .unwrap();
+    assert!(
+        program
+            .functions
+            .iter()
+            .any(|function| function.name == "recurse#mapper.0")
+    );
+}

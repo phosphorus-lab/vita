@@ -425,6 +425,7 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
         | ExpressionKind::CellRead(value)
         | ExpressionKind::CTextCall { value, .. }
         | ExpressionKind::CellAccess { cell: value, .. }
+        | ExpressionKind::CellGrant(value)
         | ExpressionKind::Length(value)
         | ExpressionKind::Field { base: value, .. }
         | ExpressionKind::Try(value, _)

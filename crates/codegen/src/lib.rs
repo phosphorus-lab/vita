@@ -479,6 +479,7 @@ fn may_replace_map(expression: &Expression) -> bool {
         | Try(value, _)
         | ReleaseCells { value, .. }
         | CellAccess { cell: value, .. }
+        | CellGrant(value)
         | CellRecordField {
             receiver: value, ..
         }
@@ -2630,6 +2631,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             ExpressionKind::CellAccess { cell, shared } => {
                 let cell = self.expression(cell)?;
                 self.value(format!("insertvalue {{ ptr, i1 }} {cell}, i1 {shared}, 1"))
+            }
+            ExpressionKind::CellGrant(cell) => {
+                let value = self.expression(cell)?;
+                let (pointer, grant) = self.cell_pointer_and_grant(&value);
+                self.release_reference(&pointer, &cell.ty);
+                grant
             }
             ExpressionKind::BlockValue { block, value } => self.block_value(block, value)?,
             ExpressionKind::IfValue {

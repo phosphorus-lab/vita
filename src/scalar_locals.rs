@@ -371,6 +371,7 @@ impl Rewriter {
             }
             CellNew(value)
             | CellAccess { cell: value, .. }
+            | CellGrant(value)
             | CTextCall { value, .. }
             | UnwrapResult(value)
             | CellArrayLength(value)
