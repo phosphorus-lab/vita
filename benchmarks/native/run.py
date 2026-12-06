@@ -65,6 +65,9 @@ def compile_case(work, case, n, args):
     commands = [[args.cc, *c_flags(case), c_source, "-lm", "-o", binaries["c"]],
                 [args.rustc, *RUST_FLAGS, rust_source, "-o", binaries["rust"]],
                 [args.vitac, "-O2", vita_source, "-o", binaries["vita"]]]
+    if args.baseline_vitac:
+        binaries["vita_baseline"] = work / "vita_baseline"
+        commands.append([args.baseline_vitac, "-O2", vita_source, "-o", binaries["vita_baseline"]])
     for command in commands:
         subprocess.run(command, check=True)
     return binaries
@@ -159,6 +162,7 @@ def main():
     p.add_argument("--verify-only", action="store_true", help="compile and compare checksums at small sizes by default")
     p.add_argument("--output", type=Path, help="new directory for versioned results (required for timing)")
     p.add_argument("--vitac", default=str(ROOT / "target/release/vitac"))
+    p.add_argument("--baseline-vitac", help="also build and measure with a previous vitac binary")
     p.add_argument("--cc", default="clang")
     p.add_argument("--rustc", default="rustc")
     p.add_argument("--hyperfine", default="hyperfine")
@@ -195,6 +199,8 @@ def main():
         "rust": capture(args.rustc, "-Vv"),
         "llvm_backend": capture("clang", "--version").splitlines()[0],
     }
+    if args.baseline_vitac:
+        versions["vita_baseline"] = capture(args.baseline_vitac, "--version")
     cpuinfo = Path("/proc/cpuinfo").read_text().splitlines()
     cpu_model = next(line.split(":", 1)[1].strip() for line in cpuinfo if line.startswith("model name"))
     report = {
@@ -207,6 +213,9 @@ def main():
         "warmup": args.warmup, "runs": args.runs, "perf_runs": args.perf_runs,
         "flags": {"vita": ["-O2"], "c": C_FLAGS, "rust": RUST_FLAGS}, "cases": {},
     }
+    if args.baseline_vitac:
+        report["baseline_vitac_sha256"] = digest(Path(shutil.which(args.baseline_vitac)).resolve())
+        report["flags"]["vita_baseline"] = ["-O2"]
     if args.cpu is not None:
         sysfs = Path(f"/sys/devices/system/cpu/cpu{args.cpu}/cpufreq")
         for field in ["scaling_governor", "energy_performance_preference"]:
