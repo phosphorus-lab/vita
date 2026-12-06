@@ -82,11 +82,21 @@ $score = grade => {
 };
 ```
 
-As an expression, the match yields the selected case's value and must cover every possible input. Cases for both `true` and `false` cover a `bool`. A standalone match runs the selected case for its effects.
+Use `|` to give alternatives for a single subject. A multi-subject match uses a parenthesized list of subjects and one comma-separated pattern per subject in each case. Subjects are evaluated once, from left to right. All patterns in a case must match their corresponding subjects.
+
+```text
+$label = (count, ready) => {
+    1 | 2, true => "ready",
+    _, false    => "waiting",
+    _, _        => "other",
+};
+```
+
+A value-producing match yields the selected case's value and must cover every possible combination of its subjects. Cases for both `true` and `false` cover a `bool`. A standalone match runs the selected case for its effects and may leave some inputs uncovered.
 
 ### Enum variants and payloads
 
-An enum variant can carry a value. In a match pattern such as `Reading::Ready(n)`, the name `n` binds the payload for the duration of that case. Matching both variants of `Reading` covers every possible value.
+An enum variant can carry a value. In a match pattern such as `Reading::Ready(n)`, the name `n` binds the payload for the duration of that case. Matching both variants of `Reading` covers every possible value. Alternatives in the same pattern must introduce the same payload binding with the same type.
 
 ```text
 enum Reading {
@@ -346,6 +356,30 @@ counter.get(); // 11
 ```
 
 In the same example, an ordinary `n += 1;` would detach `n` on write. If a later ordinary field update instead detaches `counter.value`, `n` still refers to the cell that the first `get()` returned.
+
+## Variadic parameters
+
+A function can declare one variadic parameter. In `fn show(head: str, items: i32..., tail: str)`, the first and last arguments bind to `head` and `tail`. The remaining arguments form the array `items`, which can be empty.
+
+A mapping after `...` converts each argument to the declared element type. For example:
+
+```vita
+fn show(items: str... => {
+    String(m) => m,
+    Integer(m) | Boolean(m) => str::format("{}", m),
+}, end: str) {
+    * $item:items { print(item); }
+    print(end);
+}
+
+show("answer", 42, true, "done");
+```
+
+The compiler selects the first arm matching the argument's static type. Each alternative in an arm binds the same name. Patterns can name a concrete type, an implemented class, or a built-in group. `Number` covers `Integer` (including `SignedInteger` and `UnsignedInteger`) and `Float`. `Literal` covers `Number`, `String`, `Character`, and `Boolean`. Use `String(m) | Character(m) | Boolean(m)` to select just those three groups. An argument with no matching arm is a compile-time error. A final `_(m)` captures any remaining value and `_` discards it.
+
+Arguments are evaluated from left to right. Each variadic argument is mapped before the next argument is evaluated. A `return` inside the mapping exits the called function and skips subsequent arguments. A `return` in an argument expression exits the caller. A mapping can read a fixed parameter that appears before the pack. Use an explicit shared write such as `&count += 1` to update that parameter. Fixed parameters after the pack become available in the function body.
+
+A mapped function can call itself. The compiler reports an error for a recursive cycle if it cannot establish the mapper signature before checking the recursive call. For `thread::parallel`, use a named worker with an ordinary input parameter. Its body can call mapped functions subject to the usual worker effect checks.
 
 ## Anonymous functions
 
