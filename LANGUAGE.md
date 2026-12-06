@@ -282,6 +282,8 @@ b[1] += 5;   // a[1] = 20, b[1] = 25
 
 A slice such as `a[0..2]` initially shares the current cells of elements `0` and `1`. The range excludes its upper endpoint. A write through a slice uses the same ordinary and shared update rules as array indexing.
 
+For a `str`, `text[start..end]` returns a `str` using the same half-open UTF-8 byte range as `text.slice(start, end)`. Both endpoints must be character boundaries. For example, `"AกB"[1..4]` gives `"ก"`. An invalid range raises the same UTF-8 slice error as the method.
+
 Both endpoints of `a[start..end]` have type `usize`. The range is valid when `start <= end <= len`, where `len` is the length of the view being sliced. Equal endpoints give an empty slice, including `a[len..len]`. A reversed range or an endpoint beyond the view's length is a bounds failure.
 
 For a three-element array, `a[1..1]` and `a[3..3]` are empty. The ranges `a[2..1]` and `a[1..4]` fail the bounds check. For an empty array, `a[0..0]` is valid.

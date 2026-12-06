@@ -120,3 +120,25 @@ fn byte_consumers_keep_checked_slice_ranges_unboxed() {
     );
     assert_program(&program, "169\n2\n");
 }
+
+#[test]
+fn bracket_string_slices_use_checked_byte_ranges() {
+    redesign_support::assert_output(
+        r#"
+        fn source() -> str { print("source"); "Aก🙂B" }
+        fn bound(n: usize) -> usize { print(n); n }
+        $text = source()[bound(1)..bound(8)];
+        print(text); print(text[0..3]); print(text[3..7].byte_len());
+        print(text[text.byte_len()..text.byte_len()] == "");
+        print(["May"][0][0..2]); print("Hi"[0..2] == "Hi".slice(0, 2));
+        "#,
+        "source\n1\n8\nก🙂\nก\n4\ntrue\nMa\ntrue\n",
+    );
+    for range in ["1..2", "2..0", "0..3"] {
+        let program = vita::redesign::check(&format!(r#"print("é"[{range}]);"#)).unwrap();
+        redesign_support::assert_native_failure(
+            &program,
+            vita::diagnostic::FailureKind::InvalidUtf8Slice,
+        );
+    }
+}

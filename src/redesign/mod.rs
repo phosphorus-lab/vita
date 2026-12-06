@@ -1261,26 +1261,7 @@ impl<'a, 'b> Checker<'a, 'b> {
                 expression(Type::Scalar(Scalar::Str), IrExpr::Text(value.clone()), span)
             }
             ExprKind::Literal(Literal::Float(raw)) => scalars::float(raw, expected_scalar, span)?,
-            ExprKind::Slice { base, start, end } => {
-                let array = self.array_expression(base)?;
-                if expression_terminates(&array) {
-                    return expression_type(array, expected, span);
-                }
-                let Type::CellArray(element, _) = &array.ty else {
-                    unreachable!()
-                };
-                let start = self.scalar(start, Some(Scalar::Usize))?;
-                let end = self.scalar(end, Some(Scalar::Usize))?;
-                expression(
-                    Type::CellArray(element.clone(), None),
-                    IrExpr::CellArraySlice {
-                        array: Box::new(array),
-                        start: Box::new(start),
-                        end: Box::new(end),
-                    },
-                    span,
-                )
-            }
+            ExprKind::Slice { base, start, end } => self.slice(base, start, end, span)?,
             ExprKind::Match { subjects, cases } => {
                 self.match_value(subjects, cases, expected, span)?
             }
@@ -1503,6 +1484,46 @@ impl<'a, 'b> Checker<'a, 'b> {
             .collect();
         let value = expression(ty.clone(), IrExpr::CellRecordNew(values), span);
         Ok(block_value(block, value, span))
+    }
+
+    fn slice(
+        &mut self,
+        base: &Expr,
+        start: &Expr,
+        end: &Expr,
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let base = read(self.expr(base, None)?);
+        if expression_terminates(&base) {
+            return Ok(base);
+        }
+        let start = self.scalar(start, Some(Scalar::Usize))?;
+        let end = self.scalar(end, Some(Scalar::Usize))?;
+        Ok(match &base.ty {
+            Type::Scalar(Scalar::Str) => expression(
+                Type::Scalar(Scalar::Str),
+                IrExpr::Primitive {
+                    op: ir::PrimitiveOp::TextSlice,
+                    args: vec![base, start, end],
+                },
+                span,
+            ),
+            Type::CellArray(element, _) => expression(
+                Type::CellArray(element.clone(), None),
+                IrExpr::CellArraySlice {
+                    array: Box::new(base),
+                    start: Box::new(start),
+                    end: Box::new(end),
+                },
+                span,
+            ),
+            _ => {
+                return Err(Diagnostic::new(
+                    base.span,
+                    "expected an array or str to slice",
+                ));
+            }
+        })
     }
 
     fn array_expression(&mut self, value: &Expr) -> Result<Expression, Diagnostic> {
