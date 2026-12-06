@@ -16,6 +16,7 @@ mod loop_effects;
 mod managed_borrow;
 mod parallel_map;
 mod parallel_region;
+mod path_reuse;
 pub mod process;
 pub use buffer::ffi_object_ir;
 mod host;
@@ -925,6 +926,7 @@ struct Emitter<'program, 'globals> {
     dense_arrays: BTreeMap<usize, dense_array::DenseArray>,
     scan_leaves: BTreeMap<leaf_scan::ArrayPath, leaf_scan::Leaf>,
     sparse_copy: Option<sparse_copy::Overlay>,
+    path_reuse: path_reuse::Cache,
     dominated_bound: Option<dominated_bounds::Bound>,
     records: aggregate::Records,
     deferred_records: aggregate::Records,
@@ -961,6 +963,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             dense_arrays: BTreeMap::new(),
             scan_leaves: BTreeMap::new(),
             sparse_copy: None,
+            path_reuse: path_reuse::Cache::default(),
             dominated_bound: None,
             records: BTreeMap::new(),
             deferred_records: BTreeMap::new(),
@@ -2195,7 +2198,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             self.track_map(&pointer);
         }
         let rhs_effect = may_replace_map(value);
-        let projected = self.path_coordinates(&pointer, path, rhs_effect && !shared)?;
+        let projected =
+            if borrow && let Some((parent, index)) = self.reused_write_coordinates(local, &path) {
+                ProjectedPath {
+                    parent,
+                    offsets: vec![index],
+                    snapshots: Vec::new(),
+                }
+            } else {
+                self.path_coordinates(&pointer, path, rhs_effect && !shared)?
+            };
         let parent = &projected.parent;
         let index = projected.offsets.last().expect("checked nonempty path");
         let scalar = value.ty.scalar().unwrap();
@@ -2348,6 +2360,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     }
 
     fn block_statements(&mut self, block: &Block, allow_sparse_copy: bool) {
+        self.path_reuse.reset();
         let mut statements = block.statements.as_slice();
         while !statements.is_empty() {
             if self.terminated {
@@ -2357,6 +2370,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 break;
             }
             if self.coalesce_enum_statements(statements) {
+                self.path_reuse.reset();
                 statements = &statements[2..];
                 continue;
             }
@@ -2367,7 +2381,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             let (checked, remaining) = statements.split_at(count);
             for statement in checked {
                 let depth = self.temporaries.len();
+                if self.globals.native_proofs && self.worker.is_none() {
+                    self.path_reuse.begin(statement);
+                }
                 self.statement(statement);
+                self.path_reuse.end(statement);
                 self.temporaries.truncate(depth);
             }
             if let Some(joined) = joined {
@@ -2376,6 +2394,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             }
             statements = remaining;
         }
+        self.path_reuse.reset();
     }
 
     fn coalesce_enum_statements(&mut self, statements: &[Statement]) -> bool {
@@ -3574,6 +3593,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     && let Some(value) =
                         self.read_heap_record_scalar(cell, expression.ty.scalar().unwrap())?
                 {
+                    return Some(value);
+                }
+                if let Some(value) = self.reused_path_read(cell, expression.ty.scalar().unwrap()) {
                     return Some(value);
                 }
                 if self.globals.native_proofs

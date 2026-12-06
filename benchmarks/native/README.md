@@ -51,3 +51,14 @@ The default repeated measurements use smaller numeric inputs to keep a full suit
 [Array layout, closure and formatting comparison, including matrix phase timings](../results/0.0.1-2e3ac01-20261206/README.md)
 
 [Native array and scalar loop benchmarks, including scan hardware counters](../results/0.0.1-966a173-20261206/README.md)
+
+Use the quicksort phase runner to compare two Vita compilers on the same input.
+It measures allocation and fill, sorting, and checksum separately using
+`time::monotonic_ns()` inside the Vita process. Compilation and result printing
+are outside the measured sections. Runs alternate the compiler order and check
+that all executions print the same checksum.
+
+```sh
+python3 benchmarks/native/quicksort-phases.py --size 1000000 --cpu 12 \
+    --baseline-vitac /path/to/baseline/vitac --vitac /path/to/candidate/vitac
+```
