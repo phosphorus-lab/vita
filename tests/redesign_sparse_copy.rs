@@ -4,6 +4,19 @@ use redesign_support::{assert_native_failure, assert_program};
 use vita::diagnostic::FailureKind;
 use vita::{llvm, redesign};
 
+// Runtime helpers also detach maps. Only calls made by the lowered Vita
+// functions indicate whether the copy in these programs was materialized.
+fn detaches_in_user_code(module: &str) -> bool {
+    module.split("\ndefine ").any(|definition| {
+        let Some((signature, body)) = definition.split_once('\n') else {
+            return false;
+        };
+        signature.contains("@__vita_function_")
+            && (body.contains("call ptr @__vita_map_unique(")
+                || body.contains("call ptr @__vita_map_write_scalar("))
+    })
+}
+
 #[test]
 fn sparse_copy_reads_match_coordinates_and_keep_shared_scalar_values() {
     let program = redesign::check(
@@ -31,7 +44,7 @@ fn sparse_copy_reads_match_coordinates_and_keep_shared_scalar_values() {
     )
     .unwrap();
     let ir = llvm::emit(&program);
-    assert!(!ir.contains("call ptr @__vita_map_unique("));
+    assert!(!detaches_in_user_code(&ir));
     let legacy = llvm::emit_with_lowering_options(
         &program,
         llvm::LoweringOptions {
@@ -39,7 +52,7 @@ fn sparse_copy_reads_match_coordinates_and_keep_shared_scalar_values() {
             ..Default::default()
         },
     );
-    assert!(legacy.contains("call ptr @__vita_map_unique("));
+    assert!(detaches_in_user_code(&legacy));
     assert_program(&program, "10\n6\n8\n7\n8\n6\n6\n");
 }
 
@@ -67,7 +80,7 @@ fn sparse_copy_keeps_update_checks_before_later_reads() {
         ))
         .unwrap();
         let ir = llvm::emit(&program);
-        assert!(!ir.contains("call ptr @__vita_map_unique("));
+        assert!(!detaches_in_user_code(&ir));
         assert_native_failure(&program, failure);
     }
 }
@@ -91,7 +104,7 @@ fn sparse_copy_keeps_reference_escapes_and_shared_array_writes_on_normal_path() 
     )
     .unwrap();
     let ir = llvm::emit(&program);
-    assert!(ir.contains("call ptr @__vita_map_unique("));
+    assert!(detaches_in_user_code(&ir));
     assert_program(&program, "10\n5\n");
 }
 
@@ -117,7 +130,7 @@ fn ordinary_copy_clears_the_grant_from_a_shared_source_parameter() {
         "#,
     )
     .unwrap();
-    assert!(!llvm::emit(&program).contains("call ptr @__vita_map_unique("));
+    assert!(!detaches_in_user_code(&llvm::emit(&program)));
     assert_program(&program, "8\n6\n6\n6\n");
 }
 
@@ -136,6 +149,6 @@ fn expression_block_can_return_the_copy_after_a_scalar_read() {
         "#,
     )
     .unwrap();
-    assert!(llvm::emit(&program).contains("call ptr @__vita_map_unique("));
+    assert!(detaches_in_user_code(&llvm::emit(&program)));
     assert_program(&program, "9\n9\n");
 }
