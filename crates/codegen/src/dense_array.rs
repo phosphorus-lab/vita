@@ -1,6 +1,6 @@
-//! Dense storage for frame-local integer arrays whose element cells are never exposed.
+//! Dense storage for frame-local numeric arrays whose element cells are never exposed.
 
-use super::PACKED_I32;
+use super::{PACKED_I32, aggregate, managed_borrow};
 use std::collections::BTreeMap;
 use vita_core::ir::{
     Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, ReceiverCallee,
@@ -26,7 +26,11 @@ impl DenseArray {
     }
 }
 
-pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usize, DenseArray> {
+pub(super) fn frame_arrays(
+    function: &Function,
+    is_entry: bool,
+    allow_floats: bool,
+) -> BTreeMap<usize, DenseArray> {
     let mut arrays = BTreeMap::new();
     let mut initializers = BTreeMap::new();
     // Only a top-level literal initialization can introduce a candidate. Any
@@ -44,9 +48,12 @@ pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usiz
         let Type::CellArray(element, _) = &function.locals[*local].ty else {
             continue;
         };
-        let Type::Cell(scalar @ (PACKED_I32 | Scalar::Usize)) = **element else {
+        let Type::Cell(scalar) = **element else {
             continue;
         };
+        if !dense_scalar(scalar) || scalar.floating() && !allow_floats {
+            continue;
+        }
         let value = match &value.kind {
             ExpressionKind::CellAccess {
                 cell,
@@ -62,7 +69,7 @@ pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usiz
         }
         let values = elements.iter().map(|element| literal(element, scalar));
         if let Some(values) = values.collect::<Option<Vec<_>>>() {
-            let byte_sized = values.iter().all(|&value| is_byte(value));
+            let byte_sized = scalar.integer() && values.iter().all(|&value| is_byte(value));
             arrays.insert(
                 *local,
                 DenseArray {
@@ -79,6 +86,8 @@ pub(super) fn frame_arrays(function: &Function, is_entry: bool) -> BTreeMap<usiz
             arrays,
             captures: Vec::new(),
             leaf: function.locals.iter().all(|local| local.drop.is_none()),
+            record: None,
+            managed: None,
         };
         for (ordinal, statement) in function.body.statements.iter().enumerate() {
             if let Statement::Initialize { local, .. } = statement
@@ -118,7 +127,8 @@ pub(super) fn word_local(expression: &Expression) -> Option<usize> {
 }
 
 pub(super) fn fresh_element(expression: &Expression) -> Option<&Expression> {
-    if let Type::Cell(scalar @ (PACKED_I32 | Scalar::Usize)) = expression.ty
+    if let Type::Cell(scalar) = expression.ty
+        && dense_scalar(scalar)
         && let ExpressionKind::CellNew(value) = &expression.kind
         && value.ty == Type::Scalar(scalar)
     {
@@ -135,21 +145,32 @@ fn is_byte(value: i128) -> bool {
     (0..=255).contains(&value)
 }
 
+fn dense_scalar(scalar: Scalar) -> bool {
+    matches!(scalar, PACKED_I32 | Scalar::Usize | Scalar::Float(32 | 64))
+}
+
 fn literal(expression: &Expression, scalar: Scalar) -> Option<i128> {
     let value = fresh_element(expression)?;
-    if value.ty == Type::Scalar(scalar)
-        && let ExpressionKind::Integer(value) = value.kind
-    {
-        return Some(value);
+    if value.ty != Type::Scalar(scalar) {
+        return None;
     }
-    None
+    match &value.kind {
+        ExpressionKind::Integer(value) => Some(*value),
+        ExpressionKind::CheckedNegate(operand) if scalar.floating() => {
+            let ExpressionKind::Integer(bits) = operand.kind else {
+                return None;
+            };
+            Some(bits ^ (1i128 << (scalar.bits() - 1)))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn direct_read(cell: &Expression) -> Option<(usize, &Expression, &Expression)> {
     let ExpressionKind::CellArrayIndex { array, index } = &cell.kind else {
         return None;
     };
-    if matches!(cell.ty, Type::Cell(PACKED_I32 | Scalar::Usize))
+    if matches!(cell.ty, Type::Cell(scalar) if dense_scalar(scalar))
         && let Some(local) = direct_local(array)
     {
         return Some((local, array, index));
@@ -166,22 +187,108 @@ fn direct_local(array: &Expression) -> Option<usize> {
     }
 }
 
-struct Audit {
+pub(super) fn audit_record(
+    function: &Function,
+    local: usize,
+    initializer: Option<usize>,
+    read_only: bool,
+    borrows: &aggregate::Borrows,
+) -> bool {
+    let mut audit = Audit {
+        arrays: BTreeMap::new(),
+        captures: Vec::new(),
+        leaf: false,
+        record: Some(RecordAudit {
+            local,
+            read_only,
+            borrows,
+        }),
+        managed: None,
+    };
+    for (ordinal, statement) in function.body.statements.iter().enumerate() {
+        if Some(ordinal) == initializer {
+            let Statement::Initialize { value, .. } = statement else {
+                unreachable!()
+            };
+            for field in aggregate::initializer(value).unwrap() {
+                audit.expression(field);
+            }
+        } else {
+            audit.statement(statement);
+        }
+        if audit.record.is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn audit_managed(
+    function: &Function,
+    local: usize,
+    summaries: &managed_borrow::Summaries,
+) -> bool {
+    let mut audit = Audit {
+        arrays: BTreeMap::new(),
+        captures: Vec::new(),
+        leaf: false,
+        record: None,
+        managed: Some(managed_borrow::Audit::new(local, summaries)),
+    };
+    audit.block(&function.body);
+    audit.managed.is_some()
+}
+
+struct RecordAudit<'a> {
+    local: usize,
+    read_only: bool,
+    borrows: &'a aggregate::Borrows,
+}
+
+struct Audit<'a> {
     arrays: BTreeMap<usize, DenseArray>,
     captures: Vec<usize>,
     leaf: bool,
+    record: Option<RecordAudit<'a>>,
+    managed: Option<managed_borrow::Audit<'a>>,
 }
 
-impl Audit {
+impl Audit<'_> {
     fn reject(&mut self, local: usize) {
         self.arrays.remove(&local);
+        if self
+            .managed
+            .as_ref()
+            .is_some_and(|borrow| borrow.aliases(local))
+        {
+            self.managed = None;
+        }
+        if self
+            .record
+            .as_ref()
+            .is_some_and(|record| record.local == local)
+        {
+            self.record = None;
+        }
     }
 
     // A candidate starts narrow only if its complete literal fits. Such an
     // array stays narrow only when every write in the function is a byte
     // literal. Checked arithmetic on loaded elements still uses their type.
     fn write(&mut self, local: usize, value: &Expression, compound: bool) {
-        if self.captures.contains(&local) {
+        if self
+            .record
+            .as_ref()
+            .is_some_and(|record| record.local == local)
+        {
+            self.reject(local);
+        }
+        if self.captures.contains(&local)
+            || self
+                .managed
+                .as_ref()
+                .is_some_and(|borrow| borrow.aliases(local))
+        {
             self.reject(local);
         }
         if let Some(array) = self.arrays.get_mut(&local)
@@ -243,6 +350,16 @@ impl Audit {
                 compound,
                 ..
             } => {
+                if matches!(path.as_slice(), [CellProjection::Field(_)])
+                    && self.record.as_ref().is_some_and(|record| {
+                        record.local == *local
+                            && !record.read_only
+                            && !self.captures.contains(local)
+                    })
+                {
+                    self.captured(*local, |audit| audit.expression(value));
+                    return;
+                }
                 if matches!(path.as_slice(), [CellProjection::Index(_)]) {
                     self.write(*local, value, compound.is_some());
                 } else {
@@ -260,6 +377,18 @@ impl Audit {
                 shared,
                 ..
             } => {
+                if !*shared
+                    && matches!(path.as_slice(), [CellProjection::Field(_)])
+                    && self.record.as_ref().is_some_and(|record| {
+                        record.local == *local
+                            && !record.read_only
+                            && !self.captures.contains(local)
+                    })
+                    && let ExpressionKind::CellNew(payload) = &value.kind
+                {
+                    self.captured(*local, |audit| audit.expression(payload));
+                    return;
+                }
                 // Binding an already-existing cell into an array makes its
                 // identity observable through the original owner.
                 if !*shared
@@ -291,12 +420,28 @@ impl Audit {
                 self.expression(value);
             }
             Statement::Match { value, arms } => {
-                self.expression(value);
+                let matched =
+                    managed_borrow::managed_match(value) && self.managed_projection(value);
+                if !matched {
+                    self.expression(value);
+                }
                 for arm in arms {
-                    for local in arm.bindings.iter().flatten() {
-                        self.reject(*local);
+                    let mut aliases = Vec::new();
+                    for &local in arm.bindings.iter().flatten() {
+                        if matched && let Some(borrow) = &mut self.managed {
+                            if borrow.add(local) {
+                                aliases.push(local);
+                            }
+                        } else {
+                            self.reject(local);
+                        }
                     }
                     self.block(&arm.body);
+                    if let Some(borrow) = &mut self.managed {
+                        for local in aliases {
+                            borrow.remove(local);
+                        }
+                    }
                 }
             }
             Statement::If {
@@ -332,7 +477,35 @@ impl Audit {
         }
     }
 
+    fn audit_operands(&mut self, operands: Vec<&Expression>) {
+        for operand in operands {
+            self.expression(operand);
+        }
+    }
+
+    fn managed_projection(&mut self, expression: &Expression) -> bool {
+        let Some(operands) = self
+            .managed
+            .as_ref()
+            .and_then(|borrow| borrow.projection(expression))
+        else {
+            return false;
+        };
+        self.audit_operands(operands);
+        true
+    }
+
     fn read(&mut self, cell: &Expression) {
+        if self.managed_projection(cell) {
+            return;
+        }
+        if aggregate::field_read(cell).is_some_and(|(local, _, _)| {
+            self.record
+                .as_ref()
+                .is_some_and(|record| record.local == local)
+        }) {
+            return;
+        }
         if let Some((local, _, index)) = direct_read(cell) {
             self.captured(local, |audit| audit.expression(index));
         } else if let ExpressionKind::ReleaseCells { value, .. } = &cell.kind {
@@ -358,8 +531,39 @@ impl Audit {
             | IncrementProven(local) => {
                 self.reject(*local);
             }
-            CellRead(cell) if matches!(expression.ty, Type::Scalar(PACKED_I32 | Scalar::Usize)) => {
-                self.read(cell)
+            CellRead(cell) if matches!(expression.ty, Type::Scalar(_)) => self.read(cell),
+            Call {
+                function,
+                arguments,
+            } => {
+                for (ordinal, argument) in arguments.iter().enumerate() {
+                    if let Some(operands) = self
+                        .managed
+                        .as_ref()
+                        .and_then(|borrow| borrow.forwarded(*function, ordinal, argument))
+                    {
+                        self.audit_operands(operands);
+                        continue;
+                    }
+                    if self.record.as_ref().is_some_and(|record| {
+                        record
+                            .borrows
+                            .get(function)
+                            .is_some_and(|borrow| borrow.ordinal == ordinal)
+                            && aggregate::local(argument) == Some(record.local)
+                    }) {
+                        let local = self.record.as_ref().unwrap().local;
+                        // A later argument must not change what an earlier
+                        // argument's managed reference would observe.
+                        self.captured(local, |audit| {
+                            for arg in &arguments[ordinal + 1..] {
+                                audit.expression(arg);
+                            }
+                        });
+                        break;
+                    }
+                    self.expression(argument);
+                }
             }
             Parallel { args, .. }
             | Storage { args, .. }
@@ -370,14 +574,14 @@ impl Audit {
             | CellRecordNew(args)
             | Array(args)
             | Construct(args)
-            | Variant { values: args, .. }
-            | Call {
-                arguments: args, ..
-            } => {
+            | Variant { values: args, .. } => {
                 for arg in args {
                     self.expression(arg);
                 }
             }
+            // Reading a direct array's fixed length never exposes its storage or identities.
+            CellArrayLength(value) if self.managed_projection(value) => {}
+            CellArrayLength(value) if matches!(value.kind, Local(_)) => {}
             CTextCall { value, .. }
             | CellNew(value)
             | ReleaseCells { value, .. }

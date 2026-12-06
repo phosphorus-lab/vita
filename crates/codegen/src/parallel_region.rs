@@ -351,6 +351,9 @@ pub(super) fn borrowed_read(ir: &mut Emitter<'_, '_>, cell: &Expression) -> Opti
         };
         return Some(ir.read_cell_data(&ptr, scalar.bits()));
     }
+    if cell.ty != super::Type::Cell(super::PACKED_I32) {
+        return None;
+    }
     let (slot, _, index) = dense_array::direct_read(cell)?;
     if ir.worker.as_ref()?.journals(slot) {
         return super::parallel_map::read(ir, slot, index);

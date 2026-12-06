@@ -349,6 +349,11 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     let native = optimized
         .as_ref()
         .map_or(&program, |lowered| &lowered.program);
+    let lowering_options = crate::llvm::LoweringOptions {
+        auto_parallel,
+        native_proofs: proofs,
+        ..crate::llvm::LoweringOptions::default()
+    };
     match command {
         "check" => {}
         "ir" => println!("{program:#?}"),
@@ -416,7 +421,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             }
         }
         "emit-llvm" => {
-            let llvm = crate::llvm::emit_with_options(native, false, auto_parallel);
+            let llvm = crate::llvm::emit_with_lowering_options(native, lowering_options);
             if let Some(output) = output {
                 std::fs::write(output, llvm)
                     .map_err(|error| problem(format!("{output}: {error}")))?;
@@ -460,10 +465,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 .stdin(Stdio::piped())
                 .spawn()
                 .map_err(|error| problem(format!("cannot start clang: {error}")))?;
-            let write_result =
-                child.stdin.take().unwrap().write_all(
-                    crate::llvm::emit_with_options(native, false, auto_parallel).as_bytes(),
-                );
+            let write_result = child.stdin.take().unwrap().write_all(
+                crate::llvm::emit_with_lowering_options(native, lowering_options).as_bytes(),
+            );
             let status = child
                 .wait()
                 .map_err(|error| problem(format!("cannot wait for clang: {error}")))?;

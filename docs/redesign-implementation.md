@@ -46,6 +46,16 @@ A count of elements equal or unequal to a literal can use a vectorizable loop wh
 
 For a strided fill of a private dense array, the compiler can load an invariant stride once and group four stores per iteration. The access can use the loop index directly or subtract a fixed origin, as in a segmented buffer. The guard checks that the entire window fits the allocation, the positive stride fits its length, and advancing the absolute index is safe. The original loop handles other values and preserves the location of any bounds or overflow failure.
 
+### Borrowing during scalar loads
+
+An owned local keeps a cell and its reachable fields alive for immediate scalar reads. Native lowering borrows through record fields and checked array indices when the entire path consists of locals, literals and side-effect-free integer calculations. A read of managed text still retains its result. Explicit shared scalar writes can borrow the root for the same reason when neither the indices nor the value expression can release a binding. Calls, rebinding and last-use cleanup in an index retain the owning evaluation path. The bounds and arithmetic checks execute at their source positions.
+
+When a last use passes or returns an entire managed local, native lowering can transfer the original ownership to its consumer. It clears the source slot and performs the remaining cleanups in order. This also works for arrays, enums and managed strings without assuming their contents are unique.
+
+### Class method dispatch
+
+A class-bound generic resolves its concrete implementation during type checking. Native calls target the selected symbol directly. This applies to overrides and class defaults.
+
 ### Native packed array sharing
 
 Build the compiler and run the benchmark from the repository root. The harness uses Python 3, Clang and a GNU-compatible linker on x86-64 Linux.

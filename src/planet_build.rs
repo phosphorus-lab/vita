@@ -99,10 +99,17 @@ impl Options<'_> {
                 .map_or(&program, |lowered| &lowered.program);
             let owners = &provenance.owners;
             let keys = &provenance.function_keys;
+            let options = llvm::LoweringOptions {
+                auto_parallel: self.auto_parallel,
+                native_proofs: self.proofs,
+                ..llvm::LoweringOptions::default()
+            };
             Ok(if self.library {
-                BTreeMap::from([llvm::emit_library_unit(program, owners, keys)])
+                BTreeMap::from([llvm::emit_library_unit_with_options(
+                    program, owners, keys, options,
+                )])
             } else {
-                llvm::emit_units_with_options(program, owners, keys, self.auto_parallel)
+                llvm::emit_units_with_lowering_options(program, owners, keys, options)
             })
         };
         if let Some(cache) = self.cache {

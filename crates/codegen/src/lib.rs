@@ -1,12 +1,16 @@
+mod aggregate;
 mod auto_parallel;
 pub mod bootstrap;
 mod bootstrap_sync;
+mod borrowed_load;
 pub use bootstrap_sync::interpreter_ir as sync_interpreter_ir;
 mod buffer;
 mod dense_array;
 mod dense_count;
+mod dense_loops;
 mod dense_stride;
 mod loop_effects;
+mod managed_borrow;
 mod parallel_map;
 mod parallel_region;
 pub mod process;
@@ -102,6 +106,24 @@ const PACKED_I32: Scalar = Scalar::Integer {
 const PACKED_ARRAY_RUNTIME: &str = include_str!("packed_array.ll");
 const TEXT_STORAGE: &str = include_str!("text.ll");
 
+/// Target and optional native optimization choices.
+#[derive(Clone, Copy)]
+pub struct LoweringOptions {
+    pub freestanding: bool,
+    pub auto_parallel: bool,
+    pub native_proofs: bool,
+}
+
+impl Default for LoweringOptions {
+    fn default() -> Self {
+        Self {
+            freestanding: false,
+            auto_parallel: false,
+            native_proofs: true,
+        }
+    }
+}
+
 pub fn emit(program: &Program) -> String {
     emit_for(program, false)
 }
@@ -112,6 +134,17 @@ pub fn emit_for(program: &Program, freestanding: bool) -> String {
 }
 
 pub fn emit_with_options(program: &Program, freestanding: bool, auto_parallel: bool) -> String {
+    emit_with_lowering_options(
+        program,
+        LoweringOptions {
+            freestanding,
+            auto_parallel,
+            ..LoweringOptions::default()
+        },
+    )
+}
+
+pub fn emit_with_lowering_options(program: &Program, options: LoweringOptions) -> String {
     let symbols: Vec<_> = (0..program.functions.len())
         .map(|index| format!("@__vita_function_{index}"))
         .collect();
@@ -121,8 +154,7 @@ pub fn emit_with_options(program: &Program, freestanding: bool, auto_parallel: b
         0..program.functions.len(),
         true,
         None,
-        freestanding,
-        auto_parallel && !freestanding,
+        options,
     )
 }
 
@@ -145,6 +177,27 @@ pub fn emit_units_with_options(
     function_keys: &[String],
     auto_parallel: bool,
 ) -> BTreeMap<String, String> {
+    emit_units_with_lowering_options(
+        program,
+        owners,
+        function_keys,
+        LoweringOptions {
+            auto_parallel,
+            ..LoweringOptions::default()
+        },
+    )
+}
+
+pub fn emit_units_with_lowering_options(
+    program: &Program,
+    owners: &[String],
+    function_keys: &[String],
+    options: LoweringOptions,
+) -> BTreeMap<String, String> {
+    let options = LoweringOptions {
+        freestanding: false,
+        ..options
+    };
     let symbols = planet_symbols(program, owners, function_keys);
     let mut units = BTreeMap::<_, Vec<_>>::new();
     for (index, owner) in owners.iter().enumerate() {
@@ -160,8 +213,7 @@ pub fn emit_units_with_options(
                 indices,
                 owner == &owners[program.entry],
                 Some((owner, owners)),
-                false,
-                auto_parallel,
+                options,
             );
             (owner.clone(), output)
         })
@@ -175,6 +227,20 @@ pub fn emit_library_unit(
     owners: &[String],
     function_keys: &[String],
 ) -> (String, String) {
+    emit_library_unit_with_options(program, owners, function_keys, LoweringOptions::default())
+}
+
+pub fn emit_library_unit_with_options(
+    program: &Program,
+    owners: &[String],
+    function_keys: &[String],
+    options: LoweringOptions,
+) -> (String, String) {
+    let options = LoweringOptions {
+        freestanding: false,
+        auto_parallel: false,
+        ..options
+    };
     let symbols = planet_symbols(program, owners, function_keys);
     let owner = &owners[program.entry];
     let mut indices: Vec<_> = (0..owners.len())
@@ -187,8 +253,7 @@ pub fn emit_library_unit(
         indices,
         false,
         Some((owner, owners)),
-        false,
-        false,
+        options,
     );
     (owner.clone(), output)
 }
@@ -233,12 +298,32 @@ fn emit_module(
     indices: impl IntoIterator<Item = usize>,
     has_entry: bool,
     unit: Option<(&str, &[String])>,
-    freestanding: bool,
-    auto_parallel: bool,
+    options: LoweringOptions,
 ) -> String {
-    let mut globals = Globals {
+    let LoweringOptions {
         freestanding,
         auto_parallel,
+        native_proofs,
+    } = options;
+    let indices: Vec<_> = indices.into_iter().collect();
+    let (record_borrows, managed_borrows) = if native_proofs {
+        let included = indices.iter().copied().collect();
+        (
+            aggregate::infer_borrows(program, &included),
+            managed_borrow::infer(program, &included),
+        )
+    } else {
+        (
+            aggregate::Borrows::default(),
+            managed_borrow::Summaries::default(),
+        )
+    };
+    let mut globals = Globals {
+        freestanding,
+        auto_parallel: auto_parallel && !freestanding,
+        native_proofs,
+        record_borrows,
+        managed_borrows,
         ..Globals::default()
     };
     let mut bodies = String::new();
@@ -246,8 +331,26 @@ fn emit_module(
         let function = &program.functions[index];
         let mut emitter = Emitter::new(program, function, &mut globals, symbols);
         emitter.dense_arrays =
-            dense_array::frame_arrays(function, has_entry && index == program.entry);
+            dense_array::frame_arrays(function, has_entry && index == program.entry, native_proofs);
+        if native_proofs {
+            emitter.records =
+                aggregate::frame_records(function, &emitter.globals.record_borrows, None);
+        }
         bodies.push_str(&emitter.function(index, unit.is_some()));
+    }
+    let mut emitted = BTreeSet::new();
+    while let Some(index) = globals.borrowed_records.pop_first() {
+        if !emitted.insert(index) {
+            continue;
+        }
+        let local = globals.record_borrows.get(&index).unwrap().local;
+        let function = &program.functions[index];
+        let mut emitter = Emitter::new(program, function, &mut globals, symbols);
+        emitter.record_parameter = Some(local);
+        emitter.records =
+            aggregate::frame_records(function, &emitter.globals.record_borrows, Some(local));
+        emitter.dense_arrays = dense_array::frame_arrays(function, false, native_proofs);
+        bodies.push_str(&emitter.function(index, false));
     }
     if has_entry {
         bodies.push_str(&entry(
@@ -598,6 +701,7 @@ fn ty(ty: &Type) -> String {
 #[derive(Default)]
 struct Globals {
     auto_parallel: bool,
+    native_proofs: bool,
     count_workers: Vec<String>,
     parallel_journals: bool,
     threads: bool,
@@ -628,6 +732,9 @@ struct Globals {
     map_cycle_check: bool,
     storage: bool,
     function_references: BTreeSet<usize>,
+    record_borrows: aggregate::Borrows,
+    managed_borrows: managed_borrow::Summaries,
+    borrowed_records: BTreeSet<usize>,
 }
 
 impl Globals {
@@ -712,6 +819,8 @@ struct Emitter<'program, 'globals> {
     temporaries: Vec<Temporary>,
     primitive_slots: Vec<String>,
     dense_arrays: BTreeMap<usize, dense_array::DenseArray>,
+    records: aggregate::Records,
+    record_parameter: Option<usize>,
     cell_scopes: Vec<Vec<usize>>,
     text_slots: Vec<String>,
     text_stack_bytes: usize,
@@ -740,6 +849,8 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             temporaries: Vec::new(),
             primitive_slots: Vec::new(),
             dense_arrays: BTreeMap::new(),
+            records: BTreeMap::new(),
+            record_parameter: None,
             cell_scopes: Vec::new(),
             text_slots: Vec::new(),
             text_stack_bytes: 0,
@@ -812,6 +923,14 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         &self.symbols[index]
     }
 
+    fn parameter_layout(&self, local: usize) -> String {
+        if self.record_parameter == Some(local) {
+            aggregate::layout(&self.records[&local])
+        } else {
+            ty(&self.function.locals[local].ty)
+        }
+    }
+
     fn function(mut self, index: usize, split: bool) -> String {
         let parameters = self
             .function
@@ -819,24 +938,34 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             .iter()
             .enumerate()
             .map(|(ordinal, &local)| {
-                format!(
-                    "{} %argument.{ordinal}",
-                    ty(&self.function.locals[local].ty)
-                )
+                let layout = self.parameter_layout(local);
+                format!("{layout} %argument.{ordinal}")
             })
             .collect::<Vec<_>>()
             .join(", ");
         let linkage = if split { "hidden" } else { "internal" };
+        let symbol = &self.symbols[index];
+        let suffix = if self.record_parameter.is_some() {
+            "_record"
+        } else {
+            ""
+        };
         writeln!(
             self.output,
-            "define {linkage} {} {}({parameters}) {{",
-            abi_result(self.function),
-            self.symbols[index]
+            "define {linkage} {} {symbol}{suffix}({parameters}) {{",
+            abi_result(self.function)
         )
         .unwrap();
         self.label("entry");
         let text_entry = self.output.len();
         for (local, info) in self.function.locals.iter().enumerate() {
+            if let Some(fields) = self.records.get(&local) {
+                self.line(format!(
+                    "%slot.{local} = alloca {}",
+                    aggregate::layout(fields)
+                ));
+                continue;
+            }
             if let Some(array) = self.dense_arrays.get(&local) {
                 let bits = array.storage_bits();
                 let length = array.values.len();
@@ -865,7 +994,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         for (ordinal, &local) in self.function.parameters.iter().enumerate() {
             self.line(format!(
                 "store {} %argument.{ordinal}, ptr %slot.{local}",
-                ty(&self.function.locals[local].ty)
+                self.parameter_layout(local)
             ));
             if self.function.locals[local].drop.is_some() {
                 self.line(format!("store i1 true, ptr %flag.{local}"));
@@ -938,7 +1067,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     }
 
     fn release_slot(&mut self, local: usize) {
-        if self.dense_arrays.contains_key(&local) {
+        if self.dense_arrays.contains_key(&local) || self.records.contains_key(&local) {
             return;
         }
         if is_managed_bytes(&self.function.locals[local].ty) {
@@ -1273,6 +1402,66 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         }
     }
 
+    fn release_record_operand(&mut self, operand: &Expression) {
+        match &operand.kind {
+            ExpressionKind::ReleaseCells { value, locals } => {
+                self.release_record_operand(value);
+                self.release_cells(locals);
+            }
+            ExpressionKind::CellAccess {
+                cell,
+                shared: false,
+            } => self.release_record_operand(cell),
+            _ => {}
+        }
+    }
+
+    fn record_address(&mut self, local: usize, field: usize) -> String {
+        let layout = aggregate::layout(&self.records[&local]);
+        self.value(format!(
+            "getelementptr inbounds {layout}, ptr %slot.{local}, i32 0, i32 {field}"
+        ))
+    }
+
+    fn read_record_field(&mut self, cell: &Expression) -> Option<String> {
+        if let Some((local, receiver, field)) = aggregate::field_read(cell)
+            && self.records.contains_key(&local)
+        {
+            self.release_record_operand(receiver);
+            let layout = ty(&Type::Scalar(self.records[&local][field]));
+            let address = self.record_address(local, field);
+            return Some(self.value(format!("load {layout}, ptr {address}")));
+        }
+        if let ExpressionKind::ReleaseCells { value, locals } = &cell.kind {
+            let value = self.read_record_field(value)?;
+            self.release_cells(locals);
+            return Some(value);
+        }
+        None
+    }
+
+    fn update_record_field(
+        &mut self,
+        local: usize,
+        field: usize,
+        value: &Expression,
+        compound: Option<Binary>,
+        span: Span,
+    ) -> Option<()> {
+        let scalar = self.records[&local][field];
+        let layout = ty(&Type::Scalar(scalar));
+        let address = self.record_address(local, field);
+        let left = compound.map(|_| self.value(format!("load {layout}, ptr {address}")));
+        let right = self.expression(value)?;
+        let result = if let Some(operation) = compound {
+            self.arithmetic(operation, &left.unwrap(), &right, scalar, span)
+        } else {
+            right
+        };
+        self.line(format!("store {layout} {result}, ptr {address}"));
+        Some(())
+    }
+
     fn packed_i32_array(&mut self, elements: &[Expression]) -> Option<String> {
         if elements.is_empty() {
             return None;
@@ -1508,9 +1697,23 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         shared: bool,
         span: Span,
     ) -> Option<()> {
-        let array = self.load_owned_cell(local);
+        let path: Vec<_> = path.into_iter().collect();
+        let borrow = self.globals.native_proofs
+            && shared
+            && borrowed_load::stable_operand(value)
+            && path.iter().all(|step| match step {
+                PathProjection::Field(_) => true,
+                PathProjection::Index(index) => borrowed_load::stable_operand(index),
+            });
+        let array = if borrow {
+            self.value(format!("load {{ptr,i1}}, ptr %slot.{local}"))
+        } else {
+            self.load_owned_cell(local)
+        };
         let pointer = self.cell_pointer(&array);
-        self.track_map(&pointer);
+        if !borrow {
+            self.track_map(&pointer);
+        }
         let rhs_effect = may_replace_map(value);
         let projected = self.path_coordinates(&pointer, path, rhs_effect && !shared)?;
         let parent = &projected.parent;
@@ -1551,7 +1754,9 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 }
                 emitter.release_path_snapshots(&projected);
                 emitter.release_path_parent(&projected);
-                emitter.release_reference(&pointer, &layout);
+                if !borrow {
+                    emitter.release_reference(&pointer, &layout);
+                }
             },
             |emitter| {
                 if let Some(selected) = &selected {
@@ -1658,13 +1863,26 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     }
 
     fn block_statements(&mut self, block: &Block) {
-        for statement in &block.statements {
+        let mut statements = block.statements.as_slice();
+        while !statements.is_empty() {
             if self.terminated {
                 break;
             }
-            let depth = self.temporaries.len();
-            self.statement(statement);
-            self.temporaries.truncate(depth);
+            let (count, joined) = match dense_loops::emit(self, statements) {
+                Some((count, joined)) => (count, Some(joined)),
+                None => (1, None),
+            };
+            let (checked, remaining) = statements.split_at(count);
+            for statement in checked {
+                let depth = self.temporaries.len();
+                self.statement(statement);
+                self.temporaries.truncate(depth);
+            }
+            if let Some(joined) = joined {
+                self.branch(&joined);
+                self.label(&joined);
+            }
+            statements = remaining;
         }
     }
 
@@ -1672,6 +1890,15 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         match statement {
             Statement::Drop(local) => self.drop(*local),
             Statement::ReleaseCell(local) => self.release_slot(*local),
+            Statement::Initialize { local, value } if self.records.contains_key(local) => {
+                for (field, payload) in aggregate::initializer(value)
+                    .unwrap()
+                    .into_iter()
+                    .enumerate()
+                {
+                    self.update_record_field(*local, field, payload, None, payload.span)?;
+                }
+            }
             Statement::Initialize { local, .. } if self.dense_arrays.contains_key(local) => {
                 self.initialize_dense_array(*local);
             }
@@ -1766,6 +1993,15 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     let value = dense_array::fresh_element(value)
                         .expect("dense array rebind must create a fresh primitive cell");
                     return self.dense_array_update(*local, index, value, None, *span);
+                }
+                if self.records.contains_key(local) {
+                    let [CellProjection::Field(field)] = path.as_slice() else {
+                        unreachable!("verified record projection")
+                    };
+                    let ExpressionKind::CellNew(payload) = &value.kind else {
+                        unreachable!("verified fresh field")
+                    };
+                    return self.update_record_field(*local, *field, payload, None, *span);
                 }
                 let root = self.load_owned_cell(*local);
                 let pointer = self.cell_pointer(&root);
@@ -1867,6 +2103,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     };
                     return self.dense_array_update(*local, index, value, *compound, *span);
                 }
+                if self.records.contains_key(local) {
+                    let [CellProjection::Field(field)] = path.as_slice() else {
+                        unreachable!("verified record projection")
+                    };
+                    return self.update_record_field(*local, *field, value, *compound, *span);
+                }
                 self.update_path(
                     *local,
                     path.iter().map(path_projection),
@@ -1938,7 +2180,17 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.line(format!("store {element} {stored}, ptr {address}"));
             }
             Statement::Return(value) => {
-                let result = self.expression(value)?;
+                // A method still returns its receiver through the writeback ABI.
+                let receiver = self.function.receiver.then(|| self.function.parameters[0]);
+                let taken = self
+                    .globals
+                    .native_proofs
+                    .then(|| self.take_last_local(value, |slot| Some(slot) != receiver))
+                    .flatten();
+                let result = match taken {
+                    Some((_, owned)) => owned,
+                    None => self.expression(value)?,
+                };
                 self.return_value(&result);
             }
             Statement::Evaluate(value) => {
@@ -2275,15 +2527,30 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         &mut self,
         arguments: &'a [Expression],
         args: &mut Vec<String>,
+        scalarized: Option<(usize, usize)>,
+        // Ordinary calls may transfer a managed input without a second lease.
+        // Method arguments still use the receiver-specific call contract.
+        ordinary_callee: Option<usize>,
         consumes: impl Fn(usize) -> bool,
     ) -> Option<Vec<(String, &'a Type)>> {
         let mut leases = Vec::new();
         for (ordinal, argument) in arguments.iter().enumerate() {
+            if let Some((position, local)) = scalarized
+                && position == ordinal
+            {
+                let layout = aggregate::layout(&self.records[&local]);
+                let value = self.value(format!("load {layout}, ptr %slot.{local}"));
+                self.release_record_operand(argument);
+                args.push(format!("{layout} {value}"));
+                continue;
+            }
             let value = self.expression(argument)?;
             if is_owned_cell(&argument.ty) {
                 let pointer = self.cell_pointer(&value);
                 self.track_reference(&pointer, &argument.ty);
-                if !consumes(ordinal) {
+                let transfers = ordinary_callee
+                    .is_some_and(|callee| self.globals.managed_borrows.transfers(callee, ordinal));
+                if !consumes(ordinal) && !transfers {
                     self.line(format!("call void @__vita_cell_retain(ptr {pointer})"));
                     self.track_reference(&pointer, &argument.ty);
                     leases.push((pointer, &argument.ty));
@@ -2475,6 +2742,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 }
             }
             ExpressionKind::ReleaseCells { value, locals } => {
+                if self.globals.native_proofs
+                    && let Some((slot, owned)) =
+                        self.take_last_local(value, |slot| locals.contains(&slot))
+                {
+                    self.release_cells(locals.iter().filter(|&&other| other != slot));
+                    return Some(owned);
+                }
                 let result = self.expression(value)?;
                 self.release_cells(locals);
                 result
@@ -2490,11 +2764,19 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 ))
             }
             ExpressionKind::CellRead(cell) => {
+                if let Some(value) = self.read_record_field(cell) {
+                    return Some(value);
+                }
                 if let Some(value) = self.read_dense_array(cell)? {
                     return Some(value);
                 }
                 if self.worker.is_some() {
                     return parallel_region::borrowed_read(self, cell);
+                }
+                if self.globals.native_proofs
+                    && let Some(value) = self.borrowed_load(cell, &expression.ty)
+                {
+                    return Some(value);
                 }
                 if expression.ty == Type::Scalar(PACKED_I32)
                     && let Some(value) = self.read_array_i32(cell)?
@@ -2594,6 +2876,18 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.wrap_cell(&payload)
             }
             ExpressionKind::CellArrayLength(array) => {
+                if let ExpressionKind::Local(slot) = array.kind {
+                    if let Some(dense) = self.dense_arrays.get(&slot) {
+                        return Some(dense.values.len().to_string());
+                    }
+                    if self.globals.native_proofs {
+                        let handle = self.value(format!("load {{ptr,i1}}, ptr %slot.{slot}"));
+                        let map = self.cell_pointer(&handle);
+                        return Some(
+                            self.value(format!("call i64 @__vita_array_length(ptr {map})")),
+                        );
+                    }
+                }
                 let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
                 let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
@@ -2975,9 +3269,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                             "insertvalue {{ ptr, i1 }} {argument}, i1 {permission}, 1"
                         ));
                         let mut args = vec![format!("{{ ptr, i1 }} {argument}")];
-                        let leases = self.call_arguments(arguments, &mut args, |ordinal| {
-                            method.consumes_octet_parameter(ordinal + 1)
-                        })?;
+                        let leases =
+                            self.call_arguments(arguments, &mut args, None, None, |ordinal| {
+                                method.consumes_octet_parameter(ordinal + 1)
+                            })?;
                         let layout = abi_result(method);
                         let symbol = self.function_reference(*function);
                         let pair =
@@ -3081,12 +3376,31 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             } => {
                 let mut args = Vec::new();
                 let callee = &self.program.functions[*function];
-                let leases = self.call_arguments(arguments, &mut args, |ordinal| {
-                    callee.consumes_octet_parameter(ordinal)
-                })?;
+                let scalarized = self
+                    .globals
+                    .record_borrows
+                    .get(function)
+                    .and_then(|borrow| {
+                        let local = aggregate::local(arguments.get(borrow.ordinal)?)?;
+                        self.records
+                            .contains_key(&local)
+                            .then_some((borrow.ordinal, local))
+                    });
+                let leases = self.call_arguments(
+                    arguments,
+                    &mut args,
+                    scalarized,
+                    Some(*function),
+                    |ordinal| callee.consumes_octet_parameter(ordinal),
+                )?;
                 let layout = ty(&callee.result);
-                let symbol = self.function_reference(*function);
-                let call = format!("call {layout} {symbol}({})", args.join(", "));
+                let (symbol, suffix) = if scalarized.is_some() {
+                    self.globals.borrowed_records.insert(*function);
+                    (self.symbols[*function].as_str(), "_record")
+                } else {
+                    (self.function_reference(*function), "")
+                };
+                let call = format!("call {layout} {symbol}{suffix}({})", args.join(", "));
                 let result = if layout == "void" {
                     self.line(call);
                     String::new()

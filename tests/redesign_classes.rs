@@ -235,3 +235,22 @@ fn unmatched_variadic_argument_points_to_its_call_site() {
     assert!(err.message.contains("no variadic mapping arm"), "{err}");
     assert_eq!((err.span.line, err.span.column), (4, 5));
 }
+
+#[test]
+fn class_bound_calls_target_the_concrete_override_in_native_ir() {
+    let source = r#"
+        class Area { fn area() -> i32 { 99 } }
+        struct Square { side: i32 }
+        impl Square: Area { fn area() { .side * .side } }
+        fn measure<T: Area>(s: T) -> i32 { s.area() }
+        $s = Square { side = 4 }; print(measure(s));
+    "#;
+    let program = vita::redesign::check(source).unwrap();
+    let ir = vita::llvm::emit(&program);
+    let method = program.functions.iter().position(|f| f.receiver).unwrap();
+    assert!(
+        ir.lines().any(|line| line.contains(" = call ")
+            && line.contains(&format!(" @__vita_function_{method}(")))
+    );
+    assert_program(&program, "16\n");
+}

@@ -83,7 +83,11 @@ impl Analysis<'_, '_, '_> {
         self.expression(at)?;
         // Managed i32 handles have a raw logical lookup and a CoW journal.
         // A runtime guard rejects write grants before any worker is started.
-        if !self.ir.dense_arrays.contains_key(&slot) {
+        if let Some(dense) = self.ir.dense_arrays.get(&slot) {
+            if !dense.scalar.integer() {
+                return None;
+            }
+        } else {
             let Type::CellArray(element, _) = &self.ir.function.locals[slot].ty else {
                 return None;
             };

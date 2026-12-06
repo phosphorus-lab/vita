@@ -87,6 +87,9 @@ pub(super) fn emit(
         return None;
     }
     let target = emitter.dense_arrays.get(array)?;
+    if !target.scalar.integer() {
+        return None;
+    }
     let bits = target.storage_bits();
     let length = target.values.len();
     let step = if let Some(local) = word_local(right) {
@@ -104,6 +107,9 @@ pub(super) fn emit(
             return None;
         }
         let table = emitter.dense_arrays.get(&source)?;
+        if table.scalar != Scalar::Usize {
+            return None;
+        }
         Step::Table {
             array: source,
             index: at,

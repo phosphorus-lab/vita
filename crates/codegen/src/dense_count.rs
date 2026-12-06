@@ -137,7 +137,8 @@ impl Count {
         let dense = emitter.dense_arrays.get(&array)?;
         // Last-use releases here would have to be replayed. This pattern
         // requires a direct base with no cleanup hidden inside the load.
-        if !matches!(base.kind, ExpressionKind::Local(_))
+        if !dense.scalar.integer()
+            || !matches!(base.kind, ExpressionKind::Local(_))
             || word_local(at) != Some(index)
             || left.ty != Type::Scalar(dense.scalar)
             || right.ty != left.ty
