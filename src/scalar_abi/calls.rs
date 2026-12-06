@@ -1,5 +1,8 @@
 use super::Target;
-use crate::ir::{Block, Expression, ExpressionKind as Expr, Function, Local, Statement, Type};
+use crate::ir::{
+    Block, CellReceiver, Expression, ExpressionKind as Expr, Function, Local, ReceiverCallee,
+    Statement, Type,
+};
 use crate::specialize::map_block;
 
 /// Preserve the managed entry for calls whose cell identity or shared-write
@@ -26,33 +29,32 @@ pub(super) fn rewrite(
                     *expression = (**value).clone();
                     return;
                 }
-                let Expr::Call {
-                    function,
-                    arguments,
-                } = &cell.kind
-                else {
+                let Some((function, arguments, erased_receiver)) = operands(&cell.kind) else {
                     return;
                 };
-                let Some(target) = targets.get(*function).and_then(Option::as_ref) else {
+                let Some(target) = targets.get(function).and_then(Option::as_ref) else {
                     return;
                 };
                 // Preserved result edges are handled while visiting the call
                 // child. A managed fallback must still return its cell.
-                if !target.scalar_result {
+                if !target.scalar_result || target.erased_receiver != erased_receiver {
                     return;
                 }
                 (arguments, expression.ty.clone(), false, target)
             }
-            Expr::Call {
-                function,
-                arguments,
-            } => {
-                let Some(target) = targets.get(*function).and_then(Option::as_ref) else {
+            kind => {
+                let Some((function, arguments, erased_receiver)) = operands(kind) else {
                     return;
                 };
+                let Some(target) = targets.get(function).and_then(Option::as_ref) else {
+                    return;
+                };
+                if target.erased_receiver != erased_receiver {
+                    return;
+                }
                 if !target.scalar_result {
                     (arguments, expression.ty.clone(), false, target)
-                } else if fresh_results.get(*function).copied() == Some(true)
+                } else if fresh_results.get(function).copied() == Some(true)
                     && let Type::Cell(scalar) = expression.ty
                 {
                     (arguments, Type::Scalar(scalar), true, target)
@@ -60,7 +62,6 @@ pub(super) fn rewrite(
                     return;
                 }
             }
-            _ => return,
         };
 
         let Some(arguments) = prepare_arguments(arguments, &target.scalar_parameters) else {
@@ -81,6 +82,23 @@ pub(super) fn rewrite(
         rewritten += 1;
     });
     rewritten
+}
+
+/// A direct unshared local receiver requires no evaluation or projection.
+fn operands(kind: &Expr) -> Option<(usize, &[Expression], bool)> {
+    match kind {
+        Expr::Call {
+            function,
+            arguments,
+        } => Some((*function, arguments, false)),
+        Expr::CellMethodCall {
+            callee: ReceiverCallee::Function(function),
+            receiver: CellReceiver::Place { path, .. },
+            arguments,
+            shared: false,
+        } if path.is_empty() => Some((*function, arguments, true)),
+        _ => None,
+    }
 }
 
 fn scalar_call_target(value: &Expression) -> Option<usize> {
@@ -158,7 +176,15 @@ fn fresh_scalar(argument: &Expression) -> Option<Expression> {
     }
 }
 
-fn read_cell(value: Expression) -> Expression {
+fn read_cell(mut value: Expression) -> Expression {
+    // A scalar read observes the value, so it does not need the call grant.
+    while let Expr::CellAccess {
+        cell,
+        shared: false,
+    } = value.kind
+    {
+        value = *cell;
+    }
     let Type::Cell(scalar) = value.ty else {
         unreachable!("checked scalar cell argument");
     };

@@ -458,3 +458,90 @@ fn verifier_rejects_forged_components_and_modified_candidate_bodies() {
         checked("fn shift(x: i32) -> i32 { &x += 1; x } $source = 8; print(shift(&source));");
     assert!(scalar_abi::verify(&shared, &optimized, &certificates).is_err());
 }
+
+#[test]
+fn unused_closure_environments_enable_scalar_call_edges() {
+    let original = checked(
+        r#"
+        #stdlib::mem;
+        $difference = |left: i32, right: i32| left - right;
+        $id = |x: i32| x;
+        $value = 10;
+        $capture = |x: i32| x + value;
+        print(difference(value, { &value += 4; 1 }));
+        print(capture(2));
+        $alias = id(value);
+        print(mem::same(value, alias));
+        "#,
+    );
+    let (optimized, proofs) = scalar_abi::optimize(&original);
+    assert!(scalar_abi::verify(&original, &optimized, &proofs).is_ok());
+    let native = llvm::emit(&optimized);
+    let main = native_function(&native, optimized.entry);
+    let closure_proofs: Vec<_> = proofs
+        .iter()
+        .filter(|proof| original.functions[proof.source].receiver)
+        .collect();
+    assert_eq!(closure_proofs.len(), 2);
+    let difference = closure_proofs[0];
+    assert!(difference.erased_receiver);
+    assert_eq!(difference.scalar_parameters, [true, true]);
+    assert!(!optimized.functions[difference.variant].receiver);
+    assert!(main.contains(&format!(
+        "call i32 @__vita_function_{}(",
+        difference.variant
+    )));
+    let identity = closure_proofs[1];
+    assert_eq!(identity.scalar_parameters, [true]);
+    assert!(main.contains(&format!(
+        "call {{ {{ ptr, i1 }}, {{ ptr, i1 }} }} @__vita_function_{}(",
+        identity.source
+    )));
+
+    let mut forged_proofs = proofs.clone();
+    forged_proofs
+        .iter_mut()
+        .find(|proof| proof.source == difference.source)
+        .unwrap()
+        .erased_receiver = false;
+    assert!(scalar_abi::verify(&original, &optimized, &forged_proofs).is_err());
+    let mut forged = optimized.clone();
+    forged.functions[difference.variant].receiver = true;
+    assert!(scalar_abi::verify(&original, &forged, &proofs).is_err());
+    assert_program(&original, "13\n16\ntrue\n");
+    assert_program(&optimized, "13\n16\ntrue\n");
+}
+
+#[test]
+fn mapped_fold_feeds_packed_elements_directly_to_scalar_closures() {
+    let original = checked(
+        r#"
+        #stdlib::{iter, mem};
+        $count: usize = 4;
+        $values = [3; count];
+        $multiply = |x: i32| x * 2;
+        $combine = |acc: i32, item: i32| acc * 5 + item;
+        $mapped = iter::map(values, multiply);
+        print(mapped.fold(0, combine));
+        $empty = iter::map(values[0..0], multiply);
+        $initial = 19;
+        print(mem::same(initial, empty.fold(initial, combine)));
+        "#,
+    );
+    let (optimized, proofs) = scalar_abi::optimize(&original);
+    let (optimized, locals) = vita::scalar_locals::optimize(&optimized);
+    assert_eq!(
+        proofs.iter().filter(|proof| proof.erased_receiver).count(),
+        2
+    );
+    let fold = original
+        .functions
+        .iter()
+        .position(|function| function.name.ends_with("Map:fold"))
+        .unwrap();
+    assert!(locals.iter().any(|proof| proof.function == fold));
+    let native = llvm::emit(&optimized);
+    assert!(native_function(&native, fold).contains("call i32 @__vita_array_read_i32("));
+    assert_program(&original, "936\ntrue\n");
+    assert_program(&optimized, "936\ntrue\n");
+}

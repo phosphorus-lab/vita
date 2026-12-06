@@ -37,12 +37,10 @@ pub fn propose(program: &Program) -> Option<Certificate> {
 
 fn propose_for(program: &Program, index: usize) -> Option<Certificate> {
     let function = program.functions.get(index)?;
-    if function.receiver
-        || !matches!(
-            function.result,
-            Type::Unit | Type::Scalar(_) | Type::Cell(_)
-        )
-    {
+    if !matches!(
+        function.result,
+        Type::Unit | Type::Scalar(_) | Type::Cell(_)
+    ) {
         return None;
     }
     let mut certificate = Certificate {
@@ -99,29 +97,26 @@ fn verified_function(program: &Program, certificate: &Certificate) -> Option<Fun
         return None;
     }
     let function = program.functions.get(certificate.function)?;
-    if function.receiver
-        || !matches!(
-            function.result,
-            Type::Unit | Type::Scalar(_) | Type::Cell(_)
-        )
-        || certificate.locals.iter().any(|&local| {
-            function.parameters.contains(&local)
-                || !function.locals.get(local).is_some_and(eligible)
-        })
-    {
+    if !matches!(
+        function.result,
+        Type::Unit | Type::Scalar(_) | Type::Cell(_)
+    ) || certificate.locals.iter().any(|&local| {
+        function.parameters.contains(&local) || !function.locals.get(local).is_some_and(eligible)
+    }) {
         return None;
     }
     rewrite(function, &certificate.locals).ok()
 }
 
 fn rewrite(function: &Function, locals: &[usize]) -> Result<Function, Rejected> {
-    rewrite_body(function, locals, &[], false).map(|(function, _)| function)
+    rewrite_body(function, locals, &[], false, None).map(|(function, _)| function)
 }
 
 /// Reuse the nonescaping-local proof under an ABI that supplies ungranted
 /// values for each parameter and consumes the result by value.
 pub(crate) fn abi_candidate(function: &Function, variant: usize) -> Option<Target> {
-    if function.receiver
+    let erased_receiver = empty_closure_receiver(function).is_some();
+    if function.receiver && !erased_receiver
         || !function.body.returns
         || (0..function.parameters.len()).any(|ordinal| function.consumes_octet_parameter(ordinal))
     {
@@ -131,10 +126,12 @@ pub(crate) fn abi_candidate(function: &Function, variant: usize) -> Option<Targe
     let scalar_parameters: Vec<_> = function
         .parameters
         .iter()
+        .skip(usize::from(erased_receiver))
         .map(|&id| function.locals.get(id).is_some_and(eligible))
         .collect();
     (scalar_result || scalar_parameters.iter().any(|&scalar| scalar)).then_some(Target {
         variant,
+        erased_receiver,
         scalar_parameters,
         scalar_result,
     })
@@ -146,7 +143,8 @@ pub(crate) fn rewrite_abi(
     raw_calls: &[Option<Target>],
 ) -> Option<(Function, bool, Target)> {
     let allowed = abi_candidate(function, requested.variant)?;
-    if requested.scalar_parameters.len() != allowed.scalar_parameters.len()
+    if requested.erased_receiver != allowed.erased_receiver
+        || requested.scalar_parameters.len() != allowed.scalar_parameters.len()
         || requested.scalar_result && !allowed.scalar_result
         || requested
             .scalar_parameters
@@ -157,13 +155,14 @@ pub(crate) fn rewrite_abi(
         return None;
     }
     let mut target = requested.clone();
+    let receiver = empty_closure_receiver(function);
+    let parameters = &function.parameters[usize::from(target.erased_receiver)..];
     let mut locals: Vec<_> = function
         .locals
         .iter()
         .enumerate()
         .filter_map(|(id, local)| {
-            let by_value = function
-                .parameters
+            let by_value = parameters
                 .iter()
                 .position(|&param| param == id)
                 .is_none_or(|ordinal| target.scalar_parameters[ordinal]);
@@ -171,13 +170,12 @@ pub(crate) fn rewrite_abi(
         })
         .collect();
     while target.scalar_result || target.scalar_parameters.iter().any(|&scalar| scalar) {
-        match rewrite_body(function, &locals, raw_calls, target.scalar_result) {
+        match rewrite_body(function, &locals, raw_calls, target.scalar_result, receiver) {
             Ok((function, fresh)) => return Some((function, fresh, target)),
             Err(Rejected::Local(local)) => {
                 let index = locals.binary_search(&local).ok()?;
                 locals.remove(index);
-                if let Some(ordinal) = function.parameters.iter().position(|&param| param == local)
-                {
+                if let Some(ordinal) = parameters.iter().position(|&param| param == local) {
                     target.scalar_parameters[ordinal] = false;
                 }
             }
@@ -188,11 +186,26 @@ pub(crate) fn rewrite_abi(
     None
 }
 
+/// A captureless invocation can omit the receiver only after replay verifies
+/// that the body never accesses it. Capturing closures keep their receiver ABI.
+fn empty_closure_receiver(function: &Function) -> Option<usize> {
+    let &receiver = function.parameters.first()?;
+    let local = function.locals.get(receiver)?;
+    (function.receiver
+        && function.name.starts_with("#method:#closure")
+        && function.name.ends_with(":invoke")
+        && local.drop.is_none()
+        && matches!(&local.ty, Type::CellRecord { name, fields }
+            if name.starts_with("#closure") && fields.is_empty()))
+    .then_some(receiver)
+}
+
 fn rewrite_body(
     function: &Function,
     locals: &[usize],
     raw_calls: &[Option<Target>],
     raw_result: bool,
+    erased_receiver: Option<usize>,
 ) -> Result<(Function, bool), Rejected> {
     let mut result = function.clone();
     let mut promoted = vec![false; result.locals.len()];
@@ -202,6 +215,11 @@ fn rewrite_body(
         };
         result.locals[local].ty = Type::Scalar(scalar);
         promoted[local] = true;
+    }
+    if let Some(receiver) = erased_receiver {
+        promoted[receiver] = true;
+        result.parameters.remove(0);
+        result.receiver = false;
     }
     let fresh_result = Cell::new(true);
     Rewriter {

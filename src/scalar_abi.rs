@@ -17,6 +17,7 @@ pub struct Certificate {
     pub source: usize,
     pub variant: usize,
     pub component: Vec<usize>,
+    pub erased_receiver: bool,
     pub scalar_parameters: Vec<bool>,
     pub scalar_result: bool,
 }
@@ -24,6 +25,7 @@ pub struct Certificate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     pub variant: usize,
+    pub erased_receiver: bool,
     pub scalar_parameters: Vec<bool>,
     pub scalar_result: bool,
 }
@@ -34,7 +36,11 @@ impl fmt::Display for Certificate {
             formatter,
             "{RULE} source={} variant={} component={:?} parameters={:?} result={}",
             self.source, self.variant, self.component, self.scalar_parameters, self.scalar_result,
-        )
+        )?;
+        if self.erased_receiver {
+            formatter.write_str(" receiver=elided")?;
+        }
+        Ok(())
     }
 }
 
@@ -130,6 +136,7 @@ pub fn verify_in_units(
         }
         *targets.get_mut(certificate.source).ok_or(Rejected)? = Some(Target {
             variant: certificate.variant,
+            erased_receiver: certificate.erased_receiver,
             scalar_parameters: certificate.scalar_parameters.clone(),
             scalar_result: certificate.scalar_result,
         });
@@ -220,6 +227,7 @@ fn replay(
         .map(|(ordinal, &source)| Certificate {
             source,
             variant: targets[source].as_ref().unwrap().variant,
+            erased_receiver: targets[source].as_ref().unwrap().erased_receiver,
             scalar_parameters: targets[source].as_ref().unwrap().scalar_parameters.clone(),
             scalar_result: targets[source].as_ref().unwrap().scalar_result,
             component: components[membership[ordinal]]
