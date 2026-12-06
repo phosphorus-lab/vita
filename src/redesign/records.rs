@@ -111,6 +111,8 @@ impl Records {
                     if matches!(
                         member,
                         "trim"
+                            | "lower"
+                            | "upper"
                             | "contains"
                             | "check_offset"
                             | "byte_at"

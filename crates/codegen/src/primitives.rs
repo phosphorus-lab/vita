@@ -259,6 +259,20 @@ impl Emitter<'_, '_> {
                     "call i64 @__vita_rt_primitives_char_count(i64 {low}, i64 {high})"
                 ))
             }
+            PrimitiveOp::Lower | PrimitiveOp::Upper => {
+                self.use_primitive_runtime();
+                self.globals.unicode_case = true;
+                let (source, descriptor) = self.split_primitive(&values[0]);
+                let count = self.value(format!("and i64 {descriptor}, {}", i64::MAX));
+                let upper = op == PrimitiveOp::Upper;
+                let result = self.value(format!(
+                    "call i128 @__vita_rt_unicode_case_convert(i64 {source}, i64 {count}, i1 {upper})"
+                ));
+                self.value(format!(
+                    "call i128 @__vita_text_replacement(i128 {result}, i128 {}, i64 {source}, i64 {count})",
+                    values[0]
+                ))
+            }
             PrimitiveOp::Trim => {
                 self.use_primitive_runtime();
                 let (low, high) = self.split_primitive(&values[0]);

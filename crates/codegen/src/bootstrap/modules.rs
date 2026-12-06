@@ -62,6 +62,7 @@ const MODULES: &[&Module] = &[
     &NETWORK,
     &OCTETS,
     &PRIMITIVES,
+    &UNICODE_CASE,
     &PROCESS,
     &QUAD,
     &STACK,
@@ -253,6 +254,20 @@ pub(crate) static PRIMITIVES: Module = Module {
         ("primitive_allocation_failure", &[], Type::Unit),
         ("parse_float", &[WORD, WORD, WORD], Type::Scalar(WORD)),
         ("format_float", &[WORD, WIDE, WORD], Type::Scalar(WORD)),
+    ],
+};
+
+pub(crate) static UNICODE_CASE: Module = Module {
+    name: "unicode_case",
+    source: include_str!("../../../../runtime/bootstrap/unicode_case.vita"),
+    bindings: &[
+        ("case_entry", &[WORD], Type::Scalar(WORD)),
+        ("case_mapping", &[WORD, Bool], Type::Scalar(WORD)),
+        ("load_byte", &[WORD], Type::Scalar(WORD)),
+        ("store_byte", &[WORD, WORD], Type::Unit),
+        ("case_new_text", &[WORD], Type::Scalar(WORD)),
+        ("primitive_copy_bytes", &[WORD, WORD, WORD], Type::Unit),
+        ("text_descriptor", &[WORD, WORD], Type::Scalar(WIDE)),
     ],
 };
 

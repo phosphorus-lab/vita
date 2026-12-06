@@ -527,6 +527,10 @@ fn emit_module(
     if globals.primitive_runtime {
         primitives::emit_runtime(&mut output);
     }
+    if globals.unicode_case {
+        output.push_str(include_str!(concat!(env!("OUT_DIR"), "/unicode_case.ll")));
+        output.push_str(&bootstrap::modules::UNICODE_CASE.lower());
+    }
     if globals.octet_runtime {
         octets::emit_runtime(&mut output);
     }
@@ -812,6 +816,7 @@ struct Globals {
     clock_nanosleep: bool,
     read_input: bool,
     primitive_runtime: bool,
+    unicode_case: bool,
     octet_runtime: bool,
     primitive_parse: bool,
     primitive_sqrt: [bool; 3],

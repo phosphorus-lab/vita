@@ -122,6 +122,8 @@ pub(super) fn evaluate(
             Value::Integer(*offset)
         }
         (IsAsciiDigit, [Value::Character(value)]) => Value::Boolean(value.is_ascii_digit()),
+        (Lower, [Value::Text(value)]) => Value::Text(Rc::from(value.to_lowercase())),
+        (Upper, [Value::Text(value)]) => Value::Text(Rc::from(value.to_uppercase())),
         (Trim, [Value::Text(value)]) => {
             let trimmed = value.trim();
             Value::Text(if trimmed.len() == value.len() {

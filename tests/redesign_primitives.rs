@@ -209,3 +209,18 @@ fn rejects_unknown_placeholders_bad_templates_and_inapplicable_methods() {
         assert_error(source);
     }
 }
+
+#[test]
+fn string_lower_and_upper_use_full_unicode_casing() {
+    assert_output(
+        r#"
+        $s = str::format("Vita Straße İı ก🌙\0");
+        print(s.lower()); print(s.upper()); print(s);
+        print("ΟΣ ΟΣΑ Σ ΟΣ́ ΟΣ́Α".lower());
+        print("ﬃ𐐨".upper()); print("𐐀".lower());
+        print("".lower().upper());
+        print(str::format("unchanged").lower().upper());
+        "#,
+        "vita straße i\u{307}ı ก🌙\0\nVITA STRASSE İI ก🌙\0\nVita Straße İı ก🌙\0\nος οσα σ ος́ οσ́α\nFFI𐐀\n𐐨\n\nUNCHANGED\n",
+    );
+}

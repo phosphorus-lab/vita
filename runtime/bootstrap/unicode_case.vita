@@ -1,0 +1,75 @@
+// Input is a validated Vita str. The width follows from the leading UTF-8 byte.
+fn width(first: usize) -> usize {
+    ? first < 128 { return 1; }
+    ? first < 224 { return 2; }
+    ? first < 240 { return 3; }
+    4
+}
+
+fn decode(source: usize, first: usize, size: usize) -> usize {
+    ? size == 1 { return first; }
+    $value = first % 32;
+    ? size == 3 { value = first % 16; }
+    ? size == 4 { value = first % 8; }
+    $i: usize = 1;
+    * i < size {
+        value = value * 64 + load_byte(source + i) % 64;
+        i = i + 1;
+    }
+    value
+}
+
+fn followed_by_cased(source: usize, count: usize, start: usize) -> bool {
+    $i = start;
+    * i < count {
+        $first = load_byte(source + i);
+        $size = width(first);
+        $context = case_entry(decode(source + i, first, size)) % 4;
+        ? context != 2 { return context == 1; }
+        i = i + size;
+    }
+    false
+}
+
+// Measure first, then fill the exact-size result. Zero signals an unchanged input.
+fn map_text(source: usize, count: usize, upper: bool, output: usize) -> usize {
+    $previous_cased = false;
+    $changed = false;
+    $i: usize = 0;
+    $written: usize = 0;
+    * i < count {
+        $first = load_byte(source + i);
+        $size = width(first);
+        $scalar = decode(source + i, first, size);
+        $entry = case_entry(scalar);
+        $bytes = case_mapping(entry, upper);
+        ? !upper && scalar == 931 && previous_cased {
+            ? !followed_by_cased(source, count, i + size) {
+                bytes = 33487; // U+03C2 final sigma, UTF-8 CF 82 in low-byte-first order.
+            }
+        }
+        ? entry % 4 != 2 { previous_cased = entry % 4 == 1; }
+        ? bytes == 0 {
+            ? output != 0 { primitive_copy_bytes(output + written, source + i, size); }
+            written = written + size;
+        }! {
+            changed = true;
+            * bytes != 0 {
+                ? output != 0 { store_byte(output + written, bytes % 256); }
+                written = written + 1;
+                bytes = bytes / 256;
+            }
+        }
+        i = i + size;
+    }
+    ? !changed { return 0; }
+    written
+}
+
+fn convert(source: usize, count: usize, upper: bool) -> i128 {
+    $size = map_text(source, count, upper, 0);
+    ? size == 0 { return 0; }
+    $output = case_new_text(size);
+    map_text(source, count, upper, output);
+    text_descriptor(output, size)
+}

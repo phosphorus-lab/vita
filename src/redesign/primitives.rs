@@ -220,6 +220,8 @@ impl Checker<'_, '_> {
             (Scalar::Char, "is_whitespace") => (IsWhitespace, vec![], Scalar::Bool),
             (Scalar::Char, "is_ascii_digit") => (IsAsciiDigit, vec![], Scalar::Bool),
             (Scalar::Str, "slice") => (TextSlice, vec![Scalar::Usize, Scalar::Usize], Scalar::Str),
+            (Scalar::Str, "lower") => (Lower, vec![], Scalar::Str),
+            (Scalar::Str, "upper") => (Upper, vec![], Scalar::Str),
             (Scalar::Str, "trim") => (Trim, vec![], Scalar::Str),
             (Scalar::Str, "contains") => (Contains, vec![Scalar::Str], Scalar::Bool),
             (Scalar::Str, "check_offset") => (TextCheckOffset, vec![Scalar::Usize], Scalar::Usize),

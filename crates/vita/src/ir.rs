@@ -541,6 +541,8 @@ pub enum PrimitiveOp {
     TextReplace,
     TextCheckOffset,
     Trim,
+    Lower,
+    Upper,
     Contains,
     ByteLen,
     ByteAt,
