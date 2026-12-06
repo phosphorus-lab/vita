@@ -1320,6 +1320,7 @@ pub(crate) fn analyze(
     linked?;
     let mut index =
         navigation::Index::new(&loader.source, source.len(), &loader.locations, symbols);
+    index.intrinsics(&loader, &program);
     index.collect(&mut program)?;
     if is_library(&program) {
         add_check_entry(&mut program);

@@ -408,3 +408,43 @@ fn private_module_imports_link_to_their_compiler_registration() {
         );
     }
 }
+
+#[test]
+fn intrinsic_calls_open_the_reference_source_at_the_operation() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("planets/bytes/src/buffer.vita");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let analysis = analyze_redesign_buffer(&path, &text, &HashMap::new());
+    assert!(analysis.diagnostic.is_none(), "{:?}", analysis.diagnostic);
+    for (call, file, token) in [
+        ("octets::write", "interpreter/octets.rs", "Write"),
+        ("octets::zero", "interpreter/octets.rs", "Zero"),
+        ("storage::copy", "interpreter/storage.rs", "Copy"),
+        ("Result::Ok", "redesign/enums.rs", "Ok"),
+        ("Result::Err", "redesign/enums.rs", "Err"),
+    ] {
+        let end = text.find(call).unwrap() + call.len();
+        let symbol = analysis
+            .symbols
+            .iter()
+            .find(|s| s.end == end)
+            .unwrap_or_else(|| panic!("missing {call}"));
+        assert_eq!(&text[symbol.start..end], call.rsplit("::").next().unwrap());
+        let vita::EditorTarget::Source { path, start, end } = &symbol.declaration.target else {
+            panic!("expected Rust source")
+        };
+        assert!(path.ends_with(file));
+        assert_eq!(&std::fs::read_to_string(path).unwrap()[*start..*end], token);
+    }
+}
+
+#[test]
+fn a_user_result_does_not_navigate_to_the_builtin() {
+    let scratch = redesign_support::Scratch::new();
+    let text = "enum Result { Ok(i32), Err(str) } fn main() { $v = Result::Ok(3); }";
+    let analysis = analyze_redesign_buffer(&scratch.0.join("main.vita"), text, &HashMap::new());
+    assert!(analysis.diagnostic.is_none(), "{:?}", analysis.diagnostic);
+    let end = text.find("::Ok").unwrap() + 4;
+    assert!(!analysis.symbols.iter().any(|s| s.end == end && matches!(
+        &s.declaration.target, vita::EditorTarget::Source {path, ..} if path.ends_with("redesign/enums.rs")
+    )));
+}

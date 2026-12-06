@@ -421,7 +421,7 @@ For executable builds, `vitac` supports [cross-planet link-time optimization and
 
 ## Editor support
 
-[Pulsar](https://github.com/phosphorus-lab/pulsar#editor-integration) provides the Vita language servers, VS Code extension and Neovim setup. Run `pulsar lsp --semantic` for the compiler-backed language server. It uses this compiler’s analysis API for diagnostics, hover and Go to Definition.
+[Pulsar](https://github.com/phosphorus-lab/pulsar#editor-integration) provides the Vita language servers, VS Code extension and Neovim setup. Run `pulsar lsp --semantic` for the compiler-backed language server. It uses this compiler’s analysis API for diagnostics, hover and Go to Definition. On calls to the private octet and storage operations, Go to Definition opens the operation in the Rust reference interpreter. On explicit built-in `Result::Ok` and `Result::Err` constructors it opens the compiler’s variant declaration.
 
 For standalone Neovim syntax highlighting, register the file type with `vim.filetype.add({ extension = { vita = "vita" } })` in your Neovim config and run this from the Vita repository root:
 

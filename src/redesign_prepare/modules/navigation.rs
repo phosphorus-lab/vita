@@ -1,6 +1,7 @@
 // Index the linked source AST before closure lifting or specialization rewrites names.
 // Imported functions already carry the linker's module identity at this point.
 use super::{Location, visit};
+mod intrinsics;
 use crate::{EditorDeclaration, EditorDiagnostic, EditorSymbol, EditorTarget};
 use std::{collections::HashMap, path::Path, sync::Arc};
 use visit::Visit;
@@ -38,20 +39,7 @@ pub(super) fn import_symbol(
         }
         None => {
             let registry = Path::new("src/redesign_prepare/modules.rs");
-            let checkout = loader
-                .stdlib
-                .as_deref()
-                .and_then(Path::parent)
-                .map(|root| root.join(registry));
-            let packaged = installed().map(|root| root.join("compiler").join(registry));
-            let file = [
-                checkout,
-                packaged,
-                Some(Path::new(env!("CARGO_MANIFEST_DIR")).join(registry)),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|file| file.is_file())?;
+            let file = intrinsics::compiler_file(loader, registry)?;
             let source = std::fs::read_to_string(&file).ok()?;
             let anchor = format!("{path:?}");
             let end = source.find(&anchor)? + anchor.len() - 2;
@@ -479,14 +467,19 @@ impl Visit for Index<'_> {
     fn expr(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
         match &mut expr.kind {
             ExprKind::Name(path) => {
-                if let [name] = path.as_slice()
-                    && let Some(decl) = self
+                let declaration = match path.as_slice() {
+                    [name] => self
                         .scopes
                         .iter()
                         .rev()
                         .find_map(|s| s.get(name))
-                        .or_else(|| self.functions.get(name))
-                        .cloned()
+                        .or_else(|| self.functions.get(name)),
+                    [owner, variant] if owner == "Result" && ast::is_result_variant(variant) => {
+                        self.functions.get(&format!("Result::{variant}"))
+                    }
+                    _ => None,
+                };
+                if let Some(decl) = declaration.cloned()
                     && let Some(span) = self.last_name(expr.span)
                 {
                     self.hit(span, decl);
