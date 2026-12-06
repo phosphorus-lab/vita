@@ -158,7 +158,7 @@ fn sequential_write_scan_keeps_escaped_cells_and_overlapping_views_independent()
     let ir = llvm::emit(&program);
     assert!(ir.contains("; array leaf write scan/v1"));
     assert!(ir.contains("call {ptr,i64} @__vita_array_find_unique_leaf"));
-    assert!(ir.contains("call ptr @__vita_leaf_detached_slot"));
+    assert!(ir.contains("call void @__vita_leaf_write_scalar"));
     assert_program(&program, "2\n4\n8\n4\n2\n2\n");
 }
 
@@ -303,7 +303,7 @@ fn repeat_write_scan_uses_absolute_page_boundaries_for_offset_views() {
     );
     let ir = llvm::emit(&program);
     assert!(ir.contains("call {i1,i64} @__vita_repeat_write_range"));
-    assert!(ir.contains("call void @__vita_repeat_write_cell"));
+    assert!(ir.contains("call void @__vita_repeat_write_scalar"));
     assert_program(&program, "4\n7\n7\n9\n7\n4\n4\n12\n2\n2\n");
 }
 

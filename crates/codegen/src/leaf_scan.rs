@@ -471,7 +471,7 @@ fn emit_scan(
 
         emitter.label(&prepare_page);
         // The first value can fail before any storage for this page is needed.
-        let (index, cell) = emit_store_value(emitter, &statements[0]);
+        let (index, data) = emit_store_value(emitter, &statements[0]);
         let offset = emitter.value(format!(
             "call i64 @__vita_packed_offset(ptr {node}, i64 {relative})"
         ));
@@ -481,27 +481,26 @@ fn emit_scan(
         let lane = emitter.value(format!("and i64 {offset}, 31"));
         // For an offset view the underlying page can start before index zero.
         let page = emitter.value(format!("sub i64 {index}, {lane}"));
+        let bits = emitter.value(format!("trunc i128 {data} to i64"));
         emitter.line(format!(
-            "call void @__vita_repeat_write_cell(ptr {table}, i64 {lane}, ptr {cell})"
+            "call void @__vita_repeat_write_scalar(ptr {table}, i64 {lane}, i64 {bits})"
         ));
         next_value(emitter, scan.index, &limit, &write_page, &next_chunk);
         emitter.label(&write_page);
-        let (index, cell) = emit_store_value(emitter, &statements[0]);
+        let (index, data) = emit_store_value(emitter, &statements[0]);
         let lane = emitter.value(format!("sub i64 {index}, {page}"));
+        let bits = emitter.value(format!("trunc i128 {data} to i64"));
         emitter.line(format!(
-            "call void @__vita_repeat_write_cell(ptr {table}, i64 {lane}, ptr {cell})"
+            "call void @__vita_repeat_write_scalar(ptr {table}, i64 {lane}, i64 {bits})"
         ));
         next_value(emitter, scan.index, &limit, &write_page, &next_chunk);
 
         emitter.label(&values);
-        let (index, cell) = emit_store_value(emitter, &statements[0]);
+        let (index, data) = emit_store_value(emitter, &statements[0]);
         let relative = emitter.value(format!("sub i64 {index}, {start}"));
-        let slot = emitter.value(format!(
-            "call ptr @__vita_leaf_detached_slot(ptr {node}, ptr {backing}, i64 {relative})"
+        emitter.line(format!(
+            "call void @__vita_leaf_write_scalar(ptr {node}, ptr {backing}, i64 {relative}, i128 {data})"
         ));
-        let previous = emitter.value(format!("load ptr, ptr {slot}"));
-        emitter.line(format!("call void @__vita_cell_release(ptr {previous})"));
-        emitter.line(format!("store ptr {cell}, ptr {slot}"));
         next_value(emitter, scan.index, &limit, &values, &next_chunk);
     } else {
         let contiguous: Vec<_> = emitter
@@ -556,8 +555,7 @@ fn emit_store_value(emitter: &mut Emitter<'_, '_>, statement: &Statement) -> (St
         .expect("verified scalar expression");
     let bits = payload.ty.scalar().unwrap().bits();
     let data = emitter.widen_cell_data(value, bits);
-    let cell = emitter.value(format!("call ptr @__vita_cell_new(i128 {data}, i1 false)"));
-    (index, cell)
+    (index, data)
 }
 
 fn next_value(

@@ -349,3 +349,125 @@ fn nonliteral_repeat_still_evaluates_the_seed_for_each_element() {
         "0\n6\n1\n6\n",
     );
 }
+
+#[test]
+fn detached_scalar_payloads_survive_promotion_slicing_and_escaped_references() {
+    let program = redesign::check(
+        r#"
+        fn make(n: usize) -> i64[] { [5; n] }
+        $a = make(131);
+        $before = a;
+        a[32] = -9223372036854775807i64;
+        a[34] = 34; a[35] = 35; a[36] = 36; a[37] = 37;
+        a[38] = 38; a[39] = 39; a[40] = 40; a[41] = 41;
+        print(a[32] == -9223372036854775807i64);
+        print(a[41]); print(before[32]);
+        $view = a[31..77];
+        $held = view[1];
+        &view[1] = 70;
+        print(a[32]);
+        a[32] = 80;
+        &held = 90;
+        print(a[32]); print(view[1]); print(held); print(a[33]);
+        "#,
+    )
+    .unwrap();
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("call ptr @__vita_map_write_scalar"));
+    assert_program(&program, "true\n41\n5\n70\n80\n90\n90\n5\n");
+}
+
+#[test]
+fn detached_scalar_rebind_checks_the_index_before_the_rhs() {
+    use redesign_support::assert_native_failure;
+    use vita::diagnostic::FailureKind;
+
+    let program = redesign::check(
+        r#"
+        fn write(index: usize, seed: i32) {
+            $a: i32[65] = [2; 65];
+            $alias = a;
+            print(alias[0]);
+            a[index] = seed + 1;
+        }
+        write(65, 2147483647);
+        "#,
+    )
+    .unwrap();
+    assert!(llvm::emit(&program).contains("call ptr @__vita_map_write_scalar"));
+    assert_native_failure(&program, FailureKind::Bounds);
+}
+
+#[test]
+fn scalar_writes_cross_units_with_the_legacy_layout() {
+    use redesign_support::Scratch;
+    use std::{fs, process::Command};
+
+    let program = redesign::check(
+        r#"
+        fn make() -> i32[] {
+            $a: i32[65] = [5; 65];
+            $alias = a;
+            a[32] = 9;
+            a
+        }
+        fn inspect(a: i32[]) {
+            &a[32] += 1;
+            print(a[32]); print(a[33]);
+        }
+        fn main() {
+            $a = make();
+            $cut = a[31..65];
+            a[33] = 7;
+            inspect(a);
+            print(cut[1]); print(cut[2]);
+        }
+        "#,
+    )
+    .unwrap();
+    let owners = program
+        .functions
+        .iter()
+        .map(|function| {
+            if function.name == "main" {
+                "consumer"
+            } else {
+                "provider"
+            }
+            .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let keys = program
+        .functions
+        .iter()
+        .map(|function| function.name.clone())
+        .collect::<Vec<_>>();
+    let units = llvm::emit_units(&program, &owners, &keys);
+    let scratch = Scratch::new();
+    let mut paths = Vec::new();
+    for (name, unit) in units {
+        assert!(unit.contains("@.vita.packed_tables = private constant i1 false"));
+        assert!(!unit.contains("call ptr @__vita_map_write_scalar"));
+        let path = scratch.0.join(format!("{name}.ll"));
+        fs::write(&path, unit).unwrap();
+        paths.push(path);
+    }
+    for level in ["-O0", "-O2"] {
+        let binary = scratch.0.join("split");
+        let build = Command::new("clang")
+            .arg(level)
+            .args(&paths)
+            .args(["-lm", "-o"])
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&binary).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(run.stdout, b"10\n7\n10\n5\n");
+    }
+}

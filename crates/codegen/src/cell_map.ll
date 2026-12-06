@@ -415,16 +415,31 @@ shared:
   ret { ptr, i64 } zeroinitializer
 }
 
-define internal ptr @__vita_leaf_detached_slot(ptr %node, ptr %backing, i64 %at) {
+define internal void @__vita_leaf_write_scalar(ptr %node, ptr %backing, i64 %at, i128 %data) {
 entry:
   %packed = icmp ne ptr %backing, null
+  %enabled = load i1, ptr @.vita.packed_tables
+  %inline = and i1 %packed, %enabled
+  br i1 %inline, label %write.inline, label %boxed
+write.inline:
+  %bits = trunc i128 %data to i64
+  call void @__vita_packed_write_scalar(ptr %node, ptr %backing, i64 %at, i64 %bits)
+  ret void
+boxed:
+  %cell = call ptr @__vita_cell_new(i128 %data, i1 false)
   br i1 %packed, label %override, label %dense
 override:
-  %slot = call ptr @__vita_packed_at(ptr %node, ptr %backing, i64 %at, i1 true)
-  ret ptr %slot
+  %detached = call ptr @__vita_packed_at(ptr %node, ptr %backing, i64 %at, i1 true)
+  br label %replace
 dense:
   %direct = call ptr @__vita_chunk_at(ptr %node, i64 %at)
-  ret ptr %direct
+  br label %replace
+replace:
+  %slot = phi ptr [ %detached, %override ], [ %direct, %dense ]
+  %previous = load ptr, ptr %slot
+  call void @__vita_cell_release(ptr %previous)
+  store ptr %cell, ptr %slot
+  ret void
 }
 
 ; The right pointer is null for a dense leaf and points to the shared
@@ -1071,24 +1086,46 @@ return:
   ret ptr %copy
 }
 
-define internal ptr @__vita_node_unique_at(ptr %node.slot, i64 %index) {
+define internal { ptr, i64 } @__vita_node_unique_leaf_at(ptr %node.slot, i64 %index) {
 entry:
-  %old = load ptr, ptr %node.slot
+  br label %walk
+walk:
+  %current = phi ptr [ %node.slot, %entry ], [ %child, %branch ]
+  %at = phi i64 [ %index, %entry ], [ %next, %branch ]
+  %old = load ptr, ptr %current
   %node = call ptr @__vita_node_unique(ptr %old)
-  store ptr %node, ptr %node.slot
+  store ptr %node, ptr %current
   %left.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 2
   %left = load ptr, ptr %left.slot
   %leaf = icmp eq ptr %left, null
-  br i1 %leaf, label %leaf.kind, label %branch
-leaf.kind:
+  br i1 %leaf, label %found, label %branch
+branch:
+  %length = call i64 @__vita_node_length(ptr %left)
+  %in.left = icmp ult i64 %at, %length
+  %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
+  %rest = sub i64 %at, %length
+  %child = select i1 %in.left, ptr %left.slot, ptr %right.slot
+  %next = select i1 %in.left, i64 %at, i64 %rest
+  br label %walk
+found:
+  %pointer = insertvalue { ptr, i64 } zeroinitializer, ptr %node, 0
+  %result = insertvalue { ptr, i64 } %pointer, i64 %at, 1
+  ret { ptr, i64 } %result
+}
+
+define internal ptr @__vita_node_unique_at(ptr %node.slot, i64 %index) {
+entry:
+  %leaf = call { ptr, i64 } @__vita_node_unique_leaf_at(ptr %node.slot, i64 %index)
+  %node = extractvalue { ptr, i64 } %leaf, 0
+  %at = extractvalue { ptr, i64 } %leaf, 1
   %backing = call ptr @__vita_node_right(ptr %node)
   %packed = icmp ne ptr %backing, null
   br i1 %packed, label %packed.override, label %dense
 packed.override:
-  %override = call ptr @__vita_packed_at(ptr %node, ptr %backing, i64 %index, i1 true)
+  %override = call ptr @__vita_packed_at(ptr %node, ptr %backing, i64 %at, i1 true)
   ret ptr %override
 dense:
-  %slot = call ptr @__vita_chunk_at(ptr %node, i64 %index)
+  %slot = call ptr @__vita_chunk_at(ptr %node, i64 %at)
   %inline = call i1 @__vita_node_has_inline_fields(ptr %node)
   br i1 %inline, label %materialize, label %return.slot
 materialize:
@@ -1096,18 +1133,19 @@ materialize:
   br label %return.slot
 return.slot:
   ret ptr %slot
-branch:
-  %length = call i64 @__vita_node_length(ptr %left)
-  %in.left = icmp ult i64 %index, %length
-  br i1 %in.left, label %go.left, label %go.right
-go.left:
-  %first = call ptr @__vita_node_unique_at(ptr %left.slot, i64 %index)
-  ret ptr %first
-go.right:
-  %right.slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 3
-  %rest = sub i64 %index, %length
-  %last = call ptr @__vita_node_unique_at(ptr %right.slot, i64 %rest)
-  ret ptr %last
+}
+
+; The caller has checked the index and materialized the RHS.
+define internal ptr @__vita_map_write_scalar(ptr %map, i64 %index, i128 %data) {
+entry:
+  %updated = call ptr @__vita_map_unique(ptr %map)
+  %root.slot = getelementptr inbounds %vita.map, ptr %updated, i32 0, i32 2
+  %leaf = call { ptr, i64 } @__vita_node_unique_leaf_at(ptr %root.slot, i64 %index)
+  %node = extractvalue { ptr, i64 } %leaf, 0
+  %at = extractvalue { ptr, i64 } %leaf, 1
+  %backing = call ptr @__vita_node_right(ptr %node)
+  call void @__vita_leaf_write_scalar(ptr %node, ptr %backing, i64 %at, i128 %data)
+  ret ptr %updated
 }
 
 define internal ptr @__vita_map_unique_at(ptr %map, i64 %index) {

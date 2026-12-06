@@ -2131,6 +2131,39 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         Some(())
     }
 
+    fn rebind_scalar_element(
+        &mut self,
+        local: usize,
+        index: &Expression,
+        payload: &Expression,
+    ) -> Option<()> {
+        let root = self.load_owned_cell(local);
+        let pointer = self.cell_pointer(&root);
+        self.track_map(&pointer);
+        let projected = self.path_coordinates(&pointer, [PathProjection::Index(index)], false)?;
+        let index = &projected.offsets[0];
+        let right = self.expression(payload)?;
+        let data = self.widen_cell_data(right, payload.ty.scalar()?.bits());
+        let layout = self.function.locals[local].ty.clone();
+        self.commit_update(
+            local,
+            &root,
+            false,
+            |emitter| {
+                let cell = emitter.array_cell(&pointer, index);
+                emitter.write_cell_data(&cell, &data);
+                emitter.release_reference(&pointer, &layout);
+            },
+            |emitter| {
+                let updated = emitter.value(format!(
+                    "call ptr @__vita_map_write_scalar(ptr {pointer}, i64 {index}, i128 {data})"
+                ));
+                emitter.store_cell(local, &updated);
+            },
+        );
+        Some(())
+    }
+
     fn update_path<'a>(
         &mut self,
         local: usize,
@@ -2532,6 +2565,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 {
                     return self
                         .update_deferred_field(*local, *field, payload, None, *shared, *span);
+                }
+                if self.globals.extended_packed
+                    && let Some((_, index, payload)) = leaf_scan::plain_store(statement)
+                    && !may_replace_map(payload)
+                    && self.packed_read_width(payload.ty.scalar()?).is_some()
+                {
+                    return self.rebind_scalar_element(*local, index, payload);
                 }
                 let root = self.load_owned_cell(*local);
                 let pointer = self.cell_pointer(&root);

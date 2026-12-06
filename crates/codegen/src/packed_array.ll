@@ -151,7 +151,9 @@ range:
   %presence = load i64, ptr %table
   %selected = and i64 %presence, %interval
   %covered = icmp eq i64 %selected, %interval
-  br i1 %covered, label %direct, label %fallback
+  ; Override tables can contain inline scalars, while shared cache slots are cells.
+  %cells = and i1 %covered, %none
+  br i1 %cells, label %direct, label %fallback
 direct:
   %slot = call ptr @__vita_packed_table_slot(ptr %table, i64 %offset)
   ret ptr %slot
@@ -185,8 +187,9 @@ move:
   %next = load ptr, ptr %next.slot
   %index = load i64, ptr %current
   %old.slot = getelementptr inbounds %vita.packed_entry, ptr %current, i32 0, i32 2
-  %cell = load ptr, ptr %old.slot
-  call ptr @__vita_packed_table_set(ptr %table, i64 %index, ptr %cell)
+  %slot = call ptr @__vita_packed_table_set(ptr %table, i64 %index, ptr null)
+  %value = load { ptr, i1 }, ptr %old.slot
+  store { ptr, i1 } %value, ptr %slot
   call void @free(ptr %current)
   br label %walk
 done:
@@ -334,6 +337,18 @@ entry:
   %miss = icmp eq ptr %current, null
   br i1 %miss, label %default, label %already
 already:
+  br i1 %detach, label %discard, label %materialize
+discard:
+  ; The caller handles release of a boxed value and replaces the slot.
+  %inline = call i1 @__vita_packed_slot_is_inline(ptr %current)
+  br i1 %inline, label %reset, label %return
+reset:
+  store { ptr, i1 } zeroinitializer, ptr %current
+  br label %return
+materialize:
+  call void @__vita_packed_materialize(ptr %current)
+  br label %return
+return:
   ret ptr %current
 default:
   br i1 %detach, label %replace, label %keep
@@ -345,6 +360,95 @@ replace:
 keep:
   %shared = call ptr @__vita_packed_shared_at(ptr %backing, i64 %offset)
   ret ptr %shared
+}
+
+; A detached packed slot can hold all 64 scalar bits in its first word.
+; The second field is false for every boxed packed slot, including legacy
+; entries from split units. Dense array grants have a separate meaning.
+define internal i1 @__vita_packed_slot_is_inline(ptr %slot) {
+entry:
+  %flag = getelementptr inbounds { ptr, i1 }, ptr %slot, i32 0, i32 1
+  %inline = load i1, ptr %flag
+  ret i1 %inline
+}
+
+define internal void @__vita_packed_materialize(ptr %slot) {
+entry:
+  %inline = call i1 @__vita_packed_slot_is_inline(ptr %slot)
+  br i1 %inline, label %box, label %done
+box:
+  %bits = load i64, ptr %slot
+  %data = zext i64 %bits to i128
+  %cell = call ptr @__vita_cell_new(i128 %data, i1 false)
+  %value = insertvalue { ptr, i1 } zeroinitializer, ptr %cell, 0
+  store { ptr, i1 } %value, ptr %slot
+  br label %done
+done:
+  ret void
+}
+
+define internal void @__vita_packed_release_slot(ptr %slot) {
+entry:
+  %inline = call i1 @__vita_packed_slot_is_inline(ptr %slot)
+  br i1 %inline, label %done, label %release
+release:
+  %cell = load ptr, ptr %slot
+  call void @__vita_cell_release(ptr %cell)
+  br label %done
+done:
+  ret void
+}
+
+define internal i64 @__vita_packed_read_i64_slot(ptr %slot) {
+entry:
+  %inline = call i1 @__vita_packed_slot_is_inline(ptr %slot)
+  br i1 %inline, label %scalar, label %boxed
+scalar:
+  %bits = load i64, ptr %slot
+  ret i64 %bits
+boxed:
+  %value = call i64 @__vita_read_i64_slot(ptr %slot)
+  ret i64 %value
+}
+
+define internal i32 @__vita_packed_read_i32_slot(ptr %slot) {
+entry:
+  %inline = call i1 @__vita_packed_slot_is_inline(ptr %slot)
+  br i1 %inline, label %scalar, label %boxed
+scalar:
+  %bits = load i32, ptr %slot
+  ret i32 %bits
+boxed:
+  %value = call i32 @__vita_read_i32_slot(ptr %slot)
+  ret i32 %value
+}
+
+define internal void @__vita_packed_write_scalar_slot(ptr %slot, i64 %bits) {
+entry:
+  store i64 %bits, ptr %slot
+  %flag = getelementptr inbounds { ptr, i1 }, ptr %slot, i32 0, i32 1
+  store i1 true, ptr %flag
+  ret void
+}
+
+define internal void @__vita_packed_write_scalar(ptr %node, ptr %backing, i64 %at, i64 %bits) {
+entry:
+  %offset = call i64 @__vita_packed_offset(ptr %node, i64 %at)
+  %entries = call ptr @__vita_packed_override_slot(ptr %node)
+  %current = load ptr, ptr %entries
+  %slot = call ptr @__vita_packed_lookup(ptr %backing, ptr %current, i64 %offset)
+  %missing = icmp eq ptr %slot, null
+  br i1 %missing, label %insert, label %replace
+insert:
+  %new = call ptr @__vita_packed_insert(ptr %backing, ptr %entries, i64 %offset, ptr null)
+  br label %write
+replace:
+  call void @__vita_packed_release_slot(ptr %slot)
+  br label %write
+write:
+  %target = phi ptr [ %new, %insert ], [ %slot, %replace ]
+  call void @__vita_packed_write_scalar_slot(ptr %target, i64 %bits)
+  ret void
 }
 
 define internal i64 @__vita_read_i64_slot(ptr %slot) {
@@ -372,7 +476,7 @@ look.cache:
   br i1 %missing, label %original, label %read
 read:
   %slot = phi ptr [ %override, %entry ], [ %cached, %look.cache ]
-  %stored = call i64 @__vita_read_i64_slot(ptr %slot)
+  %stored = call i64 @__vita_packed_read_i64_slot(ptr %slot)
   ret i64 %stored
 original:
   %packed = call i64 @__vita_packed_value(ptr %backing, i64 %offset)
@@ -412,7 +516,7 @@ lookup.cache:
   br i1 %missing.cache, label %original, label %read
 read:
   %slot = phi ptr [ %override, %lookup.override ], [ %cached, %lookup.cache ]
-  %stored = call i32 @__vita_read_i32_slot(ptr %slot)
+  %stored = call i32 @__vita_packed_read_i32_slot(ptr %slot)
   ret i32 %stored
 original:
   %data.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 1
@@ -443,8 +547,7 @@ table.walk:
 table.release:
   %index = call i64 @llvm.cttz.i64(i64 %bits, i1 true)
   %slot = call ptr @__vita_packed_table_slot(ptr %table, i64 %index)
-  %value = load ptr, ptr %slot
-  call void @__vita_cell_release(ptr %value)
+  call void @__vita_packed_release_slot(ptr %slot)
   %previous = sub i64 %bits, 1
   %rest = and i64 %bits, %previous
   br label %table.walk
@@ -459,8 +562,7 @@ release:
   %next.slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 1
   %next = load ptr, ptr %next.slot
   %cell.slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 2
-  %cell = load ptr, ptr %cell.slot
-  call void @__vita_cell_release(ptr %cell)
+  call void @__vita_packed_release_slot(ptr %cell.slot)
   call void @free(ptr %entry.ptr)
   br label %walk
 done:
@@ -521,6 +623,7 @@ table.walk:
 table.copy:
   %index = call i64 @llvm.cttz.i64(i64 %bits, i1 true)
   %source = call ptr @__vita_packed_table_slot(ptr %table, i64 %index)
+  call void @__vita_packed_materialize(ptr %source)
   %value = load ptr, ptr %source
   call void @__vita_cell_retain(ptr %value)
   call ptr @__vita_packed_push(ptr %to, i64 %index, ptr %value)
@@ -539,6 +642,7 @@ inspect:
   br i1 %include, label %retain, label %advance
 retain:
   %slot = getelementptr inbounds %vita.packed_entry, ptr %entry.ptr, i32 0, i32 2
+  call void @__vita_packed_materialize(ptr %slot)
   %cell = load ptr, ptr %slot
   call void @__vita_cell_retain(ptr %cell)
   call ptr @__vita_packed_push(ptr %to, i64 %at, ptr %cell)
@@ -745,21 +849,23 @@ ready:
   ret ptr %table
 }
 
-define internal void @__vita_repeat_write_cell(ptr %table, i64 %at, ptr %cell) {
+define internal void @__vita_repeat_write_scalar(ptr %table, i64 %at, i64 %bits) {
 entry:
   %mask = load i64, ptr %table
   %bit = shl i64 1, %at
   %before = and i64 %mask, %bit
   %present = icmp ne i64 %before, 0
+  %slot = call ptr @__vita_packed_table_slot(ptr %table, i64 %at)
   br i1 %present, label %replace, label %insert
 replace:
-  %slot = call ptr @__vita_packed_table_slot(ptr %table, i64 %at)
-  %previous = load ptr, ptr %slot
-  call void @__vita_cell_release(ptr %previous)
-  store ptr %cell, ptr %slot
-  ret void
+  call void @__vita_packed_release_slot(ptr %slot)
+  br label %write
 insert:
-  call ptr @__vita_packed_table_set(ptr %table, i64 %at, ptr %cell)
+  %marked = or i64 %mask, %bit
+  store i64 %marked, ptr %table
+  br label %write
+write:
+  call void @__vita_packed_write_scalar_slot(ptr %slot, i64 %bits)
   ret void
 }
 
@@ -857,6 +963,7 @@ lookup:
   %present = icmp ne ptr %from, null
   br i1 %present, label %retain, label %advance
 retain:
+  call void @__vita_packed_materialize(ptr %from)
   %cell = load ptr, ptr %from
   call void @__vita_cell_retain(ptr %cell)
   call ptr @__vita_repeat_insert(ptr %to, i64 %index, ptr %cell)
