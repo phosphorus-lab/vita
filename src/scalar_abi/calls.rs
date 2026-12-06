@@ -210,6 +210,24 @@ impl Argument {
     }
 }
 
+/// Numeric arrays contain typed element cells. A floating-point array cannot
+/// supply an integer cell (and vice versa), including through slices or rows.
+/// Leave records, enums, and same-family numeric arguments conservative.
+fn disjoint_numeric_array(argument: &Type, array: &Type) -> bool {
+    let Type::Cell(scalar) = argument else {
+        return false;
+    };
+    let Type::CellArray(first, _) = array else {
+        return false;
+    };
+    let mut element = first.as_ref();
+    while let Type::CellArray(inner, _) = element {
+        element = inner;
+    }
+    matches!(element, Type::Cell(item) if
+        scalar.integer() && item.floating() || scalar.floating() && item.integer())
+}
+
 fn prepare_arguments(
     arguments: &[Expression],
     scalar_parameters: &[bool],
@@ -217,7 +235,11 @@ fn prepare_arguments(
     if arguments.len() != scalar_parameters.len() {
         return None;
     }
-    let retains_managed_parameters = scalar_parameters.contains(&false);
+    let retained: Vec<_> = arguments
+        .iter()
+        .zip(scalar_parameters)
+        .filter_map(|(arg, &scalar)| (!scalar).then_some(&arg.ty))
+        .collect();
     arguments
         .iter()
         .zip(scalar_parameters)
@@ -234,12 +256,15 @@ fn prepare_arguments(
             if let Some(value) = fresh_scalar(argument) {
                 return Some(Argument { value, read: false });
             }
-            // A retained managed parameter may alias this cell and mutate it
-            // inside the callee. Only fresh arguments exclude that possibility.
-            (!retains_managed_parameters).then(|| Argument {
-                value: argument.clone(),
-                read: true,
-            })
+            // A retained argument that could reach this cell may mutate it in
+            // the callee, after an eager scalar read would have taken place.
+            retained
+                .iter()
+                .all(|ty| disjoint_numeric_array(&argument.ty, ty))
+                .then(|| Argument {
+                    value: argument.clone(),
+                    read: true,
+                })
         })
         .collect()
 }

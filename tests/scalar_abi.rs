@@ -545,3 +545,30 @@ fn mapped_fold_feeds_packed_elements_directly_to_scalar_closures() {
     assert_program(&original, "936\ntrue\n");
     assert_program(&optimized, "936\ntrue\n");
 }
+
+#[test]
+fn managed_numeric_rows_allow_disjoint_scalar_arguments_at_the_call_site() {
+    let original = checked(
+        r#"
+        fn pick(data: f64[][], offset: usize) -> f64 {
+            &data[0][0] += 1.0;
+            data[0][offset] + 0.0
+        }
+        $input: f64[1][2] = [[2.5, 9.0]];
+        $offset: usize = 0;
+        print(pick(input, offset) == 3.5);
+        print(input[0][0] == 3.5);
+    "#,
+    );
+    let (optimized, certificates) = scalar_abi::optimize(&original);
+    scalar_abi::verify(&original, &optimized, &certificates).unwrap();
+    let id = function_id(&original, "pick");
+    let variant = variant_id(&optimized, &original, id);
+    let ir = llvm::emit(&optimized);
+    assert!(
+        native_function(&ir, optimized.entry)
+            .contains(&format!("call i64 @__vita_function_{variant}("))
+    );
+    assert_program(&original, "true\ntrue\n");
+    assert_program(&optimized, "true\ntrue\n");
+}
