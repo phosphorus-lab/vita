@@ -289,7 +289,7 @@ fn writes(block: &Block, local: usize) -> bool {
     })
 }
 
-fn map_block(block: &mut Block, visit: &mut dyn FnMut(&mut Expression)) {
+pub(crate) fn map_block(block: &mut Block, visit: &mut dyn FnMut(&mut Expression)) {
     for statement in &mut block.statements {
         match statement {
             Statement::Initialize { value, .. }
@@ -403,6 +403,8 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
             map_expression(else_value, visit);
         }
         ExpressionKind::Parallel { args: values, .. }
+        | ExpressionKind::Time { args: values, .. }
+        | ExpressionKind::Sync { args: values }
         | ExpressionKind::Primitive { args: values, .. }
         | ExpressionKind::Storage { args: values, .. }
         | ExpressionKind::CellRecordNew(values)
@@ -456,7 +458,17 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
             map_expression(left, visit);
             map_expression(right, visit);
         }
-        _ => {}
+        ExpressionKind::Integer(_)
+        | ExpressionKind::Text(_)
+        | ExpressionKind::ReadInput { .. }
+        | ExpressionKind::Boolean(_)
+        | ExpressionKind::Unit
+        | ExpressionKind::Local(_)
+        | ExpressionKind::Move(_)
+        | ExpressionKind::SharedSlice(_)
+        | ExpressionKind::MutableSlice(_)
+        | ExpressionKind::IncrementProven(_)
+        | ExpressionKind::ThreadCount => {}
     }
     visit(expression);
 }

@@ -293,20 +293,20 @@ impl Binary {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     pub structs: Vec<StructDefinition>,
     pub functions: Vec<Function>,
     pub entry: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructDefinition {
     pub name: String,
     pub fields: Vec<(String, Scalar)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
     pub parameters: Vec<usize>,
@@ -354,7 +354,7 @@ impl Function {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
     pub name: String,
     pub ty: Type,
@@ -364,14 +364,14 @@ pub struct Local {
     pub drop: Option<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub statements: Vec<Statement>,
     pub locals: Vec<usize>,
     pub returns: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Statement {
     Initialize {
         local: usize,
@@ -468,7 +468,7 @@ pub enum Statement {
     ReleaseCell(usize),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReceiverCallee {
     Function(usize),
     /// Run argument mapping with the already evaluated receiver in a local.
@@ -485,7 +485,7 @@ pub enum ReceiverCallee {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CellReceiver {
     Place {
         local: usize,
@@ -494,13 +494,13 @@ pub enum CellReceiver {
     Value(Box<Expression>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CellProjection {
     Field(usize),
     Index(Box<Expression>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arm {
     /// `None` is the wildcard arm.
     pub variant: Option<usize>,
@@ -508,7 +508,7 @@ pub struct Arm {
     pub body: Block,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Expression {
     pub ty: Type,
     pub kind: ExpressionKind,
@@ -576,7 +576,7 @@ pub enum StorageOp {
     Same,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpressionKind {
     /// Run the named worker on independent scalar inputs and join all calls.
     Parallel {

@@ -1,0 +1,280 @@
+use super::Target;
+use crate::ir::{Block, Expression, ExpressionKind as Expr, Function, Local, Statement, Type};
+use crate::specialize::map_block;
+
+/// Preserve the managed entry for calls whose cell identity or shared-write
+/// access cannot be represented by the scalar ABI.
+pub(super) fn rewrite(
+    function: &mut Function,
+    targets: &[Option<Target>],
+    fresh_results: &[bool],
+) -> usize {
+    let mut rewritten = 0;
+    map_block(&mut function.body, &mut |expression| {
+        let (arguments, result, rebox, target) = match &expression.kind {
+            Expr::CellRead(cell) => {
+                if let Expr::CellNew(value) = &cell.kind
+                    && scalar_call_target(value).is_some_and(|variant| {
+                        targets
+                            .iter()
+                            .flatten()
+                            .any(|target| target.variant == variant)
+                    })
+                {
+                    // This raw call was already counted when its fresh result
+                    // was boxed. A direct read can consume the value as is.
+                    *expression = (**value).clone();
+                    return;
+                }
+                let Expr::Call {
+                    function,
+                    arguments,
+                } = &cell.kind
+                else {
+                    return;
+                };
+                let Some(target) = targets.get(*function).and_then(Option::as_ref) else {
+                    return;
+                };
+                // Preserved result edges are handled while visiting the call
+                // child. A managed fallback must still return its cell.
+                if !target.scalar_result {
+                    return;
+                }
+                (arguments, expression.ty.clone(), false, target)
+            }
+            Expr::Call {
+                function,
+                arguments,
+            } => {
+                let Some(target) = targets.get(*function).and_then(Option::as_ref) else {
+                    return;
+                };
+                if !target.scalar_result {
+                    (arguments, expression.ty.clone(), false, target)
+                } else if fresh_results.get(*function).copied() == Some(true)
+                    && let Type::Cell(scalar) = expression.ty
+                {
+                    (arguments, Type::Scalar(scalar), true, target)
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+
+        let Some(arguments) = prepare_arguments(arguments, &target.scalar_parameters) else {
+            return;
+        };
+        let value = value_call(
+            result,
+            expression.span,
+            target.variant,
+            arguments,
+            &mut function.locals,
+        );
+        if rebox {
+            expression.kind = Expr::CellNew(Box::new(value));
+        } else {
+            *expression = value;
+        }
+        rewritten += 1;
+    });
+    rewritten
+}
+
+fn scalar_call_target(value: &Expression) -> Option<usize> {
+    match &value.kind {
+        Expr::Call { function, .. } => Some(*function),
+        Expr::BlockValue { value, .. } => scalar_call_target(value),
+        _ => None,
+    }
+}
+
+fn ordinary_scalar_argument(argument: &Expression) -> bool {
+    if !matches!(argument.ty, Type::Cell(scalar) if !scalar.managed_bytes()) {
+        return false;
+    }
+    match &argument.kind {
+        Expr::CellNew(_) | Expr::CellAccess { shared: false, .. } => true,
+        Expr::ReleaseCells { value, .. } => ordinary_scalar_argument(value),
+        _ => false,
+    }
+}
+
+/// A fresh cell has no aliases that can change its scalar value while a later
+/// argument evaluates. Preserve any releases that took place after creating it.
+fn fresh_scalar(argument: &Expression) -> Option<Expression> {
+    match &argument.kind {
+        Expr::CellNew(value) => Some((**value).clone()),
+        Expr::CellAccess {
+            shared: false,
+            cell,
+        } => fresh_scalar(cell),
+        Expr::BlockValue { block, value } if !block.returns => {
+            let value = fresh_scalar(value)?;
+            Some(Expression {
+                ty: value.ty.clone(),
+                kind: Expr::BlockValue {
+                    block: block.clone(),
+                    value: Box::new(value),
+                },
+                span: argument.span,
+            })
+        }
+        Expr::IfValue {
+            condition,
+            then_block,
+            then_value,
+            else_block,
+            else_value,
+        } => {
+            let then_value = fresh_scalar(then_value)?;
+            let else_value = fresh_scalar(else_value)?;
+            Some(Expression {
+                ty: then_value.ty.clone(),
+                kind: Expr::IfValue {
+                    condition: condition.clone(),
+                    then_block: then_block.clone(),
+                    then_value: Box::new(then_value),
+                    else_block: else_block.clone(),
+                    else_value: Box::new(else_value),
+                },
+                span: argument.span,
+            })
+        }
+        Expr::ReleaseCells { value, locals } => {
+            let value = fresh_scalar(value)?;
+            Some(Expression {
+                ty: value.ty.clone(),
+                kind: Expr::ReleaseCells {
+                    value: Box::new(value),
+                    locals: locals.clone(),
+                },
+                span: argument.span,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn read_cell(value: Expression) -> Expression {
+    let Type::Cell(scalar) = value.ty else {
+        unreachable!("checked scalar cell argument");
+    };
+    Expression {
+        ty: Type::Scalar(scalar),
+        span: value.span,
+        kind: Expr::CellRead(Box::new(value)),
+    }
+}
+
+struct Argument {
+    value: Expression,
+    read: bool,
+}
+
+impl Argument {
+    fn into_value(self) -> Expression {
+        if self.read {
+            read_cell(self.value)
+        } else {
+            self.value
+        }
+    }
+}
+
+fn prepare_arguments(
+    arguments: &[Expression],
+    scalar_parameters: &[bool],
+) -> Option<Vec<Argument>> {
+    if arguments.len() != scalar_parameters.len() {
+        return None;
+    }
+    let retains_managed_parameters = scalar_parameters.contains(&false);
+    arguments
+        .iter()
+        .zip(scalar_parameters)
+        .map(|(argument, &scalar)| {
+            if !scalar {
+                return Some(Argument {
+                    value: argument.clone(),
+                    read: false,
+                });
+            }
+            if !ordinary_scalar_argument(argument) {
+                return None;
+            }
+            if let Some(value) = fresh_scalar(argument) {
+                return Some(Argument { value, read: false });
+            }
+            // A retained managed parameter may alias this cell and mutate it
+            // inside the callee. Only fresh arguments exclude that possibility.
+            (!retains_managed_parameters).then(|| Argument {
+                value: argument.clone(),
+                read: true,
+            })
+        })
+        .collect()
+}
+
+fn value_call(
+    ty: Type,
+    span: crate::diagnostic::Span,
+    clone: usize,
+    arguments: Vec<Argument>,
+    locals: &mut Vec<Local>,
+) -> Expression {
+    let may_read_too_early = arguments
+        .iter()
+        .take(arguments.len().saturating_sub(1))
+        .any(|argument| argument.read);
+    let call = |arguments| Expression {
+        ty: ty.clone(),
+        span,
+        kind: Expr::Call {
+            function: clone,
+            arguments,
+        },
+    };
+    if !may_read_too_early {
+        return call(arguments.into_iter().map(Argument::into_value).collect());
+    }
+
+    // The managed call evaluates all argument expressions before the callee
+    // reads any parameter. Holding the selected cells through later argument
+    // evaluation preserves both shared writes and copy-on-write detachment.
+    let mut block = Block {
+        statements: Vec::with_capacity(arguments.len()),
+        locals: Vec::with_capacity(arguments.len()),
+        returns: false,
+    };
+    let mut staged = Vec::with_capacity(arguments.len());
+    for Argument { value, read } in arguments {
+        let local = locals.len();
+        let slot = Expression {
+            ty: value.ty.clone(),
+            span: value.span,
+            kind: Expr::Local(local),
+        };
+        locals.push(Local {
+            name: "#scalar call argument".into(),
+            ty: value.ty.clone(),
+            mutable: false,
+            drop: None,
+        });
+        block.locals.push(local);
+        block
+            .statements
+            .push(Statement::Initialize { local, value });
+        staged.push(Argument { value: slot, read }.into_value());
+    }
+    Expression {
+        ty: ty.clone(),
+        span,
+        kind: Expr::BlockValue {
+            block,
+            value: Box::new(call(staged)),
+        },
+    }
+}

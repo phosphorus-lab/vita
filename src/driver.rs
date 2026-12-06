@@ -247,19 +247,25 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     )
     .map_err(|error| problem(format!("{source_path}:{error}")))?;
     let want_proofs = command == "proofs" || proofs && matches!(command, "build" | "emit-llvm");
-    let optimized = want_proofs.then(|| crate::scalar_locals::optimize(&program));
-    let native = optimized.as_ref().map_or(&program, |(program, _)| program);
+    let optimized = want_proofs
+        .then(|| crate::NativeLowering::promote_locals(crate::scalar_abi::optimize(&program)));
+    let native = optimized
+        .as_ref()
+        .map_or(&program, |lowered| &lowered.program);
     match command {
         "check" => {}
         "ir" => println!("{program:#?}"),
         "proofs" => {
-            let (_, scalar_certificates) = optimized.expect("proofs command runs optimization");
-            for certificate in &scalar_certificates {
+            let lowered = optimized.expect("proofs command runs optimization");
+            for certificate in &lowered.abi {
+                println!("{certificate}");
+            }
+            for certificate in &lowered.locals {
                 println!("{certificate}");
             }
             println!(
                 "{} scalar allocation-elision certificate(s)",
-                scalar_certificates.len()
+                lowered.locals.len() + lowered.abi.len()
             );
         }
         "run" => {

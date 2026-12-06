@@ -59,27 +59,33 @@ fn standalone_planet_replaces_the_dependency_object_in_a_hosted_executable() {
             "-o",
             "app-bin",
         ]);
-        vitac(&[mode, "-c", "--lib", "math/lib.vita", "-o", "math.o"]);
-        let mut linker = Command::new("clang");
-        linker.current_dir(&work.0).arg("math.o");
-        for object in fs::read_dir(work.0.join(cache)).unwrap() {
-            let object = object.unwrap().path();
-            if object.extension().is_some_and(|s| s == "o")
-                && !object
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("unit-math-")
-            {
-                linker.arg(object);
+        for managed_library in [false, true] {
+            let mut args = vec![mode, "-c", "--lib", "math/lib.vita", "-o", "math.o"];
+            if managed_library {
+                args.push("--no-proofs");
             }
-        }
-        success(linker.args(["-lm", "-o", "relinked"]).output().unwrap());
-        for exe in ["app-bin", "relinked"] {
-            assert_eq!(
-                success(Command::new(work.0.join(exe)).arg("ไทย").output().unwrap()),
-                expected
-            );
+            vitac(&args);
+            let mut linker = Command::new("clang");
+            linker.current_dir(&work.0).arg("math.o");
+            for object in fs::read_dir(work.0.join(cache)).unwrap() {
+                let object = object.unwrap().path();
+                if object.extension().is_some_and(|s| s == "o")
+                    && !object
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("unit-math-")
+                {
+                    linker.arg(object);
+                }
+            }
+            success(linker.args(["-lm", "-o", "relinked"]).output().unwrap());
+            for exe in ["app-bin", "relinked"] {
+                assert_eq!(
+                    success(Command::new(work.0.join(exe)).arg("ไทย").output().unwrap()),
+                    expected
+                );
+            }
         }
     }
 }

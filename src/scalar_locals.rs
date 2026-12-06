@@ -8,7 +8,8 @@ use crate::ir::{
     Block, CellProjection, CellReceiver, Expression, ExpressionKind, Function, Program, Statement,
     Type,
 };
-use std::fmt;
+use crate::scalar_abi::Target;
+use std::{cell::Cell, fmt};
 
 pub const RULE: &str = "scalar-locals/v2";
 
@@ -114,6 +115,85 @@ fn verified_function(program: &Program, certificate: &Certificate) -> Option<Fun
 }
 
 fn rewrite(function: &Function, locals: &[usize]) -> Result<Function, Rejected> {
+    rewrite_body(function, locals, &[], false).map(|(function, _)| function)
+}
+
+/// Reuse the nonescaping-local proof under an ABI that supplies ungranted
+/// values for each parameter and consumes the result by value.
+pub(crate) fn abi_candidate(function: &Function, variant: usize) -> Option<Target> {
+    if function.receiver
+        || !function.body.returns
+        || (0..function.parameters.len()).any(|ordinal| function.consumes_octet_parameter(ordinal))
+    {
+        return None;
+    }
+    let scalar_result = matches!(function.result, Type::Cell(scalar) if !scalar.managed_bytes());
+    let scalar_parameters: Vec<_> = function
+        .parameters
+        .iter()
+        .map(|&id| function.locals.get(id).is_some_and(eligible))
+        .collect();
+    (scalar_result || scalar_parameters.iter().any(|&scalar| scalar)).then_some(Target {
+        variant,
+        scalar_parameters,
+        scalar_result,
+    })
+}
+
+pub(crate) fn rewrite_abi(
+    function: &Function,
+    requested: &Target,
+    raw_calls: &[Option<Target>],
+) -> Option<(Function, bool, Target)> {
+    let allowed = abi_candidate(function, requested.variant)?;
+    if requested.scalar_parameters.len() != allowed.scalar_parameters.len()
+        || requested.scalar_result && !allowed.scalar_result
+        || requested
+            .scalar_parameters
+            .iter()
+            .zip(&allowed.scalar_parameters)
+            .any(|(&requested, &allowed)| requested && !allowed)
+    {
+        return None;
+    }
+    let mut target = requested.clone();
+    let mut locals: Vec<_> = function
+        .locals
+        .iter()
+        .enumerate()
+        .filter_map(|(id, local)| {
+            let by_value = function
+                .parameters
+                .iter()
+                .position(|&param| param == id)
+                .is_none_or(|ordinal| target.scalar_parameters[ordinal]);
+            (eligible(local) && by_value).then_some(id)
+        })
+        .collect();
+    while target.scalar_result || target.scalar_parameters.iter().any(|&scalar| scalar) {
+        match rewrite_body(function, &locals, raw_calls, target.scalar_result) {
+            Ok((function, fresh)) => return Some((function, fresh, target)),
+            Err(Rejected::Local(local)) => {
+                let index = locals.binary_search(&local).ok()?;
+                locals.remove(index);
+                if let Some(ordinal) = function.parameters.iter().position(|&param| param == local)
+                {
+                    target.scalar_parameters[ordinal] = false;
+                }
+            }
+            Err(Rejected::Borrowed) if target.scalar_result => target.scalar_result = false,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn rewrite_body(
+    function: &Function,
+    locals: &[usize],
+    raw_calls: &[Option<Target>],
+    raw_result: bool,
+) -> Result<(Function, bool), Rejected> {
     let mut result = function.clone();
     let mut promoted = vec![false; result.locals.len()];
     for &local in locals {
@@ -123,8 +203,19 @@ fn rewrite(function: &Function, locals: &[usize]) -> Result<Function, Rejected> 
         result.locals[local].ty = Type::Scalar(scalar);
         promoted[local] = true;
     }
-    Rewriter { promoted }.block(&mut result.body)?;
-    Ok(result)
+    let fresh_result = Cell::new(true);
+    Rewriter {
+        promoted,
+        raw_calls,
+        raw_result,
+        fresh_result: &fresh_result,
+    }
+    .block(&mut result.body)?;
+    if raw_result && let Type::Cell(scalar) = result.result {
+        result.result = Type::Scalar(scalar);
+    }
+    let fresh = raw_result && fresh_result.get();
+    Ok((result, fresh))
 }
 
 enum Rejected {
@@ -132,11 +223,14 @@ enum Rejected {
     Borrowed,
 }
 
-struct Rewriter {
+struct Rewriter<'a> {
     promoted: Vec<bool>,
+    raw_calls: &'a [Option<Target>],
+    raw_result: bool,
+    fresh_result: &'a Cell<bool>,
 }
 
-impl Rewriter {
+impl Rewriter<'_> {
     fn is_promoted(&self, local: usize) -> bool {
         self.promoted[local]
     }
@@ -216,6 +310,11 @@ impl Rewriter {
                     self.expression(index)?;
                     self.expression(value)?;
                 }
+                Statement::Return(value) if self.raw_result && value.ty != Type::Unit => {
+                    self.fresh_result
+                        .set(self.fresh_result.get() && fresh_cell(value));
+                    self.value_cell(value)?;
+                }
                 Statement::Evaluate(value)
                 | Statement::Print { value, .. }
                 | Statement::Return(value) => self.expression(value)?,
@@ -281,6 +380,19 @@ impl Rewriter {
         };
         match &mut expression.kind {
             ExpressionKind::Local(local) if self.is_promoted(*local) => {}
+            ExpressionKind::Call {
+                function,
+                arguments,
+            } => {
+                let target = self
+                    .raw_calls
+                    .get(*function)
+                    .and_then(Option::as_ref)
+                    .filter(|target| target.scalar_result)
+                    .ok_or(Rejected::Borrowed)?;
+                self.call_arguments(arguments, target)?;
+                *function = target.variant;
+            }
             ExpressionKind::CellNew(value) => {
                 self.expression(value)?;
                 *expression = (**value).clone();
@@ -314,7 +426,7 @@ impl Rewriter {
             }
             ExpressionKind::BlockValue { block, value } => {
                 self.block(block)?;
-                self.value_cell(value)?;
+                self.branch_cell(block, value, scalar)?;
             }
             ExpressionKind::IfValue {
                 condition,
@@ -325,14 +437,50 @@ impl Rewriter {
             } => {
                 self.expression(condition)?;
                 self.block(then_block)?;
-                self.value_cell(then_value)?;
+                self.branch_cell(then_block, then_value, scalar)?;
                 self.block(else_block)?;
-                self.value_cell(else_value)?;
+                self.branch_cell(else_block, else_value, scalar)?;
             }
             _ => return Err(Rejected::Borrowed),
         }
         expression.ty = Type::Scalar(scalar);
         Ok(())
+    }
+
+    fn call_arguments(
+        &self,
+        arguments: &mut [Expression],
+        target: &Target,
+    ) -> Result<(), Rejected> {
+        if arguments.len() != target.scalar_parameters.len() {
+            return Err(Rejected::Borrowed);
+        }
+        for (argument, &scalar) in arguments.iter_mut().zip(&target.scalar_parameters) {
+            if scalar {
+                // A convertible cell is fresh or belongs entirely to this
+                // promoted frame. Neither later argument code nor a retained
+                // managed argument can alias it through external storage.
+                self.value_cell(argument)?;
+            } else {
+                self.expression(argument)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn branch_cell(
+        &self,
+        block: &Block,
+        value: &mut Expression,
+        scalar: crate::ir::Scalar,
+    ) -> Result<(), Rejected> {
+        if self.raw_result && block.returns {
+            value.ty = Type::Scalar(scalar);
+            value.kind = ExpressionKind::Unit;
+            Ok(())
+        } else {
+            self.value_cell(value)
+        }
     }
 
     fn expression(&self, expression: &mut Expression) -> Result<(), Rejected> {
@@ -384,6 +532,27 @@ impl Rewriter {
             | Field { base: value, .. } => {
                 self.expression(value)?;
             }
+            Call {
+                function,
+                arguments,
+            } => {
+                if let Some(target) = self
+                    .raw_calls
+                    .get(*function)
+                    .and_then(Option::as_ref)
+                    .filter(|target| !target.scalar_result)
+                {
+                    let mut values = arguments.clone();
+                    if self.call_arguments(&mut values, target).is_ok() {
+                        *arguments = values;
+                        *function = target.variant;
+                        return Ok(());
+                    }
+                }
+                for value in arguments {
+                    self.expression(value)?;
+                }
+            }
             CellArrayNew(values)
             | CellRecordNew(values)
             | Array(values)
@@ -393,10 +562,7 @@ impl Rewriter {
             | Sync { args: values }
             | Primitive { args: values, .. }
             | Storage { args: values, .. }
-            | Variant { values, .. }
-            | Call {
-                arguments: values, ..
-            } => {
+            | Variant { values, .. } => {
                 for value in values {
                     self.expression(value)?;
                 }
@@ -469,5 +635,28 @@ impl Rewriter {
             }
         }
         Ok(())
+    }
+}
+
+fn fresh_cell(value: &Expression) -> bool {
+    match &value.kind {
+        ExpressionKind::CellNew(_) => true,
+        ExpressionKind::CellAccess {
+            cell,
+            shared: false,
+        }
+        | ExpressionKind::ReleaseCells { value: cell, .. } => fresh_cell(cell),
+        ExpressionKind::BlockValue { block, value } => block.returns || fresh_cell(value),
+        ExpressionKind::IfValue {
+            then_block,
+            then_value,
+            else_block,
+            else_value,
+            ..
+        } => {
+            (then_block.returns || fresh_cell(then_value))
+                && (else_block.returns || fresh_cell(else_value))
+        }
+        _ => false,
     }
 }

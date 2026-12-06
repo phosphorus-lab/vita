@@ -1,5 +1,5 @@
 //! Build hosted Venus targets from per-planet native translation units.
-use crate::{incremental, llvm, redesign_prepare, scalar_locals};
+use crate::{NativeLowering, incremental, llvm, redesign_prepare};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -56,14 +56,37 @@ impl Options<'_> {
             }
         }
         let generate = || {
-            let (program, provenance) = prepared.lower().map_err(diagnostic)?;
-            let optimized;
-            let program = if self.proofs && !self.library {
-                optimized = scalar_locals::optimize(&program).0;
-                &optimized
-            } else {
-                &program
-            };
+            let (program, mut provenance) = prepared.lower().map_err(diagnostic)?;
+            let lowered = self.proofs.then(|| {
+                // A standalone library can be linked to dependencies built with
+                // --no-proofs. Keep those external calls on their published ABI.
+                let mut numbers = BTreeMap::new();
+                let units: Vec<_> = provenance
+                    .owners
+                    .iter()
+                    .map(|owner| {
+                        let next = numbers.len();
+                        *numbers.entry(owner).or_insert(next)
+                    })
+                    .collect();
+                NativeLowering::promote_locals(crate::scalar_abi::optimize_in_units(
+                    &program,
+                    |source| !self.library || units[source] == units[program.entry],
+                    &units,
+                ))
+            });
+            if let Some(lowered) = &lowered {
+                for proof in &lowered.abi {
+                    debug_assert_eq!(proof.variant, provenance.owners.len());
+                    let owner = provenance.owners[proof.source].clone();
+                    let key = format!("{}|scalar-abi/v1", provenance.function_keys[proof.source]);
+                    provenance.owners.push(owner);
+                    provenance.function_keys.push(key);
+                }
+            }
+            let program = lowered
+                .as_ref()
+                .map_or(&program, |lowered| &lowered.program);
             let owners = &provenance.owners;
             let keys = &provenance.function_keys;
             Ok(if self.library {

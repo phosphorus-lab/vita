@@ -12,6 +12,7 @@ pub mod prove;
 mod quad;
 pub mod redesign;
 mod redesign_prepare;
+pub mod scalar_abi;
 pub mod scalar_locals;
 pub mod specialize;
 mod stack_budget;
@@ -23,6 +24,25 @@ pub use editor::{
     analyze_redesign_buffer,
 };
 pub use ir::Program;
+
+/// Both native build paths use the same verified calling conventions and local
+/// promotion. Function indices in the input remain valid in the output.
+pub(crate) struct NativeLowering {
+    program: Program,
+    abi: Vec<scalar_abi::Certificate>,
+    locals: Vec<scalar_locals::Certificate>,
+}
+
+impl NativeLowering {
+    fn promote_locals((lowered, abi): (Program, Vec<scalar_abi::Certificate>)) -> Self {
+        let (program, locals) = scalar_locals::optimize(&lowered);
+        Self {
+            program,
+            abi,
+            locals,
+        }
+    }
+}
 
 /// Check a redesign program and resolve imports relative to its source file.
 pub fn compile_redesign_file(path: &std::path::Path) -> Result<Program, Diagnostic> {
