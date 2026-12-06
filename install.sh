@@ -31,13 +31,19 @@ main() (
         done
     }
     fetch() {
-        curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location "$1" -o "$2"
+        curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location "$1" -o "$2" || {
+            status=$?
+            if [ "$status" -eq 23 ]; then
+                printf 'Could not write %s. Check available space, quota, and write permissions.\n' "$2" >&2
+            fi
+            return "$status"
+        }
     }
 
     require curl
-    work=$(mktemp -d "${TMPDIR:-/tmp}/vita-install.XXXXXXXX")
-    staged=
-    trap 'rm -rf -- "$work"; if [ -n "$staged" ]; then rm -f -- "$staged"; fi' EXIT
+    mkdir -p "$prefix/bin"
+    work=$(mktemp -d "$prefix/bin/.vita-install.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
     trap 'exit 1' HUP INT TERM
 
     if [ -n "$release" ]; then
@@ -64,15 +70,13 @@ main() (
         printf 'Downloading Vita (%s)\n' "$ref"
         fetch "https://codeload.github.com/phosphorus-lab/vita/tar.gz/$ref" "$work/source.tar.gz"
         tar -xzf "$work/source.tar.gz" -C "$work" --strip-components=1
-        (cd "$work" && cargo build --locked --offline --release --bin vitac --target-dir target)
+        mkdir "$work/tmp"
+        (cd "$work" && TMPDIR="$work/tmp" cargo build --locked --offline --release --bin vitac --target-dir target)
         binary="$work/target/release/vitac"
     fi
-    mkdir -p "$prefix/bin"
-    staged=$(mktemp "$prefix/bin/.vitac.XXXXXXXX")
-    install -m 755 "$binary" "$staged"
-    "$staged" --version
-    mv -fT -- "$staged" "$prefix/bin/vitac"
-    staged=
+    chmod 755 "$binary"
+    "$binary" --version
+    mv -fT -- "$binary" "$prefix/bin/vitac"
     printf 'Installed %s/bin/vitac\n' "$prefix"
     case ":${PATH:-}:" in
         *:"$prefix/bin":*) ;;

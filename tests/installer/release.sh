@@ -25,8 +25,9 @@ MOCK
 chmod +x "$scratch/mocks/curl"
 export ASSETS="$scratch/assets" PATH="$scratch/mocks:$PATH" VITA_INSTALL_ROOT="$scratch/prefix with spaces"
 unset VITA_REF VITA_STDLIB
+# Installation must also work when the system temporary directory cannot accept files.
 for release in latest v1.2.3; do
-    VITA_RELEASE=$release sh "$source_root/install.sh"
+    TMPDIR="$scratch/unavailable" VITA_RELEASE=$release sh "$source_root/install.sh"
 done
 installed="$VITA_INSTALL_ROOT/bin/vitac"
 cmp "$installed" "$asset"
