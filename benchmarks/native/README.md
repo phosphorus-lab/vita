@@ -76,3 +76,5 @@ The tree phase runner measures construction, a checksum traversal and release in
 python3 benchmarks/native/phases.py --case tree --size 19 --cpu 12 \
     --baseline-vitac /path/to/baseline/vitac --vitac /path/to/candidate/vitac
 ```
+
+[Tree construction, traversal and release measurements](../results/0.0.1-b78d5e1-20261206/README.md)

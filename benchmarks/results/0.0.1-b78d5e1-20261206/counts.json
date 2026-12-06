@@ -1,0 +1,64 @@
+{
+  "base": {
+    "clock_windows": {
+      "before": {
+        "mallocs": 14,
+        "requested_bytes": 438,
+        "nonnull_frees": 13
+      },
+      "build": {
+        "mallocs": 5242883,
+        "requested_bytes": 343932936,
+        "nonnull_frees": 1048582
+      },
+      "read": {
+        "mallocs": 7,
+        "requested_bytes": 264,
+        "nonnull_frees": 5
+      },
+      "release": {
+        "mallocs": 6,
+        "requested_bytes": 232,
+        "nonnull_frees": 4194306
+      },
+      "after": {
+        "mallocs": 6,
+        "requested_bytes": 232,
+        "nonnull_frees": 10
+      }
+    },
+    "plain": "malloc_calls=5242891 requested_bytes=343933142 nonnull_frees=5242891",
+    "checksum": "549755289600"
+  },
+  "final": {
+    "clock_windows": {
+      "before": {
+        "mallocs": 14,
+        "requested_bytes": 438,
+        "nonnull_frees": 13
+      },
+      "build": {
+        "mallocs": 4194308,
+        "requested_bytes": 352321536,
+        "nonnull_frees": 1048582
+      },
+      "read": {
+        "mallocs": 7,
+        "requested_bytes": 264,
+        "nonnull_frees": 5
+      },
+      "release": {
+        "mallocs": 6,
+        "requested_bytes": 232,
+        "nonnull_frees": 3145731
+      },
+      "after": {
+        "mallocs": 6,
+        "requested_bytes": 232,
+        "nonnull_frees": 10
+      }
+    },
+    "plain": "malloc_calls=4194316 requested_bytes=352321742 nonnull_frees=4194316",
+    "checksum": "549755289600"
+  }
+}
