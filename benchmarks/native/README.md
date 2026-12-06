@@ -49,3 +49,5 @@ The default repeated measurements use smaller numeric inputs to keep a full suit
 [Eleven-workload abstraction costs, allocations and peak memory](../results/0.0.1-31f6daa-20261206/README.md)
 
 [Array layout, closure and formatting comparison, including matrix phase timings](../results/0.0.1-2e3ac01-20261206/README.md)
+
+[Native array and scalar loop benchmarks, including scan hardware counters](../results/0.0.1-966a173-20261206/README.md)
