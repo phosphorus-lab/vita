@@ -209,7 +209,9 @@ entry:
 define internal i64 @__vita_array_length(ptr %map) {
 entry:
   %header = call i64 @__vita_map_header(ptr %map)
-  %inline = icmp slt i64 %header, 0
+  %tagged = icmp slt i64 %header, 0
+  %enabled = load i1, ptr @.vita.inline_enum_headers
+  %inline = and i1 %enabled, %tagged
   %enum.length = and i64 %header, 3
   %length = select i1 %inline, i64 %enum.length, i64 %header
   ret i64 %length
@@ -218,7 +220,9 @@ entry:
 define internal i64 @__vita_enum_get_tag(ptr %map) {
 entry:
   %header = call i64 @__vita_map_header(ptr %map)
-  %inline = icmp slt i64 %header, 0
+  %tagged = icmp slt i64 %header, 0
+  %enabled = load i1, ptr @.vita.inline_enum_headers
+  %inline = and i1 %enabled, %tagged
   br i1 %inline, label %read.header, label %read.slot
 read.header:
   %encoded = and i64 %header, 9223372036854775807
@@ -248,16 +252,23 @@ define internal i64 @__vita_node_length(ptr %node) {
 entry:
   %slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 1
   %header = load i64, ptr %slot
-  %length = and i64 %header, 9223372036854775807
+  %enabled = load i1, ptr @.vita.inline_record_fields
+  %mask = select i1 %enabled, i64 9223372036854775807, i64 -1
+  %length = and i64 %header, %mask
   ret i64 %length
 }
 
 define internal i1 @__vita_node_has_inline_fields(ptr %node) {
 entry:
+  %enabled = load i1, ptr @.vita.inline_record_fields
+  br i1 %enabled, label %inspect, label %disabled
+inspect:
   %slot = getelementptr inbounds %vita.node, ptr %node, i32 0, i32 1
   %header = load i64, ptr %slot
   %inline = icmp slt i64 %header, 0
   ret i1 %inline
+disabled:
+  ret i1 false
 }
 
 define internal ptr @__vita_chunk_at(ptr %node, i64 %index) {
@@ -365,7 +376,9 @@ define internal i1 @__vita_inline_field(ptr %field) {
 entry:
   %bits = ptrtoint ptr %field to i64
   %tagged = trunc i64 %bits to i1
-  ret i1 %tagged
+  %enabled = load i1, ptr @.vita.inline_record_fields
+  %inline = and i1 %enabled, %tagged
+  ret i1 %inline
 }
 
 define internal i64 @__vita_inline_field_data(ptr %field) {
@@ -409,7 +422,21 @@ read.cell:
   ret i128 %data
 }
 
+; A checked array index can never name a slot of a compact record. Keep
+; the generic entry point for callers that walk aggregates without a type.
+define internal ptr @__vita_index_at(ptr %map, i64 %index) alwaysinline {
+entry:
+  %slot = call ptr @__vita_array_slot(ptr %map, i64 %index, i1 false)
+  ret ptr %slot
+}
+
 define internal ptr @__vita_array_at(ptr %map, i64 %index) {
+entry:
+  %slot = call ptr @__vita_array_slot(ptr %map, i64 %index, i1 true)
+  ret ptr %slot
+}
+
+define internal ptr @__vita_array_slot(ptr %map, i64 %index, i1 %may.be.record) alwaysinline {
 entry:
   %leaf = call { ptr, i64 } @__vita_array_find_leaf(ptr %map, i64 %index)
   %node = extractvalue { ptr, i64 } %leaf, 0
@@ -422,6 +449,8 @@ materialize:
   ret ptr %ref
 dense:
   %slot = call ptr @__vita_chunk_at(ptr %node, i64 %at)
+  br i1 %may.be.record, label %inspect, label %return.slot
+inspect:
   %inline = call i1 @__vita_node_has_inline_fields(ptr %node)
   br i1 %inline, label %materialize.field, label %return.slot
 materialize.field:
@@ -542,11 +571,15 @@ read.extent:
   ret i64 %extent
 }
 
-define internal i32 @__vita_array_read_i32(ptr %map, i64 %index) {
+; Keep the stride-four traversal visible to the caller so adjacent indexed
+; reads can share branch and address calculations in numeric loops.
+define internal i32 @__vita_array_read_i32(ptr %map, i64 %index) alwaysinline {
 entry:
-  %value = call i64 @__vita_array_read_i64(ptr %map, i64 %index)
-  %narrow = trunc i64 %value to i32
-  ret i32 %narrow
+  %leaf = call { ptr, i64 } @__vita_array_find_leaf(ptr %map, i64 %index)
+  %node = extractvalue { ptr, i64 } %leaf, 0
+  %at = extractvalue { ptr, i64 } %leaf, 1
+  %value = call i32 @__vita_leaf_read_i32(ptr %node, i64 %at)
+  ret i32 %value
 }
 
 define internal i64 @__vita_array_read_i64(ptr %map, i64 %index) {
@@ -573,9 +606,16 @@ from.packed:
 
 define internal i32 @__vita_leaf_read_i32(ptr %node, i64 %at) {
 entry:
-  %value = call i64 @__vita_leaf_read_i64(ptr %node, i64 %at)
-  %narrow = trunc i64 %value to i32
-  ret i32 %narrow
+  %backing = call ptr @__vita_node_right(ptr %node)
+  %packed = icmp ne ptr %backing, null
+  br i1 %packed, label %from.packed, label %from.dense
+from.packed:
+  %packed.value = call i32 @__vita_packed_read_i32(ptr %node, ptr %backing, i64 %at)
+  ret i32 %packed.value
+from.dense:
+  %slot = call ptr @__vita_chunk_at(ptr %node, i64 %at)
+  %dense.value = call i32 @__vita_read_i32_slot(ptr %slot)
+  ret i32 %dense.value
 }
 
 define internal i64 @__vita_leaf_read_i64(ptr %node, i64 %at) {
@@ -811,12 +851,19 @@ test:
   br i1 %finished, label %done, label %element
 element:
   %from.index = add i64 %start, %index
-  %raw.slot = call ptr @__vita_chunk_at(ptr %node, i64 %from.index)
-  %from.slot = call ptr @__vita_materialize_slot(ptr %raw.slot)
+  %from.slot = call ptr @__vita_chunk_at(ptr %node, i64 %from.index)
+  %inline = call i1 @__vita_node_has_inline_fields(ptr %node)
+  br i1 %inline, label %materialize, label %read
+materialize:
+  call ptr @__vita_materialize_slot(ptr %from.slot)
+  br label %read
+read:
   %entry.value = load { ptr, i1 }, ptr %from.slot
   %child = extractvalue { ptr, i1 } %entry.value, 0
+  %inline.enum = load i1, ptr @.vita.inline_enum_headers
   %empty = icmp eq ptr %child, null
-  br i1 %empty, label %store, label %retain
+  %skip = and i1 %inline.enum, %empty
+  br i1 %skip, label %store, label %retain
 retain:
   call void @__vita_cell_retain(ptr %child)
   br label %store
@@ -975,8 +1022,13 @@ packed.override:
   ret ptr %override
 dense:
   %slot = call ptr @__vita_chunk_at(ptr %node, i64 %index)
-  %materialized.slot = call ptr @__vita_materialize_slot(ptr %slot)
-  ret ptr %materialized.slot
+  %inline = call i1 @__vita_node_has_inline_fields(ptr %node)
+  br i1 %inline, label %materialize, label %return.slot
+materialize:
+  call ptr @__vita_materialize_slot(ptr %slot)
+  br label %return.slot
+return.slot:
+  ret ptr %slot
 branch:
   %length = call i64 @__vita_node_length(ptr %left)
   %in.left = icmp ult i64 %index, %length

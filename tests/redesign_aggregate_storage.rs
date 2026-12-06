@@ -461,3 +461,49 @@ fn abandoned_record_constructor_releases_wide_scalar_fallback() {
     assert!(ir.contains("phi ptr [ null,"));
     assert_program(&program, "41\n41\n-9\n");
 }
+
+#[test]
+fn only_emitted_aggregate_representations_enable_runtime_checks() {
+    let array_only = compile(
+        r#"
+        fn pick(items: usize[], index: usize) -> usize { items[index] + 0 }
+        $items = [2usize, 9usize];
+        pick(items, 1)
+        "#,
+    );
+    let ir = llvm::emit(&array_only);
+    for feature in [
+        "compact_aggregates",
+        "inline_enum_headers",
+        "inline_record_fields",
+    ] {
+        assert!(ir.contains(&format!("@.vita.{feature} = private constant i1 false")));
+    }
+    assert_program(&array_only, "9\n");
+
+    let mixed = compile(
+        r#"
+        struct Record { count: i64, items: usize[2] }
+        enum Value { Empty, Present(Record) }
+        fn pick(items: usize[], index: usize) -> usize { items[index] + 0 }
+        $record: Record = .{ count = 7, items = [2usize, 9usize] };
+        $wrapped = Value::Present(record);
+        $held = wrapped => { Value::Present(value) => value, _ => record };
+        $alias = held.count;
+        &alias += 3;
+        print(held.count);
+        pick(held.items, 1)
+        "#,
+    );
+    let ir = llvm::emit(&mixed);
+    for feature in [
+        "compact_aggregates",
+        "inline_enum_headers",
+        "inline_record_fields",
+    ] {
+        assert!(ir.contains(&format!("@.vita.{feature} = private constant i1 true")));
+    }
+    assert!(ir.contains("call ptr @__vita_index_at"));
+    assert!(ir.contains("call ptr @__vita_project_owned_field"));
+    assert_program(&mixed, "10\n9\n");
+}

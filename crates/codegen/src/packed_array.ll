@@ -352,6 +352,49 @@ original:
   ret i64 %packed
 }
 
+define internal i32 @__vita_read_i32_slot(ptr %slot) {
+entry:
+  %cell = load ptr, ptr %slot
+  %data = getelementptr inbounds %vita.cell, ptr %cell, i32 0, i32 1
+  %value = load i32, ptr %data, align 8
+  ret i32 %value
+}
+
+; Typed stride-four reads never decode or branch on the backing width.
+; Most leaves have no materialized cells or detached writes. Check for
+; their absence before entering either sparse lookup.
+define internal i32 @__vita_packed_read_i32(ptr %node, ptr %backing, i64 %index) {
+entry:
+  %override.slot = call ptr @__vita_packed_override_slot(ptr %node)
+  %overrides = load ptr, ptr %override.slot
+  %offset = call i64 @__vita_packed_offset(ptr %node, i64 %index)
+  %no.override = icmp eq ptr %overrides, null
+  br i1 %no.override, label %look.cache, label %lookup.override
+lookup.override:
+  %override = call ptr @__vita_packed_find(ptr %overrides, i64 %offset)
+  %missing.override = icmp eq ptr %override, null
+  br i1 %missing.override, label %look.cache, label %read
+look.cache:
+  %cache.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 2
+  %cache = load ptr, ptr %cache.slot
+  %no.cache = icmp eq ptr %cache, null
+  br i1 %no.cache, label %original, label %lookup.cache
+lookup.cache:
+  %cached = call ptr @__vita_packed_find(ptr %cache, i64 %offset)
+  %missing.cache = icmp eq ptr %cached, null
+  br i1 %missing.cache, label %original, label %read
+read:
+  %slot = phi ptr [ %override, %lookup.override ], [ %cached, %lookup.cache ]
+  %stored = call i32 @__vita_read_i32_slot(ptr %slot)
+  ret i32 %stored
+original:
+  %data.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 1
+  %data = load ptr, ptr %data.slot
+  %element = getelementptr inbounds i32, ptr %data, i64 %offset
+  %packed = load i32, ptr %element, align 4
+  ret i32 %packed
+}
+
 define internal void @__vita_packed_release_entries(ptr %list) {
 entry:
   %table = call ptr @__vita_packed_table(ptr %list)

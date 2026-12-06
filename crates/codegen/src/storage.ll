@@ -25,8 +25,13 @@ read.rank:
 copy:
   %rank = phi i64 [ 0, %entry ], [ %trailing.rank, %read.rank ]
   %result = call ptr @__vita_array_slice(ptr %source, i64 0, i64 %length, i64 %rank)
+  %inline.enums = load i1, ptr @.vita.inline_enum_headers
+  br i1 %inline.enums, label %copy.header, label %done
+copy.header:
   %header = call i64 @__vita_map_header(ptr %source)
   call void @__vita_map_set_header(ptr %result, i64 %header)
+  br label %done
+done:
   ret ptr %result
 }
 
@@ -69,12 +74,15 @@ make.empty:
   br label %remember
 make.branch:
   %map = call ptr @__vita_array_new(i64 %length)
+  %inline.enums = load i1, ptr @.vita.inline_enum_headers
+  br i1 %inline.enums, label %copy.header, label %remember
+copy.header:
   %header = call i64 @__vita_map_header(ptr %source)
   call void @__vita_map_set_header(ptr %map, i64 %header)
   br label %remember
 remember:
-  %copy = phi ptr [ %cell, %make.cell ], [ %empty.map, %make.empty ], [ %map, %make.branch ]
-  %needs.fill = phi i1 [ false, %make.cell ], [ false, %make.empty ], [ true, %make.branch ]
+  %copy = phi ptr [ %cell, %make.cell ], [ %empty.map, %make.empty ], [ %map, %make.branch ], [ %map, %copy.header ]
+  %needs.fill = phi i1 [ false, %make.cell ], [ false, %make.empty ], [ true, %make.branch ], [ true, %copy.header ]
   %new = call ptr @__vita_map_alloc(i64 32)
   %copy.slot = getelementptr inbounds %vita.clone.memo, ptr %new, i32 0, i32 1
   %link.slot = getelementptr inbounds %vita.clone.memo, ptr %new, i32 0, i32 2
@@ -123,7 +131,9 @@ element:
   %item = load { ptr, i1 }, ptr %from
   %child = extractvalue { ptr, i1 } %item, 0
   %nested = extractvalue { ptr, i1 } %item, 1
-  %inline.tag = icmp eq ptr %child, null
+  %inline.enums = load i1, ptr @.vita.inline_enum_headers
+  %empty = icmp eq ptr %child, null
+  %inline.tag = and i1 %inline.enums, %empty
   br i1 %inline.tag, label %store.element, label %clone.child
 clone.child:
   %child.copy = call ptr @__vita_clone_once(ptr %child, i1 %nested, ptr %memo, ptr %pending)

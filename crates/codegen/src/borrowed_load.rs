@@ -74,7 +74,7 @@ impl<'a> Location<'a> {
             }
             Self::Index(base, index) => {
                 let (owner, at) = Self::index(emitter, base, index);
-                emitter.array_cell(&owner, &at)
+                emitter.indexed_cell(&owner, &at)
             }
         }
     }

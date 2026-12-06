@@ -451,12 +451,13 @@ fn emit_module(
         output.push_str(bootstrap::memory());
     }
     if globals.cell_arrays {
-        writeln!(
-            output,
-            "@.vita.compact_aggregates = private constant i1 {}",
-            globals.compact_aggregates
-        )
-        .unwrap();
+        for (name, emitted) in [
+            ("compact_aggregates", globals.emits_compact_maps),
+            ("inline_enum_headers", globals.emits_inline_enum_headers),
+            ("inline_record_fields", globals.emits_inline_record_fields),
+        ] {
+            writeln!(output, "@.vita.{name} = private constant i1 {emitted}").unwrap();
+        }
         writeln!(
             output,
             "@.vita.packed_tables = private constant i1 {}",
@@ -834,6 +835,11 @@ struct Globals {
     auto_parallel: bool,
     native_proofs: bool,
     compact_aggregates: bool,
+    // Compact managed representations stay inside this module. The runtime
+    // only needs to recognize the representations that lowering emitted.
+    emits_compact_maps: bool,
+    emits_inline_enum_headers: bool,
+    emits_inline_record_fields: bool,
     count_workers: Vec<String>,
     parallel_journals: bool,
     threads: bool,
@@ -1502,7 +1508,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     }
 
     fn check_array_index(&mut self, pointer: &str, index: &str, span: Span) {
-        let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
+        let length = self.value(format!("call i64 @__vita_map_header(ptr {pointer})"));
         let valid = self.value(format!("icmp ult i64 {index}, {length}"));
         self.guard(&valid, FailureKind::Bounds, span);
     }
@@ -1510,7 +1516,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     fn checked_array_at(&mut self, pointer: &str, index: &str, span: Span) -> String {
         self.check_array_index(pointer, index, span);
         self.value(format!(
-            "call ptr @__vita_array_at(ptr {pointer}, i64 {index})"
+            "call ptr @__vita_index_at(ptr {pointer}, i64 {index})"
         ))
     }
 
@@ -1684,6 +1690,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         Some(())
     }
 
+    fn new_compact_map(&mut self, length: usize) -> String {
+        self.globals.emits_compact_maps = true;
+        self.value(format!("call ptr @__vita_aggregate_new(i64 {length})"))
+    }
+
+    fn mark_inline_record_fields(&mut self, map: &str) {
+        self.globals.emits_inline_record_fields = true;
+        self.line(format!("call void @__vita_mark_inline_fields(ptr {map})"));
+    }
+
     fn materialize_record(&mut self, local: usize) {
         let fields = self.deferred_records[&local].clone();
         let pending = self.value(format!("load i1, ptr %record.pending.{local}"));
@@ -1691,10 +1707,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let done = self.fresh_label();
         self.conditional(&pending, &materialize, &done);
         self.label(&materialize);
-        let map = self.value(format!(
-            "call ptr @__vita_aggregate_new(i64 {})",
-            fields.len()
-        ));
+        let map = self.new_compact_map(fields.len());
         let mut has_inline_fields = false;
         for (field, scalar) in fields.into_iter().enumerate() {
             let address = self.deferred_field_address(local, field);
@@ -1714,7 +1727,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             self.line(format!("store {{ ptr, i1 }} {entry}, ptr {slot}"));
         }
         if has_inline_fields {
-            self.line(format!("call void @__vita_mark_inline_fields(ptr {map})"));
+            self.mark_inline_record_fields(&map);
         }
         self.store_cell(local, &map);
         self.line(format!("store i1 false, ptr %record.pending.{local}"));
@@ -1952,6 +1965,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         self.value(format!("load ptr, ptr {slot}"))
     }
 
+    fn indexed_cell(&mut self, pointer: &str, index: &str) -> String {
+        let slot = self.value(format!(
+            "call ptr @__vita_index_at(ptr {pointer}, i64 {index})"
+        ));
+        self.value(format!("load ptr, ptr {slot}"))
+    }
+
     fn replace_shared_map(&mut self, old: &str, new: &str, layout: &Type, span: Span) {
         if layout.contains_recursive_map() {
             self.globals.map_cycle_check = true;
@@ -2144,6 +2164,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         span: Span,
     ) -> Option<()> {
         let path: Vec<_> = path.into_iter().collect();
+        let field = match path.last() {
+            Some(PathProjection::Field(field)) => Some(*field),
+            _ => None,
+        };
         let borrow = self.globals.native_proofs
             && shared
             && borrowed_load::stable_operand(value)
@@ -2166,7 +2190,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let index = projected.offsets.last().expect("checked nonempty path");
         let scalar = value.ty.scalar().unwrap();
         let left = compound.map(|_| {
-            if let Some(width) = self.packed_read_width(scalar) {
+            if let Some(field) = field
+                && self.globals.compact_aggregates
+                && !scalar.managed_bytes()
+            {
+                self.read_heap_scalar(parent, field, scalar.bits())
+            } else if let Some(width) = self.packed_read_width(scalar) {
                 self.value(format!(
                     "call i{width} @__vita_array_read_i{width}(ptr {parent}, i64 {index})"
                 ))
@@ -3264,10 +3293,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             let join = self.fresh_label();
             self.conditional(&empty, &allocate, &join);
             self.label(&allocate);
-            let fresh = self.value(format!(
-                "call ptr @__vita_aggregate_new(i64 {})",
-                elements.len()
-            ));
+            let fresh = self.new_compact_map(elements.len());
             self.branch(&join);
             self.label(&join);
             self.value(format!(
@@ -3279,10 +3305,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         {
             self.empty_array(element)
         } else if compact {
-            self.value(format!(
-                "call ptr @__vita_aggregate_new(i64 {})",
-                elements.len()
-            ))
+            self.new_compact_map(elements.len())
         } else {
             self.value(format!(
                 "call ptr @__vita_array_new(i64 {})",
@@ -3303,9 +3326,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             self.line(format!("store {{ ptr, i1 }} {entry}, ptr {slot}"));
         }
         if has_inline_fields {
-            self.line(format!("call void @__vita_mark_inline_fields(ptr {array})"));
+            self.mark_inline_record_fields(&array);
         }
         if let Some(header) = enum_header {
+            self.globals.emits_inline_enum_headers = true;
             self.line(format!(
                 "call void @__vita_map_set_header(ptr {array}, i64 {header})"
             ));
@@ -3474,14 +3498,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     if self.globals.native_proofs {
                         let handle = self.value(format!("load {{ptr,i1}}, ptr %slot.{slot}"));
                         let map = self.cell_pointer(&handle);
-                        return Some(
-                            self.value(format!("call i64 @__vita_array_length(ptr {map})")),
-                        );
+                        return Some(self.value(format!("call i64 @__vita_map_header(ptr {map})")));
                     }
                 }
                 let value = self.expression(array)?;
                 let pointer = self.cell_pointer(&value);
-                let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
+                let length = self.value(format!("call i64 @__vita_map_header(ptr {pointer})"));
                 self.release_reference(&pointer, &array.ty);
                 length
             }
@@ -3493,7 +3515,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let slot = if matches!(array.kind, ExpressionKind::Local(slot) if self.index_is_guarded(slot, index))
                 {
                     self.value(format!(
-                        "call ptr @__vita_array_at(ptr {pointer}, i64 {index_value})"
+                        "call ptr @__vita_index_at(ptr {pointer}, i64 {index_value})"
                     ))
                 } else {
                     self.checked_array_at(&pointer, &index_value, index.span)
@@ -3509,7 +3531,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.track_reference(&pointer, &array.ty);
                 let start = self.expression(start)?;
                 let end = self.expression(end)?;
-                let length = self.value(format!("call i64 @__vita_array_length(ptr {pointer})"));
+                let length = self.value(format!("call i64 @__vita_map_header(ptr {pointer})"));
                 let valid_start = self.value(format!("icmp ule i64 {start}, {end}"));
                 let valid_end = self.value(format!("icmp ule i64 {end}, {length}"));
                 let valid = self.value(format!("and i1 {valid_start}, {valid_end}"));
