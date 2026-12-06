@@ -84,11 +84,11 @@ pub fn verify(program: &Program, certificate: &Certificate) -> bool {
 pub fn optimize(program: &Program) -> (Program, Vec<Certificate>) {
     let mut result = program.clone();
     let mut certificates = Vec::new();
-    for index in 0..program.functions.len() {
+    for (index, output) in result.functions.iter_mut().enumerate() {
         if let Some(certificate) = propose_for(program, index)
             && let Some(function) = verified_function(program, &certificate)
         {
-            result.functions[index] = function;
+            *output = function;
             certificates.push(certificate);
         }
     }
