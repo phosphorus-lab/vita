@@ -1,0 +1,24 @@
+#stdlib::process;
+
+fn main() {
+    $mode = process::arg(1);
+    $length = usize::parse(process::arg(2)).unwrap();
+    $values = [2; length];
+    $old = values[0];
+    $i: usize = 0;
+    ? mode == "shared" {
+        * i < length {
+            &values[i] += 3;
+            i += 1;
+        }
+    }! {
+        * i < length {
+            values[i] += 3;
+            i += 1;
+        }
+    }
+    print(values[0]);
+    print(values[length / 2]);
+    print(values[length - 1]);
+    print(old);
+}

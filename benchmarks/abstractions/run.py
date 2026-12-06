@@ -39,6 +39,8 @@ CASES = {
     "replace": (HERE / "text.vita", ["replace", "100000"]),
     "slice": (HERE / "text.vita", ["slice", "500000"]),
     "write": (HERE / "write.vita", ["500000"]),
+    "compound": (HERE / "compound.vita", ["ordinary", "500000"]),
+    "compound-shared": (HERE / "compound.vita", ["shared", "500000"]),
     "write-sparse": (HERE / "write-sparse.vita", ["500000"]),
     "parallel": (HERE / "parallel.vita", ["300"]),
     "map-fold": (HERE / "iter.vita", ["500000"]),
