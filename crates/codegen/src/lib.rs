@@ -512,6 +512,7 @@ fn may_replace_map(expression: &Expression) -> bool {
             index: right,
         }
         | CheckedBinary { left, right, .. }
+        | BinaryProven { left, right, .. }
         | Compare { left, right, .. }
         | Logical { left, right, .. } => may_replace_map(left) || may_replace_map(right),
         CellArraySlice { array, start, end } => {
@@ -2816,6 +2817,24 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             ExpressionKind::Not(value) => {
                 let value = self.expression(value)?;
                 self.value(format!("xor i1 {value}, true"))
+            }
+            ExpressionKind::BinaryProven {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left)?;
+                let right = self.expression(right)?;
+                let scalar = expression.ty.scalar().unwrap();
+                let instruction = match operation {
+                    Binary::Add => "add",
+                    Binary::Subtract => "sub",
+                    Binary::Multiply => "mul",
+                    _ => unreachable!("verified integer arithmetic"),
+                };
+                let flag = if scalar.signed() { "nsw" } else { "nuw" };
+                let bits = scalar.bits();
+                self.value(format!("{instruction} {flag} i{bits} {left}, {right}"))
             }
             ExpressionKind::CheckedBinary {
                 operation,

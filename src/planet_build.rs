@@ -69,11 +69,12 @@ impl Options<'_> {
                         *numbers.entry(owner).or_insert(next)
                     })
                     .collect();
-                NativeLowering::promote_locals(crate::scalar_abi::optimize_in_units(
+                let lowered = crate::scalar_abi::optimize_in_units(
                     &program,
                     |source| !self.library || units[source] == units[program.entry],
                     &units,
-                ))
+                );
+                NativeLowering::optimize(lowered, units, self.library)
             });
             if let Some(lowered) = &lowered {
                 for proof in &lowered.abi {

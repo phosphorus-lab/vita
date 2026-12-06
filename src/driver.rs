@@ -247,8 +247,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     )
     .map_err(|error| problem(format!("{source_path}:{error}")))?;
     let want_proofs = command == "proofs" || proofs && matches!(command, "build" | "emit-llvm");
-    let optimized = want_proofs
-        .then(|| crate::NativeLowering::promote_locals(crate::scalar_abi::optimize(&program)));
+    let optimized = want_proofs.then(|| {
+        crate::NativeLowering::optimize(crate::scalar_abi::optimize(&program), Vec::new(), false)
+    });
     let native = optimized
         .as_ref()
         .map_or(&program, |lowered| &lowered.program);
@@ -267,6 +268,10 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 "{} scalar allocation-elision certificate(s)",
                 lowered.locals.len() + lowered.abi.len()
             );
+            for certificate in &lowered.ranges {
+                println!("{certificate}");
+            }
+            println!("{} integer range certificate(s)", lowered.ranges.len());
         }
         "run" => {
             let mut input = std::io::stdin().lock();

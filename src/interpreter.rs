@@ -1221,6 +1221,11 @@ impl Interpreter<'_, '_> {
                 operation,
                 left,
                 right,
+            }
+            | ExpressionKind::BinaryProven {
+                operation,
+                left,
+                right,
             } => {
                 let left = self.expression(left, locals)?;
                 let right = self.expression(right, locals)?;

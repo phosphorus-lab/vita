@@ -191,6 +191,7 @@ impl Analysis<'_, '_, '_> {
             }
             E::Not(a) | E::CheckedNegate(a) => self.expression(a),
             E::CheckedBinary { left, right, .. }
+            | E::BinaryProven { left, right, .. }
             | E::Compare { left, right, .. }
             | E::Logical { left, right, .. } => {
                 self.expression(left)?;

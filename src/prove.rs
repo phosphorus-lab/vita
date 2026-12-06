@@ -253,6 +253,7 @@ fn children(expression: &Expression) -> Vec<&Expression> {
         ExpressionKind::IndexChecked { slice, index }
         | ExpressionKind::IndexProven { slice, index } => vec![slice, index],
         ExpressionKind::CheckedBinary { left, right, .. }
+        | ExpressionKind::BinaryProven { left, right, .. }
         | ExpressionKind::Compare { left, right, .. }
         | ExpressionKind::Logical { left, right, .. } => vec![left, right],
         _ => Vec::new(),
@@ -485,6 +486,7 @@ fn rewrite_expression(expression: &mut Expression, certificates: &[Certificate],
             rewrite_expression(index, certificates, site);
         }
         ExpressionKind::CheckedBinary { left, right, .. }
+        | ExpressionKind::BinaryProven { left, right, .. }
         | ExpressionKind::Compare { left, right, .. }
         | ExpressionKind::Logical { left, right, .. } => {
             rewrite_expression(left, certificates, site);

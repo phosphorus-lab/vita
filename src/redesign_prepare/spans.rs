@@ -192,6 +192,7 @@ fn remap_expression(expression: &mut Expression, remap: &impl Fn(&mut Span)) {
             remap_expression(index, remap);
         }
         ExpressionKind::CheckedBinary { left, right, .. }
+        | ExpressionKind::BinaryProven { left, right, .. }
         | ExpressionKind::Compare { left, right, .. }
         | ExpressionKind::Logical { left, right, .. } => {
             remap_expression(left, remap);

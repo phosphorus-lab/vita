@@ -10,6 +10,7 @@ mod planet_build;
 pub mod profile;
 pub mod prove;
 mod quad;
+pub mod range;
 pub mod redesign;
 mod redesign_prepare;
 pub mod scalar_abi;
@@ -31,15 +32,27 @@ pub(crate) struct NativeLowering {
     program: Program,
     abi: Vec<scalar_abi::Certificate>,
     locals: Vec<scalar_locals::Certificate>,
+    ranges: Vec<range::Certificate>,
 }
 
 impl NativeLowering {
-    fn promote_locals((lowered, abi): (Program, Vec<scalar_abi::Certificate>)) -> Self {
+    fn optimize(
+        (lowered, abi): (Program, Vec<scalar_abi::Certificate>),
+        mut units: Vec<usize>,
+        library: bool,
+    ) -> Self {
+        if !units.is_empty() {
+            for proof in &abi {
+                units.push(units[proof.source]);
+            }
+        }
         let (program, locals) = scalar_locals::optimize(&lowered);
+        let (program, ranges) = range::optimize(&program, &units, library);
         Self {
             program,
             abi,
             locals,
+            ranges,
         }
     }
 }

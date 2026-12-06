@@ -701,6 +701,12 @@ pub enum ExpressionKind {
         left: Box<Expression>,
         right: Box<Expression>,
     },
+    /// Integer arithmetic whose overflow check was discharged by verified ranges.
+    BinaryProven {
+        operation: Binary,
+        left: Box<Expression>,
+        right: Box<Expression>,
+    },
     Compare {
         operation: Binary,
         left: Box<Expression>,

@@ -412,6 +412,7 @@ impl Audit {
                 index: right,
             }
             | CheckedBinary { left, right, .. }
+            | BinaryProven { left, right, .. }
             | Compare { left, right, .. }
             | Logical { left, right, .. } => {
                 self.expression(left);

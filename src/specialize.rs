@@ -359,7 +359,7 @@ pub(crate) fn map_block(block: &mut Block, visit: &mut dyn FnMut(&mut Expression
     }
 }
 
-fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expression)) {
+pub(crate) fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expression)) {
     match &mut expression.kind {
         ExpressionKind::CellMethodCall {
             callee,
@@ -453,6 +453,7 @@ fn map_expression(expression: &mut Expression, visit: &mut dyn FnMut(&mut Expres
             map_expression(index, visit);
         }
         ExpressionKind::CheckedBinary { left, right, .. }
+        | ExpressionKind::BinaryProven { left, right, .. }
         | ExpressionKind::Compare { left, right, .. }
         | ExpressionKind::Logical { left, right, .. } => {
             map_expression(left, visit);

@@ -16,7 +16,11 @@ cargo build --offline -p vita-cli
 ./target/debug/vita-readings
 ```
 
-Both runs print `20`, `25`, and `65` on separate lines. The example passes an array to a function, adjusts one reading, and matches a `Result<i32[], str>`. The caller still sees the original value at that index. Use `vitac ir` to inspect Checked IR, `vitac emit-llvm` for LLVM IR, and `vitac proofs` to see verified scalar allocation elision.
+Both runs print `20`, `25`, and `65` on separate lines. The example passes an array to a function, adjusts one reading, and matches a `Result<i32[], str>`. The caller still sees the original value at that index. Use `vitac ir` to inspect Checked IR, `vitac emit-llvm` for LLVM IR, and `vitac proofs` to see verified scalar allocation and integer range optimizations.
+
+### Checked integer optimizations
+
+Native builds can elide overflow checks on integer addition, subtraction and multiplication when argument ranges and earlier conditions prove the operation safe. The proof uses return ranges from direct calls within the same native unit, including recursive calls. Run `vitac proofs <file>` to inspect `integer-range/v1` certificates. Use `--no-proofs` with `build` or `emit-llvm` to compare the checked baseline.
 
 ### Experimental automatic parallelization
 
