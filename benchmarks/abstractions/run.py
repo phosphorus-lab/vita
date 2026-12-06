@@ -32,9 +32,14 @@ CASES = {
     "packed-row": (HERE / "row.vita", ["500000"]),
     "repeat-small": (HERE / "repeat.vita", ["10"]),
     "repeat-large": (HERE / "repeat.vita", ["1000000"]),
+    "read-literal": (HERE / "packed-read.vita", ["literal", "100000"]),
+    "read-repeat": (HERE / "packed-read.vita", ["repeat", "100000"]),
+    "read-sparse": (HERE / "packed-read.vita", ["sparse", "100000"]),
+    "format": (HERE / "text-format.vita", ["500000"]),
     "replace": (HERE / "text.vita", ["replace", "100000"]),
     "slice": (HERE / "text.vita", ["slice", "500000"]),
     "write": (HERE / "write.vita", ["500000"]),
+    "write-sparse": (HERE / "write-sparse.vita", ["500000"]),
     "parallel": (HERE / "parallel.vita", ["300"]),
     "map-fold": (HERE / "iter.vita", ["500000"]),
 }
@@ -56,7 +61,23 @@ def build(compiler, planets, source, exe, parallel):
     return counter
 
 
-def measure(work, case, tools, runs):
+def hardware_counts(command, counters, expected):
+    output = subprocess.check_output(
+        ["perf", "stat", "--no-big-num", "-x,", "-o", counters,
+         "-e", "instructions:u,cycles:u", "--", *command], text=True)
+    if output.strip() != expected:
+        raise RuntimeError(f"checksum mismatch during perf run: {command}")
+    counts = {}
+    for line in counters.read_text().splitlines():
+        if line and not line.startswith("#"):
+            value, _, event, *_ = line.split(",")
+            counts[event.removesuffix(":u")] = int(value)
+    if counts.keys() != {"instructions", "cycles"}:
+        raise RuntimeError(f"missing hardware counter: {counts}")
+    return counts
+
+
+def measure(work, case, tools, runs, perf):
     path, args = CASES[case]
     source = work / "main.vita"
     data = path.read_text()
@@ -94,11 +115,15 @@ def measure(work, case, tools, runs):
                                 peak_rss_kib=rss, wall_ms=[])
     for i in range(runs):
         for version in (list(tools) if i % 2 == 0 else reversed(tools)):
+            command = [work / version, *args]
             start = perf_counter_ns()
-            output = subprocess.check_output([work / version, *args], text=True)
+            output = subprocess.check_output(command, text=True)
             results[version]["wall_ms"].append(round((perf_counter_ns() - start) / 1e6, 3))
             if output.strip() != expected:
                 raise RuntimeError(f"{case} {version}: unstable checksum")
+            if perf:
+                for event, count in hardware_counts(command, work / "perf.csv", expected).items():
+                    results[version].setdefault(event, []).append(count)
     return dict(args=args, checksum=expected, results=results)
 
 
@@ -109,6 +134,7 @@ def main():
         parser.add_argument("--" + version + "-stdlib", required=True, type=Path)
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--parallel-cpus", help="comma-separated CPU IDs used only for the parallel case")
+    parser.add_argument("--perf", action="store_true", help="also measure user-mode instructions and cycles")
     parser.add_argument("--runs", type=int, default=8)
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--output", type=Path, required=True)
@@ -129,7 +155,7 @@ def main():
             else:
                 cpus = {args.cpu} if args.cpu is not None else available
             os.sched_setaffinity(0, cpus)
-            item = measure(Path(tmp), case, tools, args.runs)
+            item = measure(Path(tmp), case, tools, args.runs, args.perf)
             item["cpus"] = sorted(cpus)
             report["cases"][case] = item
             medians = [statistics.median(d["wall_ms"]) for d in item["results"].values()]

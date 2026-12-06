@@ -1,0 +1,12 @@
+#stdlib::process;
+fn main() {
+    $length = usize::parse(process::arg(1)).unwrap();
+    $values = [2; length];
+    $index: usize = 0;
+    $end = length / 32;
+    * index < end {
+        values[index * 32] = 4;
+        index += 1;
+    }
+    print(values[0] + values[1] * 10 + values[(end - 1) * 32] * 100);
+}

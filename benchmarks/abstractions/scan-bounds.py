@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from time import perf_counter_ns
 
-from run import NATIVE
+from run import NATIVE, hardware_counts
 
 
 def main():
@@ -58,17 +58,10 @@ def main():
                 start = perf_counter_ns()
                 out = subprocess.check_output(command, text=True)
                 result[name]["wall_ms"].append(round((perf_counter_ns() - start) / 1e6, 3))
-                counters = directory / "counters.csv"
-                observed = subprocess.check_output(
-                    ["perf", "stat", "--no-big-num", "-x,", "-o", counters,
-                     "-e", "instructions:u,cycles:u", "--", *command], text=True)
-                if out != checksum or observed != checksum:
+                if out != checksum:
                     raise ValueError(f"checksum mismatch for {name}")
-                for line in counters.read_text().splitlines():
-                    if not line or line.startswith("#"):
-                        continue
-                    value, _, event, *_ = line.split(",")
-                    result[name][event.removesuffix(":u")].append(int(value))
+                for event, count in hardware_counts(command, directory / "counters.csv", checksum.strip()).items():
+                    result[name][event].append(count)
     args.output.write_text(json.dumps(dict(cpu=args.cpu, rounds=args.rounds,
                                           checksum=checksum.strip(), cases=result), indent=2) + "\n")
 
