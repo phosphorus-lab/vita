@@ -35,7 +35,7 @@ jobs:
 
       - name: Build and exercise the release compiler
         run: |
-          cargo build --release --bin vitac --locked --offline
+          cargo build --release -p vitac --locked --offline
           mkdir dist
           install -m 755 target/release/vitac "dist/$ASSET"
           (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")

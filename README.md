@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/phosphorus-lab/vita/master/install.
 From the repository root, build `vitac` and try [the readings example](examples/readings.vita). By default the executable takes the source filename without its extension in the working directory. Use `-o` to choose the output path, `-c` for an object file or `-S` for native assembly. Options can precede or follow the source.
 
 ```sh
-cargo build --offline -p vita-cli
+cargo build --offline -p vitac
 ./target/debug/vitac check examples/readings.vita
 ./target/debug/vitac run examples/readings.vita
 ./target/debug/vitac examples/readings.vita -o target/debug/vita-readings
@@ -387,7 +387,7 @@ The synchronization constructors `atomic(initial)`, `mutex(initial)` and `channe
 
 ### Shipping prebuilt standard library objects
 
-From the Vita root, run `venus build` then `cargo build --offline`. The root [Venus manifest](venus.toml) selects the library planets and sets `[build] target_dir = "target/venus"`. Venus writes each native object and its compilation receipt under `target/venus/debug/` and publishes the list of completed libraries in `target/venus/debug/objects.list`. Use `venus build --release` for optimized library objects. On a fresh checkout, first build a bootstrap `vitac` with `cargo build --offline -p vita-cli`. If Venus is in a sibling checkout, use `../venus/venus` for the Venus command.
+From the Vita root, run `venus build` then `cargo build --offline`. The root [Venus manifest](venus.toml) selects the library planets and sets `[build] target_dir = "target/venus"`. Venus writes each native object and its compilation receipt under `target/venus/debug/` and publishes the list of completed libraries in `target/venus/debug/objects.list`. Use `venus build --release` for optimized library objects. On a fresh checkout, first build a bootstrap `vitac` with `cargo build --offline -p vitac`. If Venus is in a sibling checkout, use `../venus/venus` for the Venus command.
 
 Cargo bundles the listed x86-64 GNU/Linux objects as data in `vitac`. When building a Vita executable, the compiler checks the program and compares each standard planet's generated LLVM IR with its receipt. A matching object goes directly to the native linker. A changed module or generic specialization gets compiled normally. If both library profiles were packaged, the compiler prefers the requested optimization level. Otherwise the precompiled library retains its own build profile. The compiler can also bootstrap and compile from source when no objects have been published.
 

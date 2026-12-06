@@ -61,7 +61,7 @@ A class-bound generic resolves its concrete implementation during type checking.
 Build the compiler and run the benchmark from the repository root. The harness uses Python 3, Clang and a GNU-compatible linker on x86-64 Linux.
 
 ```sh
-cargo build --offline -p vita-cli
+cargo build --offline -p vitac
 python3 benchmarks/packed-array-sharing.py --optimization O0 O2
 ```
 

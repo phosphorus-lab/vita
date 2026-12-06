@@ -12,14 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vita-cli"
-version = "0.0.1"
-dependencies = [
- "vita",
- "vita-parser",
-]
-
-[[package]]
 name = "vita-codegen"
 version = "0.0.1"
 dependencies = [
@@ -34,3 +26,11 @@ version = "0.0.1"
 [[package]]
 name = "vita-parser"
 version = "0.0.1"
+
+[[package]]
+name = "vitac"
+version = "0.0.1"
+dependencies = [
+ "vita",
+ "vita-parser",
+]
