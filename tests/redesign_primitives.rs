@@ -138,6 +138,10 @@ fn typed_format_preserves_extreme_values_and_owned_text() {
     let ir = vita::llvm::emit(&program);
     assert!(ir.contains("call i64 @__vita_format_integer64"));
     assert!(ir.contains("call i64 @__vita_rt_primitives_render_integer"));
+    assert!(
+        ir.lines()
+            .any(|line| line.contains("add i128") && line.ends_with(", 119"))
+    );
     assert!(!ir.contains("call i128 @__vita_rt_primitives_format"));
     redesign_support::assert_program(
         &program,

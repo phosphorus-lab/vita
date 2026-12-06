@@ -572,15 +572,21 @@ impl Emitter<'_, '_> {
             Integer(Scalar, &'a str),
         }
 
-        // Accumulate the same upper bound as the generic formatter. With fewer
-        // than 2^64 parts of fewer than 2^63 bytes, the sum fits in i128.
+        // The decimal renderer writes at most the digits of the largest
+        // magnitude plus a sign for signed inputs. With fewer than 2^64 parts
+        // of fewer than 2^63 bytes, the sum fits in i128.
         let mut fixed_capacity = 0u128;
         let mut capacity = "0".to_owned();
         let mut parts = Vec::with_capacity(args.len());
         for (arg, value) in args.iter().zip(values) {
             let scalar = arg.ty.scalar().unwrap();
             if scalar != Scalar::Str {
-                fixed_capacity += 64;
+                let magnitude = if scalar.signed() {
+                    1u128 << (scalar.bits() - 1)
+                } else {
+                    u128::MAX >> (128 - scalar.bits())
+                };
+                fixed_capacity += u128::from(magnitude.ilog10() + 1) + u128::from(scalar.signed());
                 parts.push(Part::Integer(scalar, value));
                 continue;
             }
