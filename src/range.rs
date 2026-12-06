@@ -1,7 +1,8 @@
 //! Replayable integer range proofs on native Checked IR.
 mod analysis;
+pub mod guarded;
 
-use crate::ir::{ExpressionKind, Program};
+use crate::ir::{ExpressionKind, Function, Program};
 use crate::specialize::map_block;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -71,26 +72,30 @@ fn replay(
     }
     let mut candidate = program.clone();
     for (function, body) in candidate.functions.iter_mut().enumerate() {
-        let mut site = 0;
-        map_block(&mut body.body, &mut |expression| {
-            if selected.contains(&Certificate { function, site }) {
-                let kind = std::mem::replace(&mut expression.kind, ExpressionKind::Unit);
-                let ExpressionKind::CheckedBinary {
-                    operation,
-                    left,
-                    right,
-                } = kind
-                else {
-                    unreachable!("a range certificate only selects checked arithmetic");
-                };
-                expression.kind = ExpressionKind::BinaryProven {
-                    operation,
-                    left,
-                    right,
-                };
-            }
-            site += 1;
-        });
+        rewrite_function(body, function, &selected);
     }
     Some(candidate)
+}
+
+fn rewrite_function(body: &mut Function, function: usize, selected: &BTreeSet<Certificate>) {
+    let mut site = 0;
+    map_block(&mut body.body, &mut |expression| {
+        if selected.contains(&Certificate { function, site }) {
+            let kind = std::mem::replace(&mut expression.kind, ExpressionKind::Unit);
+            let ExpressionKind::CheckedBinary {
+                operation,
+                left,
+                right,
+            } = kind
+            else {
+                unreachable!("a range certificate only selects checked arithmetic");
+            };
+            expression.kind = ExpressionKind::BinaryProven {
+                operation,
+                left,
+                right,
+            };
+        }
+        site += 1;
+    });
 }

@@ -84,6 +84,15 @@ impl Options<'_> {
                     provenance.owners.push(owner);
                     provenance.function_keys.push(key);
                 }
+                for proof in &lowered.guarded_ranges {
+                    for (source, derived, role) in proof.generated_functions() {
+                        debug_assert_eq!(derived, provenance.owners.len());
+                        let owner = provenance.owners[source].clone();
+                        let key = format!("{}|{role}", provenance.function_keys[source]);
+                        provenance.owners.push(owner);
+                        provenance.function_keys.push(key);
+                    }
+                }
             }
             let program = lowered
                 .as_ref()

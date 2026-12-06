@@ -5,7 +5,7 @@
 //! and can return a value directly to a scalar consumer, or provide the value
 //! for a fresh cell when every original return is known to allocate one.
 mod calls;
-mod components;
+pub(crate) mod components;
 
 use crate::ir::{ExpressionKind, Function, Program};
 use std::fmt;
@@ -231,7 +231,7 @@ fn replay(
     Ok((optimized, certificates))
 }
 
-fn call_graph(functions: &mut [Function], offset: usize) -> Vec<Vec<usize>> {
+pub(crate) fn call_graph(functions: &mut [Function], offset: usize) -> Vec<Vec<usize>> {
     let end = offset + functions.len();
     functions
         .iter_mut()

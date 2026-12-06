@@ -272,6 +272,13 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 println!("{certificate}");
             }
             println!("{} integer range certificate(s)", lowered.ranges.len());
+            for certificate in &lowered.guarded_ranges {
+                println!("{certificate}");
+            }
+            println!(
+                "{} guarded range certificate(s)",
+                lowered.guarded_ranges.len()
+            );
         }
         "run" => {
             let mut input = std::io::stdin().lock();

@@ -20,7 +20,7 @@ Both runs print `20`, `25`, and `65` on separate lines. The example passes an ar
 
 ### Checked integer optimizations
 
-Native builds can elide overflow checks on integer addition, subtraction and multiplication when argument ranges and earlier conditions prove the operation safe. The proof uses return ranges from direct calls within the same native unit, including recursive calls. Run `vitac proofs <file>` to inspect `integer-range/v1` certificates. Use `--no-proofs` with `build` or `emit-llvm` to compare the checked baseline.
+Native builds can elide overflow checks on integer addition, subtraction and multiplication when argument ranges and earlier conditions prove the operation safe. The proof uses return ranges from direct calls within the same native unit, including recursive calls. For eligible recursive calls, Vita can also generate a guarded by-value variant. It checks the argument ranges at entry and uses the ordinary checked function outside those ranges. Run `vitac proofs <file>` to inspect `integer-range/v1` and `guarded-range/v1` certificates. Use `--no-proofs` with `build` or `emit-llvm` to compare the checked baseline.
 
 ### Experimental automatic parallelization
 

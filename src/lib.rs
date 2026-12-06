@@ -33,6 +33,7 @@ pub(crate) struct NativeLowering {
     abi: Vec<scalar_abi::Certificate>,
     locals: Vec<scalar_locals::Certificate>,
     ranges: Vec<range::Certificate>,
+    guarded_ranges: Vec<range::guarded::Certificate>,
 }
 
 impl NativeLowering {
@@ -48,11 +49,13 @@ impl NativeLowering {
         }
         let (program, locals) = scalar_locals::optimize(&lowered);
         let (program, ranges) = range::optimize(&program, &units, library);
+        let (program, guarded_ranges) = range::guarded::optimize(&program, &units);
         Self {
             program,
             abi,
             locals,
             ranges,
+            guarded_ranges,
         }
     }
 }

@@ -9,19 +9,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 // A bounded cache allows a recursive call with a decreasing interval to have a
 // tighter summary. A repeated active context uses the full result type bound.
 // Budget exhaustion schedules a conservative entry instead of skipping a call.
-const CONTEXTS_PER_FUNCTION: usize = 128;
+pub(super) const CONTEXTS_PER_FUNCTION: usize = 128;
 const CALL_DEPTH: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Interval {
-    low: i128,
-    high: i128,
+pub(super) struct Interval {
+    pub(super) low: i128,
+    pub(super) high: i128,
 }
 
 type Numeric = Option<Interval>;
 
 impl Interval {
-    fn for_type(ty: &Type) -> Numeric {
+    pub(super) fn for_type(ty: &Type) -> Numeric {
         let scalar = ty.scalar()?;
         if !scalar.integer() || (scalar.bits() == 128 && !scalar.signed()) {
             return None;
@@ -44,7 +44,7 @@ impl Interval {
         }
     }
 
-    fn intersect(self, other: Self) -> Numeric {
+    pub(super) fn intersect(self, other: Self) -> Numeric {
         let low = self.low.max(other.low);
         let high = self.high.min(other.high);
         (low <= high).then_some(Self { low, high })
@@ -111,7 +111,7 @@ impl Frame<'_> {
     }
 }
 
-type Context = Vec<Numeric>;
+pub(super) type Context = Vec<Numeric>;
 
 #[derive(Clone, Copy)]
 enum Summary {
@@ -122,7 +122,7 @@ enum Summary {
 struct Analysis<'a> {
     program: &'a Program,
     units: &'a [usize],
-    sites: BTreeMap<usize, Certificate>,
+    sites: &'a BTreeMap<usize, Certificate>,
     checks: BTreeMap<Certificate, bool>,
     contexts: Vec<BTreeMap<Context, Summary>>,
     pending: VecDeque<usize>,
@@ -130,32 +130,61 @@ struct Analysis<'a> {
     depth: usize,
 }
 
-pub(super) fn prove(program: &Program, units: &[usize], library: bool) -> BTreeSet<Certificate> {
-    assert!(units.is_empty() || units.len() == program.functions.len());
-    let mut program = program.clone();
-    let mut sites = BTreeMap::new();
-    for (function, body) in program.functions.iter_mut().enumerate() {
-        let mut site = 0;
-        map_block(&mut body.body, &mut |expression| {
-            if matches!(expression.kind, Expr::CheckedBinary { .. }) {
-                sites.insert(
-                    std::ptr::from_ref(expression).addr(),
-                    Certificate { function, site },
-                );
-            }
-            site += 1;
-        });
+pub(super) struct Prepared {
+    program: Program,
+    sites: BTreeMap<usize, Certificate>,
+}
+
+impl Prepared {
+    pub(super) fn new(program: &Program) -> Self {
+        let mut program = program.clone();
+        let mut sites = BTreeMap::new();
+        for (function, body) in program.functions.iter_mut().enumerate() {
+            let mut site = 0;
+            map_block(&mut body.body, &mut |expression| {
+                if matches!(expression.kind, Expr::CheckedBinary { .. }) {
+                    sites.insert(
+                        std::ptr::from_ref(expression).addr(),
+                        Certificate { function, site },
+                    );
+                }
+                site += 1;
+            });
+        }
+        Self { program, sites }
     }
-    let mut analysis = Analysis {
-        program: &program,
-        units,
-        sites,
-        checks: BTreeMap::new(),
-        contexts: vec![BTreeMap::new(); program.functions.len()],
-        pending: VecDeque::new(),
-        scheduled: BTreeSet::new(),
-        depth: 0,
-    };
+
+    fn analysis<'a>(&'a self, units: &'a [usize]) -> Analysis<'a> {
+        assert!(units.is_empty() || units.len() == self.program.functions.len());
+        Analysis {
+            program: &self.program,
+            units,
+            sites: &self.sites,
+            checks: BTreeMap::new(),
+            contexts: vec![BTreeMap::new(); self.program.functions.len()],
+            pending: VecDeque::new(),
+            scheduled: BTreeSet::new(),
+            depth: 0,
+        }
+    }
+
+    /// Analyze the contexts that the generated runtime guards will admit.
+    pub(super) fn prove_from(
+        &self,
+        units: &[usize],
+        roots: impl IntoIterator<Item = (usize, Context)>,
+    ) -> BTreeSet<Certificate> {
+        let mut analysis = self.analysis(units);
+        for (function, context) in roots {
+            analysis.summarize(function, context);
+        }
+        analysis.finish()
+    }
+}
+
+pub(super) fn prove(program: &Program, units: &[usize], library: bool) -> BTreeSet<Certificate> {
+    let prepared = Prepared::new(program);
+    let mut analysis = prepared.analysis(units);
     if library {
         for function in 0..program.functions.len() {
             analysis.schedule_unknown(function);
@@ -163,23 +192,25 @@ pub(super) fn prove(program: &Program, units: &[usize], library: bool) -> BTreeS
     } else {
         analysis.schedule_unknown(program.entry);
     }
-    while let Some(function) = analysis.pending.pop_front() {
-        analysis.summarize(function, analysis.type_bounds(function));
-    }
-    analysis
-        .checks
-        .into_iter()
-        .filter_map(|(site, safe)| safe.then_some(site))
+    analysis.finish()
+}
+
+pub(super) fn type_bounds(function: &Function) -> Context {
+    function
+        .parameters
+        .iter()
+        .map(|&local| Interval::for_type(&function.locals[local].ty))
         .collect()
 }
 
 impl Analysis<'_> {
-    fn type_bounds(&self, function: usize) -> Context {
-        let function = &self.program.functions[function];
-        function
-            .parameters
-            .iter()
-            .map(|&local| Interval::for_type(&function.locals[local].ty))
+    fn finish(mut self) -> BTreeSet<Certificate> {
+        while let Some(function) = self.pending.pop_front() {
+            self.summarize(function, type_bounds(&self.program.functions[function]));
+        }
+        self.checks
+            .into_iter()
+            .filter_map(|(site, safe)| safe.then_some(site))
             .collect()
     }
 
@@ -203,7 +234,7 @@ impl Analysis<'_> {
             return full_result;
         }
         if self.contexts[id].len() >= CONTEXTS_PER_FUNCTION {
-            context = self.type_bounds(id);
+            context = type_bounds(body);
             if let Some(summary) = self.contexts[id].get(&context) {
                 return match summary {
                     Summary::Active => full_result,
@@ -354,6 +385,11 @@ impl Analysis<'_> {
                 full
             }
             Expr::CheckedBinary {
+                operation,
+                left,
+                right,
+            }
+            | Expr::BinaryProven {
                 operation,
                 left,
                 right,
