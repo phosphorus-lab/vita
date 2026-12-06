@@ -454,11 +454,54 @@ fn emit_scan(
         );
     }
     if let Some(target) = scan.write {
-        let node = emitter.scan_leaves[&ArrayPath::root(target)].node.clone();
+        let leaf = &emitter.scan_leaves[&ArrayPath::root(target)];
+        let (node, start) = (leaf.node.clone(), leaf.start.clone());
         let backing = emitter.value(format!("call ptr @__vita_node_right(ptr {node})"));
-        emitter.branch(&values);
+        let relative = emitter.value(format!("sub i64 {index}, {start}"));
+        let remaining = emitter.value(format!("sub i64 {limit}, {index}"));
+        let range = emitter.value(format!(
+            "call {{i1,i64}} @__vita_repeat_write_range(ptr {node}, ptr {backing}, i64 {relative}, i64 {remaining})"
+        ));
+        let has_page = emitter.value(format!("extractvalue {{i1,i64}} {range}, 0"));
+        let run = emitter.value(format!("extractvalue {{i1,i64}} {range}, 1"));
+        let limit = emitter.value(format!("add nuw i64 {index}, {run}"));
+        let prepare_page = emitter.fresh_label();
+        let write_page = emitter.fresh_label();
+        emitter.conditional(&has_page, &prepare_page, &values);
+
+        emitter.label(&prepare_page);
+        // The first value can fail before any storage for this page is needed.
+        let (index, cell) = emit_store_value(emitter, &statements[0]);
+        let offset = emitter.value(format!(
+            "call i64 @__vita_packed_offset(ptr {node}, i64 {relative})"
+        ));
+        let table = emitter.value(format!(
+            "call ptr @__vita_repeat_write_table(ptr {node}, i64 {offset})"
+        ));
+        let lane = emitter.value(format!("and i64 {offset}, 31"));
+        // For an offset view the underlying page can start before index zero.
+        let page = emitter.value(format!("sub i64 {index}, {lane}"));
+        emitter.line(format!(
+            "call void @__vita_repeat_write_cell(ptr {table}, i64 {lane}, ptr {cell})"
+        ));
+        next_value(emitter, scan.index, &limit, &write_page, &next_chunk);
+        emitter.label(&write_page);
+        let (index, cell) = emit_store_value(emitter, &statements[0]);
+        let lane = emitter.value(format!("sub i64 {index}, {page}"));
+        emitter.line(format!(
+            "call void @__vita_repeat_write_cell(ptr {table}, i64 {lane}, ptr {cell})"
+        ));
+        next_value(emitter, scan.index, &limit, &write_page, &next_chunk);
+
         emitter.label(&values);
-        emit_store(emitter, target, &backing, &statements[0]);
+        let (index, cell) = emit_store_value(emitter, &statements[0]);
+        let relative = emitter.value(format!("sub i64 {index}, {start}"));
+        let slot = emitter.value(format!(
+            "call ptr @__vita_leaf_detached_slot(ptr {node}, ptr {backing}, i64 {relative})"
+        ));
+        let previous = emitter.value(format!("load ptr, ptr {slot}"));
+        emitter.line(format!("call void @__vita_cell_release(ptr {previous})"));
+        emitter.line(format!("store ptr {cell}, ptr {slot}"));
         next_value(emitter, scan.index, &limit, &values, &next_chunk);
     } else {
         let contiguous: Vec<_> = emitter
@@ -505,24 +548,16 @@ fn emit_read_updates(emitter: &mut Emitter<'_, '_>, statements: &[Statement]) {
     }
 }
 
-fn emit_store(emitter: &mut Emitter<'_, '_>, target: usize, backing: &str, statement: &Statement) {
+fn emit_store_value(emitter: &mut Emitter<'_, '_>, statement: &Statement) -> (String, String) {
     let (_, at, payload) = plain_store(statement).expect("verified fresh store");
-    let Leaf { node, start, .. } = &emitter.scan_leaves[&ArrayPath::root(target)];
-    let (node, start) = (node.clone(), start.clone());
     let index = emitter.expression(at).expect("verified induction local");
-    let relative = emitter.value(format!("sub i64 {index}, {start}"));
     let value = emitter
         .expression(payload)
         .expect("verified scalar expression");
     let bits = payload.ty.scalar().unwrap().bits();
     let data = emitter.widen_cell_data(value, bits);
     let cell = emitter.value(format!("call ptr @__vita_cell_new(i128 {data}, i1 false)"));
-    let slot = emitter.value(format!(
-        "call ptr @__vita_leaf_detached_slot(ptr {node}, ptr {backing}, i64 {relative})"
-    ));
-    let previous = emitter.value(format!("load ptr, ptr {slot}"));
-    emitter.line(format!("call void @__vita_cell_release(ptr {previous})"));
-    emitter.line(format!("store ptr {cell}, ptr {slot}"));
+    (index, cell)
 }
 
 fn next_value(

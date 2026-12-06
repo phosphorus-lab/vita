@@ -641,6 +641,13 @@ define internal ptr @__vita_repeat_insert(ptr %root, i64 %index, ptr %cell) {
 entry:
   %page = lshr i64 %index, 5
   %within = and i64 %index, 31
+  %entries = call ptr @__vita_repeat_page_ensure(ptr %root, i64 %page)
+  %result = call ptr @__vita_packed_push(ptr %entries, i64 %within, ptr %cell)
+  ret ptr %result
+}
+
+define internal ptr @__vita_repeat_page_ensure(ptr %root, i64 %page) {
+entry:
   br label %walk
 walk:
   %slot = phi ptr [ %root, %entry ], [ %child.slot, %descend ]
@@ -690,8 +697,70 @@ branch:
   br label %insert
 insert:
   %destination = phi ptr [ %entries, %existing ], [ %initial.entries, %first ], [ %new.entries, %branch ]
-  %result = call ptr @__vita_packed_push(ptr %destination, i64 %within, ptr %cell)
-  ret ptr %result
+  ret ptr %destination
+}
+
+; A verified, unique writer may use one detached page for a run of stores.
+; Restrict the run to the active view and one absolute page. Short runs
+; use the ordinary slot path and preserve sparse allocation.
+define internal { i1, i64 } @__vita_repeat_write_range(ptr %node, ptr %backing, i64 %at, i64 %length) {
+entry:
+  %packed = icmp ne ptr %backing, null
+  br i1 %packed, label %classify, label %ordinary
+classify:
+  %repeat = call i1 @__vita_packed_is_repeat(ptr %backing)
+  br i1 %repeat, label %range, label %ordinary
+range:
+  %absolute = call i64 @__vita_packed_offset(ptr %node, i64 %at)
+  %start = and i64 %absolute, 31
+  %available = sub i64 32, %start
+  %less = icmp ult i64 %length, %available
+  %count = select i1 %less, i64 %length, i64 %available
+  %full = icmp ugt i64 %count, 8
+  %eligible = insertvalue { i1, i64 } zeroinitializer, i1 %full, 0
+  %result = insertvalue { i1, i64 } %eligible, i64 %count, 1
+  ret { i1, i64 } %result
+ordinary:
+  %fallback = insertvalue { i1, i64 } zeroinitializer, i64 %length, 1
+  ret { i1, i64 } %fallback
+}
+
+define internal ptr @__vita_repeat_write_table(ptr %node, i64 %absolute) {
+entry:
+  %page = lshr i64 %absolute, 5
+  %overrides = call ptr @__vita_packed_override_slot(ptr %node)
+  %page.slot = call ptr @__vita_repeat_page_ensure(ptr %overrides, i64 %page)
+  %entries = load ptr, ptr %page.slot
+  %table = call ptr @__vita_packed_table(ptr %entries)
+  %sparse = icmp eq ptr %table, null
+  br i1 %sparse, label %promote, label %ready
+promote:
+  %created = call ptr @__vita_packed_table_promote(ptr %entries)
+  %address = ptrtoint ptr %created to i64
+  %tagged = or i64 %address, 1
+  %encoded = inttoptr i64 %tagged to ptr
+  store ptr %encoded, ptr %page.slot
+  ret ptr %created
+ready:
+  ret ptr %table
+}
+
+define internal void @__vita_repeat_write_cell(ptr %table, i64 %at, ptr %cell) {
+entry:
+  %mask = load i64, ptr %table
+  %bit = shl i64 1, %at
+  %before = and i64 %mask, %bit
+  %present = icmp ne i64 %before, 0
+  br i1 %present, label %replace, label %insert
+replace:
+  %slot = call ptr @__vita_packed_table_slot(ptr %table, i64 %at)
+  %previous = load ptr, ptr %slot
+  call void @__vita_cell_release(ptr %previous)
+  store ptr %cell, ptr %slot
+  ret void
+insert:
+  call ptr @__vita_packed_table_set(ptr %table, i64 %at, ptr %cell)
+  ret void
 }
 
 define internal ptr @__vita_repeat_new_page(i64 %page) {

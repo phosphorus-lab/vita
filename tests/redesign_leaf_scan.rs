@@ -281,3 +281,45 @@ fn nested_scan_rejects_a_prefix_assigned_in_the_loop() {
     assert!(!llvm::emit(&program).contains("; array nested leaf scan/v1"));
     assert_program(&program, "5\n");
 }
+
+#[test]
+fn repeat_write_scan_uses_absolute_page_boundaries_for_offset_views() {
+    let program = lowered(
+        r#"
+        $source: i32[130] = [2; 130];
+        $view = source[23..110];
+        $i: usize = 0;
+        * i < 86 { view[i] = 4; i += 1; }
+        $old = view[32];
+        i = 1;
+        * i < 84 { view[i] = 7; i += 1; }
+        &old = 9;
+        &source[23] = 11;
+        &source[109] = 12;
+        print(view[0]); print(view[1]); print(view[32]); print(old);
+        print(view[83]); print(view[84]); print(view[85]); print(view[86]);
+        print(source[24]); print(source[55]);
+        "#,
+    );
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("call {i1,i64} @__vita_repeat_write_range"));
+    assert!(ir.contains("call void @__vita_repeat_write_cell"));
+    assert_program(&program, "4\n7\n7\n9\n7\n4\n4\n12\n2\n2\n");
+}
+
+#[test]
+fn repeat_write_scan_preserves_checked_rhs_failure() {
+    let program = lowered(
+        r#"
+        fn write(seed: i32) {
+            $a: i32[130] = [2; 130];
+            $i: usize = 0;
+            * i < 64 { a[i] = seed + 1; i += 1; }
+        }
+        print(17);
+        write(2147483647);
+        "#,
+    );
+    assert!(llvm::emit(&program).contains("call {i1,i64} @__vita_repeat_write_range"));
+    assert_native_failure(&program, FailureKind::Overflow);
+}
