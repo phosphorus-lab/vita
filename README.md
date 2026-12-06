@@ -6,6 +6,16 @@ Vita is an experimental compiled language with shared bindings, checked arithmet
 
 You need Rust and Cargo, Clang, and an archiver. The build works offline and uses no third-party Rust crates. Native conformance tests also require LLVM `opt`.
 
+On x86-64 GNU/Linux, install the current `master` compiler to `~/.local/bin` with curl. The installer downloads the source and builds a release executable locally. It requires the tools above plus curl and tar.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/phosphorus-lab/vita/master/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+vitac --version
+```
+
+Run the same command to update. Set `VITA_INSTALL_ROOT` to an absolute prefix to change the installation directory, or `VITA_REF` to a Git tag or commit to choose the compiler revision. For example, add `VITA_REF=v0.0.1` before `sh` on the right side of the pipe to build that tag.
+
 From the repository root, build `vitac` and try [the readings example](examples/readings.vita). By default the executable takes the source filename without its extension in the working directory. Use `-o` to choose the output path, `-c` for an object file or `-S` for native assembly. Options can precede or follow the source.
 
 ```sh
