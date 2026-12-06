@@ -18,9 +18,9 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-SIZES = {"string": 12_000_000, "alias": 4_000_000, "fib": 38, "tree": 19,
+SIZES = {"string": 12_000_000, "alias": 4_000_000, "fib": 38, "tree": 19, "list": 1_000_000,
          "mandelbrot": 1280, "sieve": 5_000_000, "matmul": 384, "quicksort": 500_000}
-SMALL = {"string": 1000, "alias": 1000, "fib": 12, "tree": 6,
+SMALL = {"string": 1000, "alias": 1000, "fib": 12, "tree": 6, "list": 10_000,
          "mandelbrot": 16, "sieve": 100, "matmul": 8, "quicksort": 32}
 # Schedule the numerator and denominator together when the PMU multiplexes counters.
 EXTRA = {"sieve-odd": 100_000_000, "sieve-wheel": 100_000_000}

@@ -23,6 +23,7 @@ Choose a logical CPU available on your machine, or omit `--cpu`. Timing needs Py
 | matmul | Compute every dot product in an N×N f64 matrix multiplication. Store the right operand transposed and fold every output into a weighted checksum. Inputs and final sum are exactly representable at the supported sizes. |
 | quicksort | Generate integers from a fixed seed, use midpoint-pivot Lomuto partitioning and recurse into the smaller partition first. A position-weighted checksum is sensitive to ordering. |
 | tree | Build, traverse and release a complete binary tree of depth D. Depth 19 gives 1,048,575 nodes. Vita uses a recursive enum, C uses malloc/free and Rust uses Box. |
+| list | Build a singly linked list of N nodes, then consume it head-first while computing a position-weighted checksum. Vita uses a recursive enum, C uses malloc/free and Rust uses Box. The input range is 1 through 1,000,000. |
 | fib | Compute Fibonacci recursively without memoization. The input is read from argv and the result fits i32 through N=46. |
 | mandelbrot | Sum escape iterations for a square grid, using double precision and a maximum of 100 iterations per point. |
 
@@ -36,7 +37,7 @@ For large-input checks without collecting repeated timings:
 
 ```sh
 python3 benchmarks/native/run.py --verify-only \
-    --case sieve=100000000 --case matmul=1024 --case quicksort=10000000 --case tree=19
+    --case sieve=100000000 --case matmul=1024 --case quicksort=10000000 --case tree=19 --case list=1000000
 ```
 
 The default repeated measurements use smaller numeric inputs to keep a full suite practical. Inspect the actual durations before comparing ratios, especially when a fast binary runs for only a few milliseconds. Read IPC together with instruction count and wall time. Hardware cache events and multiplexing depend on the CPU and kernel.

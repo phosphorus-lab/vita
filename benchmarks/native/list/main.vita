@@ -1,0 +1,52 @@
+#stdlib::io;
+#stdlib::process;
+
+enum List { Empty, Link(Node) }
+
+struct Node {
+    value: i64,
+    next: List,
+}
+
+fn input() -> i64 {
+    process::argc() != 2 ? { process::exit(2); }! {};
+    $size = i64::parse(process::arg(1)) => {
+        Result::Ok(value) => value,
+        Result::Err(_) => { process::exit(2); 0 },
+    };
+    size < 1 || size > 1000000 ? { process::exit(2); }! {};
+    size
+}
+
+fn build(size: i64) -> List {
+    $list = List::Empty;
+    $index = size;
+    * index > 0 {
+        $node: Node = .{ value = index, next = list };
+        list = List::Link(node);
+        index -= 1;
+    }
+    list
+}
+
+fn checksum(list: List, size: i64) -> i64 {
+    $remaining = list;
+    $total: i64 = 0;
+    $position: i64 = 1;
+    * position <= size {
+        remaining = remaining => {
+            List::Empty => { process::exit(1); List::Empty },
+            List::Link(node) => {
+                total += position * node.value;
+                node.next
+            },
+        };
+        position += 1;
+    }
+    total
+}
+
+fn main() {
+    $size = input();
+    io::writeln(checksum(build(size), size));
+}
