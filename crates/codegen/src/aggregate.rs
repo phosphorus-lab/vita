@@ -1,5 +1,5 @@
-//! Scalar storage for private records. Checked IR remains the interpreter's
-//! execution model. The native emitter consumes only replayed storage plans.
+//! Native storage plans for records and enum discriminants.
+//! The interpreter continues to execute the Checked IR representation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use vita_core::ir::{Expression, ExpressionKind, Function, Program, Scalar, Type};
@@ -41,6 +41,35 @@ fn fields(ty: &Type) -> Option<Vec<Scalar>> {
             (!is_managed_bytes(&Type::Scalar(*scalar))).then_some(*scalar)
         })
         .collect()
+}
+
+pub(super) fn can_inline_field(scalar: Scalar) -> bool {
+    !scalar.managed_bytes() && (scalar.bits() <= 32 || scalar.bits() == 64 && !scalar.floating())
+}
+
+/// Only a compiler-generated enum literal can omit its tag cell.
+pub(super) fn inline_enum_header(ty: &Type, elements: &[Expression]) -> Option<u64> {
+    let Type::CellEnum { variants, .. } = ty else {
+        return None;
+    };
+    let ([tag] | [tag, _]) = elements else {
+        return None;
+    };
+    let ExpressionKind::CellNew(tag) = &tag.kind else {
+        return None;
+    };
+    if tag.ty != Type::Scalar(Scalar::Usize) {
+        return None;
+    }
+    let ExpressionKind::Integer(tag) = tag.kind else {
+        return None;
+    };
+    let tag = u32::try_from(tag).ok()?;
+    let (_, payload) = variants.get(tag as usize)?;
+    if elements.len() != 1 + usize::from(payload.is_some()) {
+        return None;
+    }
+    Some((1 << 63) | (u64::from(tag) << 2) | elements.len() as u64)
 }
 
 pub(super) fn initializer(value: &Expression) -> Option<Vec<&Expression>> {
@@ -218,6 +247,101 @@ pub(super) fn frame_records(
         .collect()
 }
 
+/// These initializers contain only fresh unmanaged scalars. They can publish
+/// a value in the frame before any program operation can observe a field cell.
+pub(super) fn deferred_records(function: &Function, private: &Records) -> Records {
+    let mut remaining = FRAME_BUDGET;
+    function
+        .body
+        .statements
+        .iter()
+        .filter_map(|statement| {
+            let vita_core::ir::Statement::Initialize { local, value } = statement else {
+                return None;
+            };
+            let info = &function.locals[*local];
+            if info.drop.is_some() || private.contains_key(local) {
+                return None;
+            }
+            let fields = fields(&info.ty)?;
+            let payloads = initializer(value)?;
+            let bytes = 16 * fields.len() as u32;
+            if bytes > remaining
+                || payloads.len() != fields.len()
+                || !payloads
+                    .iter()
+                    .zip(&fields)
+                    .all(|(value, &scalar)| value.ty == Type::Scalar(scalar))
+            {
+                return None;
+            }
+            remaining -= bytes;
+            Some((*local, fields))
+        })
+        .collect()
+}
+
+pub(super) fn record_constructor(value: &Expression) -> Option<&Expression> {
+    let value = match &value.kind {
+        ExpressionKind::CellAccess {
+            cell,
+            shared: false,
+        } => cell.as_ref(),
+        _ => value,
+    };
+    let Type::CellRecord { fields, .. } = &value.ty else {
+        return None;
+    };
+    let ExpressionKind::CellRecordNew(elements) = &value.kind else {
+        return None;
+    };
+    ((1..=32).contains(&elements.len()) && elements.len() == fields.len()).then_some(value)
+}
+
+pub(super) fn reusable_records(function: &Function) -> BTreeMap<usize, usize> {
+    fn collect(
+        function: &Function,
+        block: &vita_core::ir::Block,
+        records: &mut BTreeMap<usize, usize>,
+    ) {
+        use vita_core::ir::Statement;
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign { local, value } => {
+                    let info = &function.locals[*local];
+                    if info.drop.is_none()
+                        && let Type::CellRecord { fields, .. } = &info.ty
+                        && record_constructor(value).is_some_and(|literal| literal.ty == info.ty)
+                    {
+                        records.insert(*local, fields.len());
+                    }
+                }
+                Statement::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    collect(function, then_block, records);
+                    collect(function, else_block, records);
+                }
+                Statement::Match { arms, .. } => {
+                    for arm in arms {
+                        collect(function, &arm.body, records);
+                    }
+                }
+                Statement::Block(body)
+                | Statement::For { body, .. }
+                | Statement::While { body, .. }
+                | Statement::Loop { body, .. } => collect(function, body, records),
+                _ => {}
+            }
+        }
+    }
+    let mut records = BTreeMap::new();
+    collect(function, &function.body, &mut records);
+    records
+}
+
 pub(super) fn layout(fields: &[Scalar]) -> String {
     let fields = fields
         .iter()
@@ -282,6 +406,34 @@ mod tests {
                 fields: vec![scalar],
             },
         )
+    }
+
+    #[test]
+    fn inline_enum_tag_rejects_an_unknown_variant_and_a_missing_payload() {
+        let ty = Type::CellEnum {
+            name: "Maybe".into(),
+            variants: vec![
+                ("Empty".into(), None),
+                ("Present".into(), Some(Type::Cell(Scalar::Usize))),
+            ],
+        };
+        let span = Span { line: 1, column: 1 };
+        let cell = |number| Expression {
+            kind: ExpressionKind::CellNew(Box::new(Expression {
+                kind: ExpressionKind::Integer(number),
+                ty: Type::Scalar(Scalar::Usize),
+                span,
+            })),
+            ty: Type::Cell(Scalar::Usize),
+            span,
+        };
+        assert_eq!(inline_enum_header(&ty, &[cell(0)]), Some((1 << 63) | 1));
+        assert_eq!(
+            inline_enum_header(&ty, &[cell(1), cell(99)]),
+            Some((1 << 63) | 4 | 2)
+        );
+        assert_eq!(inline_enum_header(&ty, &[cell(1)]), None);
+        assert_eq!(inline_enum_header(&ty, &[cell(2)]), None);
     }
 
     #[test]

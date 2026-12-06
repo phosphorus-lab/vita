@@ -154,16 +154,7 @@ fn literal(expression: &Expression, scalar: Scalar) -> Option<i128> {
     if value.ty != Type::Scalar(scalar) {
         return None;
     }
-    match &value.kind {
-        ExpressionKind::Integer(value) => Some(*value),
-        ExpressionKind::CheckedNegate(operand) if scalar.floating() => {
-            let ExpressionKind::Integer(bits) = operand.kind else {
-                return None;
-            };
-            Some(bits ^ (1i128 << (scalar.bits() - 1)))
-        }
-        _ => None,
-    }
+    super::scalar_literal_bits(value, scalar)
 }
 
 pub(super) fn direct_read(cell: &Expression) -> Option<(usize, &Expression, &Expression)> {

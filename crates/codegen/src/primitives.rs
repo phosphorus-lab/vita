@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::sync::OnceLock;
 
-use vita_core::ir::{ExpressionKind, OctetOp, PrimitiveOp, Type};
+use vita_core::ir::{ExpressionKind, OctetOp, PrimitiveOp};
 
 use super::{Emitter, Expression, FailureKind, Scalar, Span, scalars};
 
@@ -333,18 +333,11 @@ impl Emitter<'_, '_> {
         let valid = self.value(format!("icmp ule i64 {length}, {}", i64::MAX / 16));
         self.guard(&valid, FailureKind::Allocation, span);
 
-        if let ExpressionKind::CellNew(value) = &seed.kind
-            && value.ty == Type::Scalar(super::PACKED_I32)
-            && let ExpressionKind::Integer(integer) = value.kind
-            && let Ok(integer) = i32::try_from(integer)
+        if let Some((scalar, bits)) = super::packed_literal(seed)
+            && let Some(width) = self.packed_read_width(scalar)
         {
-            // The runtime splits the array into leaves of at most 32 slots.
-            // Each leaf has its own identities but reads the same literal data.
-            let literal = self.packed_i32_constant(vec![integer; 32]);
-            let array = self.value(format!(
-                "call ptr @__vita_packed_array_repeat(ptr @.vita.packed.{literal}, i64 {length})"
-            ));
-            return Some(self.wrap_cell(&array));
+            // Each leaf owns distinct identities and reads the same literal bytes.
+            return Some(self.build_packed_array(width, vec![bits; 32], &length, true));
         }
 
         let empty = self.fresh_label();

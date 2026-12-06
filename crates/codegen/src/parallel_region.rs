@@ -1,7 +1,7 @@
 //! Outline verified Checked IR through the normal emitter. Workers update
 //! shadows, so a failed check or partial launch can replay the source loop.
 use super::{
-    Block, Emitter, Expression, Statement, dense_array,
+    Block, Emitter, Expression, ExpressionKind, Statement, dense_array, leaf_scan,
     loop_effects::{self, Effects},
     ty,
 };
@@ -13,9 +13,14 @@ const GRAIN: usize = 4096;
 pub(super) struct Worker {
     guarded: BTreeSet<usize>,
     journals: BTreeSet<usize>,
+    direct_slot: Option<usize>,
 }
 
 impl Worker {
+    pub fn direct(&self, local: usize) -> bool {
+        self.direct_slot == Some(local)
+    }
+
     pub fn journals(&self, local: usize) -> bool {
         self.journals.contains(&local)
     }
@@ -69,6 +74,59 @@ pub(super) fn emit_for(
     Some(dispatch(ir, index, start, end, &body.statements, effects))
 }
 
+/// A direct destination is private frame storage. The single store writes
+/// the induction element, and its value depends only on immutable scalars.
+/// Replaying it after a partial launch therefore writes the same bits.
+#[derive(Debug, PartialEq, Eq)]
+struct DirectOutput {
+    slot: usize,
+    length: usize,
+}
+
+impl DirectOutput {
+    fn derive(
+        ir: &Emitter<'_, '_>,
+        index: usize,
+        statements: &[Statement],
+        effects: &Effects,
+    ) -> Option<Self> {
+        let [statement] = statements else {
+            return None;
+        };
+        let (slot, at, value) = leaf_scan::plain_store(statement)?;
+        let array = ir.dense_arrays.get(&slot)?;
+        if effects.arrays.len() != 1
+            || effects.arrays.get(&slot)?.indirect
+            || dense_array::word_local(at) != Some(index)
+            || !invariant_value(value)
+        {
+            return None;
+        }
+        Some(Self {
+            slot,
+            length: array.values.len(),
+        })
+    }
+
+    fn verify(
+        &self,
+        ir: &Emitter<'_, '_>,
+        index: usize,
+        statements: &[Statement],
+        effects: &Effects,
+    ) -> bool {
+        Self::derive(ir, index, statements, effects).as_ref() == Some(self)
+    }
+}
+
+fn invariant_value(value: &Expression) -> bool {
+    match &value.kind {
+        ExpressionKind::Integer(_) | ExpressionKind::Boolean(_) | ExpressionKind::Local(_) => true,
+        ExpressionKind::CellRead(cell) => matches!(cell.kind, ExpressionKind::Local(_)),
+        _ => false,
+    }
+}
+
 fn dispatch(
     ir: &mut Emitter<'_, '_>,
     index: usize,
@@ -81,10 +139,13 @@ fn dispatch(
         "@__vita_independent_loop_{}",
         ir.globals.count_workers.len()
     );
+    let direct = DirectOutput::derive(ir, index, statements, &effects);
+    let direct = direct.filter(|plan| plan.verify(ir, index, statements, &effects));
     let mut bytes = 0usize;
     let mut shadows = Vec::new();
     for (&slot, access) in &effects.arrays {
         if access.write
+            && !direct.as_ref().is_some_and(|plan| plan.slot == slot)
             && let Some(a) = ir.dense_arrays.get(&slot)
         {
             let size = a.values.len() * a.storage_bits() as usize / 8;
@@ -112,7 +173,15 @@ fn dispatch(
         .chain(effects.arrays.keys())
         .copied()
         .collect();
-    let worker = outline(ir, &name, index, statements, &effects, &shadows, &slots);
+    let worker = outline(
+        ir,
+        &name,
+        index,
+        statements,
+        &effects,
+        &shadows,
+        (&slots, direct.as_ref()),
+    );
     ir.globals.count_workers.push(format!(
         "{name}.grain = internal global i64 0, align 8\n{worker}"
     ));
@@ -129,6 +198,13 @@ fn dispatch(
     let candidate = ir.value(format!("and i1 {nonempty}, {large}"));
     ir.conditional(&candidate, &allocate, &serial);
     ir.label(&allocate);
+    if let Some(plan) = &direct {
+        ir.line("; direct dense output/v1");
+        let contained = ir.value(format!("icmp ule i64 {end}, {}", plan.length));
+        let ready = ir.fresh_label();
+        ir.conditional(&contained, &ready, &serial);
+        ir.label(&ready);
+    }
     let mut lengths = Vec::new();
     for slot in &managed {
         let handle = ir.value(format!("load {{ptr,i1}}, ptr %slot.{slot}"));
@@ -208,7 +284,9 @@ fn dispatch(
     free(ir, &allocations);
     ir.branch(&serial);
     ir.label(&commit);
-    ir.line("; commit independent-effects/v1");
+    if direct.is_none() {
+        ir.line("; commit independent-effects/v1");
+    }
     for j in journals {
         j.commit(ir);
     }
@@ -240,8 +318,9 @@ fn outline(
     statements: &[Statement],
     effects: &Effects,
     shadows: &[Shadow],
-    slots: &[usize],
+    destination: (&[usize], Option<&DirectOutput>),
 ) -> String {
+    let (slots, direct) = destination;
     let mut ir = Emitter::new(
         parent.program,
         parent.function,
@@ -250,6 +329,7 @@ fn outline(
     );
     std::mem::swap(&mut parent.dense_arrays, &mut ir.dense_arrays);
     ir.worker = Some(Worker {
+        direct_slot: direct.map(|plan| plan.slot),
         guarded: effects
             .arrays
             .iter()
@@ -365,4 +445,80 @@ pub(super) fn borrowed_read(ir: &mut Emitter<'_, '_>, cell: &Expression) -> Opti
     Some(ir.value(format!(
         "call i32 @__vita_array_read_i32(ptr {map}, i64 {at})"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Function, Globals, PACKED_I32, Scalar, Span, Type};
+    use vita_core::ir::{CellProjection, Local, Program};
+
+    #[test]
+    fn direct_output_verifier_rejects_forged_extent_and_induction() {
+        let word = Type::Scalar(Scalar::Usize);
+        let integer = Type::Scalar(PACKED_I32);
+        let cell = Type::Cell(PACKED_I32);
+        let array = Type::CellArray(Box::new(cell.clone()), Some(2));
+        let span = Span { line: 1, column: 1 };
+        let expr = |ty, kind| Expression { ty, kind, span };
+        let element = || {
+            expr(
+                cell.clone(),
+                ExpressionKind::CellNew(Box::new(expr(
+                    integer.clone(),
+                    ExpressionKind::Integer(5),
+                ))),
+            )
+        };
+        let write = |at| Statement::CellPathRebind {
+            local: 0,
+            path: vec![CellProjection::Index(Box::new(at))],
+            value: element(),
+            shared: false,
+            dynamic_shape_depth: 0,
+            span,
+        };
+        let local = |ty| Local {
+            name: String::new(),
+            ty,
+            mutable: true,
+            drop: None,
+        };
+        let program = Program {
+            structs: Vec::new(),
+            entry: 0,
+            functions: vec![Function {
+                name: "main".into(),
+                parameters: Vec::new(),
+                receiver: false,
+                result: Type::Unit,
+                locals: vec![local(array.clone()), local(word.clone())],
+                body: Block {
+                    statements: vec![Statement::Initialize {
+                        local: 0,
+                        value: expr(
+                            array,
+                            ExpressionKind::CellArrayNew(vec![element(), element()]),
+                        ),
+                    }],
+                    locals: Vec::new(),
+                    returns: false,
+                },
+            }],
+        };
+        let mut globals = Globals::default();
+        let function = &program.functions[0];
+        let mut emitter = Emitter::new(&program, function, &mut globals, &[]);
+        emitter.dense_arrays = dense_array::frame_arrays(function, true, true);
+        let store = write(expr(word.clone(), ExpressionKind::Local(1)));
+        let effects = Effects::verify(&emitter, 1, &[], std::slice::from_ref(&store)).unwrap();
+        let mut plan =
+            DirectOutput::derive(&emitter, 1, std::slice::from_ref(&store), &effects).unwrap();
+        assert!(plan.verify(&emitter, 1, std::slice::from_ref(&store), &effects));
+        plan.length += 1;
+        assert!(!plan.verify(&emitter, 1, std::slice::from_ref(&store), &effects));
+        plan.length -= 1;
+        let repeated = write(expr(word, ExpressionKind::Integer(0)));
+        assert!(!plan.verify(&emitter, 1, &[repeated], &effects));
+    }
 }

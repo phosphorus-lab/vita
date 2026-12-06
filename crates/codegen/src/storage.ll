@@ -25,6 +25,8 @@ read.rank:
 copy:
   %rank = phi i64 [ 0, %entry ], [ %trailing.rank, %read.rank ]
   %result = call ptr @__vita_array_slice(ptr %source, i64 0, i64 %length, i64 %rank)
+  %header = call i64 @__vita_map_header(ptr %source)
+  call void @__vita_map_set_header(ptr %result, i64 %header)
   ret ptr %result
 }
 
@@ -67,6 +69,8 @@ make.empty:
   br label %remember
 make.branch:
   %map = call ptr @__vita_array_new(i64 %length)
+  %header = call i64 @__vita_map_header(ptr %source)
+  call void @__vita_map_set_header(ptr %map, i64 %header)
   br label %remember
 remember:
   %copy = phi ptr [ %cell, %make.cell ], [ %empty.map, %make.empty ], [ %map, %make.branch ]
@@ -111,7 +115,7 @@ start:
   %length = call i64 @__vita_array_length(ptr %original)
   br label %fill
 fill:
-  %index = phi i64 [ 0, %start ], [ %following, %element ]
+  %index = phi i64 [ 0, %start ], [ %following, %store.element ]
   %finished = icmp eq i64 %index, %length
   br i1 %finished, label %dispatch, label %element
 element:
@@ -119,8 +123,14 @@ element:
   %item = load { ptr, i1 }, ptr %from
   %child = extractvalue { ptr, i1 } %item, 0
   %nested = extractvalue { ptr, i1 } %item, 1
+  %inline.tag = icmp eq ptr %child, null
+  br i1 %inline.tag, label %store.element, label %clone.child
+clone.child:
   %child.copy = call ptr @__vita_clone_once(ptr %child, i1 %nested, ptr %memo, ptr %pending)
-  %value = insertvalue { ptr, i1 } %item, ptr %child.copy, 0
+  br label %store.element
+store.element:
+  %stored.child = phi ptr [ null, %element ], [ %child.copy, %clone.child ]
+  %value = insertvalue { ptr, i1 } %item, ptr %stored.child, 0
   %to = call ptr @__vita_array_at(ptr %copy, i64 %index)
   store { ptr, i1 } %value, ptr %to
   %following = add i64 %index, 1

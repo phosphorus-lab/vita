@@ -13,6 +13,12 @@ type Ordinals = BTreeSet<usize>;
 pub(super) struct Summaries(BTreeMap<usize, Ordinals>);
 
 impl Summaries {
+    pub(super) fn published(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.0.iter().flat_map(|(&function, ordinals)| {
+            ordinals.iter().map(move |&ordinal| (function, ordinal))
+        })
+    }
+
     pub(super) fn transfers(&self, function: usize, ordinal: usize) -> bool {
         self.0
             .get(&function)
@@ -75,6 +81,13 @@ fn verify(
         return false;
     };
     included.contains(&proof.function) && dense_array::audit_managed(function, local, summaries)
+}
+
+// Predict only self-contained proofs at an object boundary. The linked object's
+// versioned symbol, not this prediction, authorizes dropping the extra lease.
+pub(super) fn predicts_read_only(function: &Function, ordinal: usize) -> bool {
+    candidate(function, ordinal)
+        .is_some_and(|local| dense_array::audit_managed(function, local, &Summaries::default()))
 }
 
 fn candidate(function: &Function, ordinal: usize) -> Option<usize> {

@@ -78,3 +78,169 @@ fn repeated_i32_literals_use_one_packed_chunk_and_distinct_cells() {
     assert!(ir.contains("call ptr @__vita_packed_array_repeat(ptr @.vita.packed.0, i64 65)"));
     redesign_support::assert_program(&program, "7\n5\n9\n5\n5\n11\n0\n5\n5\n5\n");
 }
+
+#[test]
+fn packed_i64_and_float_backings_preserve_width_and_alias_behavior() {
+    let source = r#"
+        $a: i64[3] = [4294967297, 9223372036854775807, 3];
+        $copy = a;
+        $middle = a[1..3];
+        $saved = a[0];
+        copy[0] += 3;
+        &saved += 2;
+        &middle[1] = 4294967300;
+        print(a[0]); print(copy[0]); print(copy[1]); print(copy[2]);
+
+        $f: f32[3] = [2.5; 3];
+        $negative: f32[2] = [-0.0, -1.25];
+        $same = negative;
+        print(1.0f32 / same[0] < 0.0);
+        $g = f[1..3];
+        $held = g[1];
+        g[1] += 1.25;
+        &held = -0.0;
+        print(g[1] == 3.75);
+        print(1.0f32 / f[2] < 0.0);
+
+        $d: f64[65] = [9007199254740992.0; 65];
+        $tail = d[32..65];
+        $snapshot = d;
+        tail[0] = 1.5;
+        &d[64] = 2.5;
+        print(tail[0] == 1.5);
+        print(d[32] == 9007199254740992.0);
+        print(snapshot[64] == 2.5);
+    "#;
+    let program = redesign::check(source).unwrap();
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("constant [3 x i64] [i64 4294967297, i64 9223372036854775807, i64 3]"));
+    assert!(ir.contains("constant [32 x i32] [i32 1075838976,"));
+    assert!(ir.contains("constant [2 x i32] [i32 -2147483648, i32 -1080033280]"));
+    assert!(ir.contains("constant [32 x i64] [i64 4845873199050653696,"));
+    assert!(ir.contains("call ptr @__vita_packed_wide_array_repeat"));
+    assert!(ir.contains("call i64 @__vita_array_read_i64"));
+    assert_program(
+        &program,
+        "4294967299\n4294967300\n9223372036854775807\n4294967300\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n",
+    );
+}
+
+#[test]
+fn populated_packed_leaves_keep_shared_cells_across_table_promotion_and_slicing() {
+    let source = r#"
+        $a: i64[64] = [4294967296; 64];
+        $alias = a;
+        $saved = a[3];
+        $i: usize = 0;
+        * i < 16 { &a[i] += 4; i += 1; }
+        $view = a[1..16];
+        i = 0;
+        * i < 13 { a[i] = 43; i += 1; }
+        $slice = a[1..16];
+        &slice[0] += 1;
+        &view[2] += 2;
+        print(saved);
+        print(alias[3]);
+        print(a[1]);
+        print(a[3]);
+        print(slice[12]);
+        print(a[16]);
+    "#;
+    let program = redesign::check(source).unwrap();
+    assert_program(
+        &program,
+        "4294967302\n4294967302\n44\n43\n4294967300\n4294967296\n",
+    );
+}
+
+#[test]
+fn split_units_keep_the_legacy_packed_backing_layout() {
+    let source = r#"
+        fn make() -> i64[] { [4294967297; 65] }
+        fn make_float() -> f32[] { [2.5; 65] }
+        fn main() {
+            $a = make();
+            $f = make_float();
+            print(a[1]); print(f[3]);
+        }
+    "#;
+    let program = redesign::check(source).unwrap();
+    let owners = program
+        .functions
+        .iter()
+        .map(|function| {
+            if function.name.starts_with("make") {
+                "provider"
+            } else {
+                "consumer"
+            }
+            .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let keys = program
+        .functions
+        .iter()
+        .map(|function| function.name.clone())
+        .collect::<Vec<_>>();
+    let units = llvm::emit_units(&program, &owners, &keys);
+    let provider = &units["provider"];
+    assert!(!provider.contains("@.vita.packed.0 ="));
+    assert!(provider.contains("@.vita.packed_tables = private constant i1 false"));
+    assert!(provider.contains("%vita.packed_backing = type { i64, ptr, ptr }"));
+    assert!(llvm::emit(&program).contains("@.vita.packed.0 ="));
+}
+
+#[test]
+fn isolated_entry_unit_uses_wide_backing_when_only_scalars_cross_units() {
+    let source = r#"
+        fn foreign_scalar() -> usize { 1 }
+        fn main() {
+            $a: i64[65] = [4294967297; 65];
+            print(a[foreign_scalar()]);
+            print(a[64]);
+        }
+    "#;
+    let program = redesign::check(source).unwrap();
+    let owners = program
+        .functions
+        .iter()
+        .map(|function| {
+            if function.name == "foreign_scalar" {
+                "provider"
+            } else {
+                "consumer"
+            }
+            .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let keys = program
+        .functions
+        .iter()
+        .map(|function| function.name.clone())
+        .collect::<Vec<_>>();
+    let units = llvm::emit_units(&program, &owners, &keys);
+    assert!(units["consumer"].contains("@.vita.packed_tables = private constant i1 true"));
+    assert!(
+        units["consumer"].contains("call ptr @__vita_packed_wide_array_repeat(ptr @.vita.packed.")
+    );
+}
+
+#[test]
+fn nested_wide_writes_keep_only_the_mutated_scalar_type_in_ordinary_rows() {
+    let source = r#"
+        fn make() -> f64[] { [2.5; 65] }
+        fn main() {
+            $matrix = [make(), make()];
+            matrix[1][1] = 4.5;
+            print(matrix[1][1] == 4.5);
+            print(matrix[0][1] == 2.5);
+            $steps: i64[65] = [4294967297; 65];
+            print(steps[64]);
+        }
+    "#;
+    let program = redesign::check(source).unwrap();
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("constant [32 x i64] [i64 4294967297,"));
+    assert!(!ir.contains("constant [32 x i64] [i64 4612811918334230528,"));
+    assert_program(&program, "true\ntrue\n4294967297\n");
+}

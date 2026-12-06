@@ -265,3 +265,199 @@ fn records_passed_to_other_planets_keep_the_published_managed_abi() {
     assert!(units["application"].contains("declare hidden { ptr, i1 } @__vita_planet_"));
     assert!(units.values().all(|unit| !unit.contains("_record(")));
 }
+
+#[test]
+fn branch_that_exposes_a_record_observes_later_shared_writes() {
+    let program = compile(
+        r#"
+        struct Counter { value: i32 }
+        fn change(counter: Counter) { &counter.value += 5; }
+        fn check(escape: bool) -> i32 {
+            $counter: Counter = .{value = 7};
+            print(counter.value);
+            counter.value += 2;
+            ? escape { change(&counter); }
+            counter.value += 1;
+            counter.value + 0
+        }
+        print(check(false));
+        check(true)
+        "#,
+    );
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("%record.pending."));
+    assert!(ir.contains("call i128 @__vita_read_record_scalar"));
+    assert_program(&program, "7\n10\n7\n15\n");
+}
+
+#[test]
+fn mixed_inline_fields_materialize_once_when_a_reference_escapes() {
+    let program = compile(
+        r#"
+        #stdlib::mem;
+        struct Child { value: i32 }
+        struct Node { value: i32, child: Child }
+        fn make() -> Node {
+            .{ value = -7, child = Child { value = 18 } }
+        }
+        $node = make();
+        $copy = mem::copy(node);
+        print(node.value);
+        $saved = node.value;
+        &copy.value += 3;
+        print(saved);
+        node.value = 29;
+        print(saved);
+        print(copy.value);
+        print(node.value);
+        node.child.value
+        "#,
+    );
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("call void @__vita_mark_inline_fields"));
+    assert!(ir.contains("call ptr @__vita_project_owned_field"));
+    assert_program(&program, "-7\n-4\n-4\n-4\n29\n18\n");
+}
+
+#[test]
+fn fresh_record_rebind_can_reuse_dead_compatible_storage() {
+    let program = compile(
+        r#"
+        struct Node { value: i32, child: i32[1] }
+        $node: Node = .{ value = 2, child = [13] };
+        print(node.value);
+        node = .{ value = 5, child = [31] };
+        $old = node;
+        node = .{ value = 7, child = [44] };
+        print(old.value);
+        print(node.value);
+        print(old.child[0]);
+        node.child[0]
+        "#,
+    );
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("call ptr @__vita_record_take_storage(ptr %record.reusable."));
+    assert!(ir.contains("call void @__vita_record_recycle(ptr %value."));
+    assert_program(&program, "2\n5\n7\n31\n44\n");
+}
+
+#[test]
+fn inline_scalar_cells_can_escape_to_a_baseline_planet() {
+    let program = compile(
+        r#"
+        struct Node { value: i64, items: i32[1] }
+        fn bump(value: i64) { &value += 3; }
+        $inline: Node = .{ value = 10, items = [20] };
+        $wide: Node = .{ value = -10, items = [30] };
+        $inline_alias = inline;
+        $wide_alias = wide;
+        bump(&inline.value);
+        bump(&wide.value);
+        print(inline_alias.value);
+        print(wide_alias.value);
+        inline.items[0] + wide.items[0]
+        "#,
+    );
+    const EXPECTED: &str = "13\n-7\n50\n";
+    assert_program(&program, EXPECTED);
+
+    let keys: Vec<_> = (0..program.functions.len())
+        .map(|index| index.to_string())
+        .collect();
+    let mut owners = vec!["legacy".to_owned(); keys.len()];
+    owners[program.entry] = "entry".to_owned();
+    let baseline = llvm::emit_units_with_lowering_options(
+        &program,
+        &owners,
+        &keys,
+        llvm::LoweringOptions {
+            native_proofs: false,
+            ..llvm::LoweringOptions::default()
+        },
+    );
+    let optimized = llvm::emit_units(&program, &owners, &keys);
+    assert!(optimized["entry"].contains("call void @__vita_mark_inline_fields"));
+
+    let scratch = Scratch::new();
+    let entry = scratch.0.join("entry.ll");
+    let legacy = scratch.0.join("legacy.ll");
+    let exe = scratch.0.join("program");
+    std::fs::write(&entry, &optimized["entry"]).unwrap();
+    std::fs::write(&legacy, &baseline["legacy"]).unwrap();
+    for level in ["-O0", "-O2"] {
+        let build = std::process::Command::new("clang")
+            .arg(level)
+            .args([&entry, &legacy])
+            .args(["-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(run.stdout, EXPECTED.as_bytes());
+    }
+}
+
+#[test]
+fn wide_record_scalars_preserve_upper_bits_and_existing_aliases() {
+    let program = compile(
+        r#"
+        #stdlib::mem;
+        struct Node { signed: i64, unsigned: u64, index: usize, child: i32[1] }
+        fn make(signed: i64, unsigned: u64, index: usize) -> Node {
+            .{ signed = signed + 0, unsigned = unsigned + 0, index = index + 0, child = [4] }
+        }
+        $fit = make(9223372036854775807i64, 9223372036854775807u64, 9usize);
+        $wide = make(-9223372036854775808i64, 18446744073709551615u64, 18446744073709551615usize);
+        print(fit.signed);
+        print(fit.unsigned);
+        print(fit.index);
+        print(wide.signed);
+        print(wide.unsigned);
+        print(wide.index);
+        $alias = fit.signed;
+        $copy = mem::copy(fit);
+        &alias -= 1;
+        print(copy.signed);
+        $shared: Node = .{ signed = alias, unsigned = 0, index = 0, child = [5] };
+        &alias -= 1;
+        print(shared.signed);
+        print(fit.signed);
+        wide.child[0]
+        "#,
+    );
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("icmp sge i64"));
+    assert!(ir.contains("call void @__vita_mark_inline_fields"));
+    assert_program(
+        &program,
+        "9223372036854775807\n9223372036854775807\n9\n-9223372036854775808\n18446744073709551615\n18446744073709551615\n9223372036854775806\n9223372036854775805\n9223372036854775805\n4\n",
+    );
+}
+
+#[test]
+fn abandoned_record_constructor_releases_wide_scalar_fallback() {
+    let program = compile(
+        r#"
+        struct Node { value: i64, items: i32[1] }
+        fn early(value: i64, stop: bool) -> i64 {
+            $node: Node = .{
+                value = value + 0,
+                items = stop ? { return 41; }! { [12] },
+            };
+            node.value + 0
+        }
+        print(early(-9, true));
+        print(early(9, true));
+        early(-9, false)
+        "#,
+    );
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("phi ptr [ null,"));
+    assert_program(&program, "41\n41\n-9\n");
+}

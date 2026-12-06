@@ -611,3 +611,88 @@ fn repeated_dispatch_uses_site_timing_and_retains_the_affinity_limit() {
         + &"joined\n".repeat(7);
     assert_eq!(String::from_utf8(result.stderr).unwrap(), dispatches);
 }
+
+#[test]
+fn disjoint_dense_output_replays_partial_launches_without_staging() {
+    let dir = Scratch::new();
+    let source = format!(
+        r#"
+        #stdlib::process;
+        fn main() {{
+            $out = [{}0];
+            $end = usize::parse(process::arg(1)).unwrap();
+            $i: usize = 1;
+            print(17);
+            * i < end {{ out[i] = 7; i += 1; }}
+            print(out[0]); print(out[8192]); print(out[20479]); print(out[24575]);
+        }}
+        "#,
+        "0,".repeat(24575),
+    );
+    fs::write(dir.0.join("direct.vita"), source).unwrap();
+    let vitac = |args: &[&str]| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_vitac"))
+                .current_dir(&dir.0)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let ir = String::from_utf8(vitac(&["emit-llvm", "direct.vita", FLAG])).unwrap();
+    assert!(ir.contains("; direct dense output/v1"));
+    assert!(!ir.contains("; commit independent-effects/v1"));
+    assert!(ir.contains("icmp ule i64") && ir.contains(", 24576"));
+    fs::write(dir.0.join("direct.ll"), ir).unwrap();
+    fs::write(dir.0.join("probe.c"), THREAD_PROBE).unwrap();
+    for level in ["-O0", "-O2"] {
+        vitac(&[level, "direct.vita", "-o", "serial"]);
+        success(
+            Command::new("clang")
+                .current_dir(&dir.0)
+                .args([
+                    level,
+                    "direct.ll",
+                    "probe.c",
+                    "-Wl,--wrap=sched_getaffinity,--wrap=pthread_create,--wrap=pthread_join",
+                    "-pthread",
+                    "-lm",
+                    "-o",
+                    "direct",
+                ])
+                .output()
+                .unwrap(),
+        );
+        for (end, policy, dispatch, joins) in [
+            ("20481", None, 4, 4),
+            ("20481", Some("DENY_FOURTH"), 4, 3),
+            ("20481", Some("ONE_CPU"), 0, 0),
+            ("24577", None, 0, 0),
+        ] {
+            let expected = Command::new(dir.0.join("serial"))
+                .arg(end)
+                .output()
+                .unwrap();
+            let mut run = Command::new(dir.0.join("direct"));
+            run.arg(end)
+                .env_remove("ONE_CPU")
+                .env_remove("DENY_FOURTH")
+                .env_remove("DENY_SPAWN")
+                .env_remove("THREE_CPUS");
+            if let Some(policy) = policy {
+                run.env(policy, "1");
+            }
+            let actual = run.output().unwrap();
+            assert_eq!(actual.status, expected.status);
+            assert_eq!(actual.stdout, expected.stdout);
+            let mut trace = b"dispatch\n".repeat(dispatch);
+            trace.extend(b"joined\n".repeat(joins));
+            trace.extend(expected.stderr);
+            assert_eq!(actual.stderr, trace, "{level} {end} {policy:?}");
+        }
+    }
+    assert_eq!(
+        vitac(&["run", "direct.vita", "--fuel", "1000000", "--", "20481"]),
+        b"17\n0\n7\n7\n0\n"
+    );
+}

@@ -24,10 +24,14 @@ check:
   %no.overrides = icmp eq ptr %overrides, null
   %no.cache = icmp eq ptr %cache, null
   %pristine = and i1 %no.overrides, %no.cache
-  br i1 %pristine, label %direct, label %fallback
-direct:
   %data.slot = getelementptr inbounds %vita.packed_backing, ptr %backing, i32 0, i32 1
   %data = load ptr, ptr %data.slot
+  %address = ptrtoint ptr %data to i64
+  %tag = and i64 %address, 1
+  %stride.four = icmp eq i64 %tag, 0
+  %matches = and i1 %pristine, %stride.four
+  br i1 %matches, label %direct, label %fallback
+direct:
   %offset = call i64 @__vita_packed_offset(ptr %node, i64 0)
   %start = getelementptr inbounds i32, ptr %data, i64 %offset
   ret ptr %start
@@ -77,11 +81,18 @@ define internal i64 @__vita_raw_packed_read(i64 %address) {
 define internal i128 @__vita_raw_array_value(i64 %address, i64 %index, i64 %width) {
   %array = inttoptr i64 %address to ptr
   %packed = icmp eq i64 %width, 4
-  br i1 %packed, label %narrow, label %wide
+  br i1 %packed, label %narrow, label %check.width
 narrow:
   %v = call i32 @__vita_array_read_i32(ptr %array, i64 %index)
   %extended = zext i32 %v to i128
   ret i128 %extended
+check.width:
+  %width.eight = icmp eq i64 %width, 8
+  br i1 %width.eight, label %word, label %wide
+word:
+  %word.bits = call i64 @__vita_array_read_i64(ptr %array, i64 %index)
+  %word.extended = zext i64 %word.bits to i128
+  ret i128 %word.extended
 wide:
   %full = call i128 @__vita_buffer_read_cell(ptr %array, i64 %index)
   ret i128 %full

@@ -120,3 +120,45 @@ fn scan_declines_loops_that_mutate_through_an_alias() {
     assert!(!llvm::emit(&program).contains("; array leaf scan/v1"));
     assert_program(&program, "15\n");
 }
+
+#[test]
+fn sequential_write_scan_keeps_escaped_cells_and_overlapping_views_independent() {
+    let source = r#"
+        $a: i32[70] = [2; 70];
+        $saved = a[20];
+        $overlap = a[34..70];
+        $i: usize = 1;
+        * i < 69 {
+            a[i] = 4;
+            i += 1;
+        }
+        &saved = 8;
+        print(a[0]); print(a[20]); print(saved); print(a[68]); print(a[69]);
+        print(overlap[0]);
+    "#;
+    let program = lowered(source);
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("; array leaf write scan/v1"));
+    assert!(ir.contains("call {ptr,i64} @__vita_array_find_unique_leaf"));
+    assert!(ir.contains("call ptr @__vita_leaf_detached_slot"));
+    assert_program(&program, "2\n4\n8\n4\n2\n2\n");
+}
+
+#[test]
+fn range_write_scan_respects_permission_and_replays_bounds_failures() {
+    let source = r#"
+        fn write(a: i32[], end: usize) {
+            $i: usize = 1;
+            * i < end { a[i] = 7; i += 1; }
+        }
+        $base: i32[70] = [2; 70];
+        write(&base, 69);
+        print(base[0]); print(base[35]); print(base[68]); print(base[69]);
+    "#;
+    let program = lowered(source);
+    assert!(llvm::emit(&program).contains("; array leaf write scan/v1"));
+    assert_program(&program, "2\n7\n7\n2\n");
+
+    let source = source.replace("write(&base, 69);", "print(17); write(&base, 71);");
+    assert_native_failure(&lowered(&source), FailureKind::Bounds);
+}

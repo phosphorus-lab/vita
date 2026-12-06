@@ -183,7 +183,7 @@ fn later_arguments_can_rebind_the_source_or_return_before_the_call() {
 }
 
 #[test]
-fn cross_unit_calls_keep_the_managed_lease_and_bounds_errors_still_fail() {
+fn cross_unit_reads_use_the_linked_objects_promise_and_preserve_errors() {
     let program = compile(
         r#"
         fn inspect(values: i32[], index: usize) -> i32 { values[index] + 0 }
@@ -225,11 +225,41 @@ fn cross_unit_calls_keep_the_managed_lease_and_bounds_errors_still_fail() {
     let callee = function_name(application, "declare hidden");
     assert_eq!(
         leases(&function_body(application, &caller), &callee),
-        [true, true]
+        [false, true]
     );
     assert_eq!(
         leases(&function_body(&no_proofs["application"], &caller), &callee),
         [true, true]
     );
+    let marker = format!("{callee}_readonly_v1_0");
+    assert!(application.contains(&format!("{marker} = extern_weak hidden constant")));
+    assert!(units["library"].contains(&format!("{marker} = hidden constant")));
+    assert!(!no_proofs["library"].contains(&marker));
+    let scratch = redesign_support::Scratch::new();
+    let source = scratch.0.join("app.ll");
+    let library = scratch.0.join("library.ll");
+    let executable = scratch.0.join("app");
+    std::fs::write(&source, application).unwrap();
+    for object in [&units["library"], &no_proofs["library"]] {
+        std::fs::write(&library, object).unwrap();
+        for optimization in ["-O0", "-O2"] {
+            let build = std::process::Command::new("clang")
+                .args([optimization, "-o"])
+                .arg(&executable)
+                .arg(&source)
+                .arg(&library)
+                .arg("-lm")
+                .output()
+                .unwrap();
+            assert!(
+                build.status.success(),
+                "{}",
+                String::from_utf8_lossy(&build.stderr)
+            );
+            let run = std::process::Command::new(&executable).output().unwrap();
+            assert_eq!(run.status.code(), Some(70));
+            assert!(String::from_utf8_lossy(&run.stderr).contains("bounds"));
+        }
+    }
     assert_native_failure(&program, FailureKind::Bounds);
 }

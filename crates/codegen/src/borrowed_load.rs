@@ -1,7 +1,7 @@
 //! A scalar can be loaded through an owning local without taking another
 //! reference. Validate every projection before emitting anything. In
 //! particular, an index that could rebind its base requires an owned snapshot.
-use super::{Emitter, Expression, ExpressionKind as Expr, PACKED_I32, Type, is_managed_bytes};
+use super::{Emitter, Expression, ExpressionKind as Expr, Type, is_managed_bytes};
 use vita_core::ir::Scalar;
 
 enum Location<'a> {
@@ -65,7 +65,7 @@ impl<'a> Location<'a> {
     fn pointer(&self, emitter: &mut Emitter<'_, '_>) -> String {
         match self {
             Self::Local(slot) => {
-                let handle = emitter.value(format!("load {{ptr,i1}}, ptr %slot.{slot}"));
+                let handle = emitter.load_cell_handle(*slot);
                 emitter.cell_pointer(&handle)
             }
             Self::Field(base, field) => {
@@ -84,7 +84,9 @@ impl<'a> Location<'a> {
         let at = emitter
             .expression(index)
             .expect("verified index cannot return");
-        emitter.check_array_index(&owner, &at, index.span);
+        if !matches!(base, Self::Local(slot) if emitter.index_is_guarded(*slot, index)) {
+            emitter.check_array_index(&owner, &at, index.span);
+        }
         (owner, at)
     }
 }
@@ -117,7 +119,11 @@ impl Emitter<'_, '_> {
             return None;
         }
         let layout = super::ty(&info.ty);
-        let owned = self.value(format!("load {layout}, ptr %slot.{slot}"));
+        let owned = if super::is_owned_cell(&info.ty) {
+            self.load_cell_handle(slot)
+        } else {
+            self.value(format!("load {layout}, ptr %slot.{slot}"))
+        };
         self.line(format!("store {layout} zeroinitializer, ptr %slot.{slot}"));
         let result = match grant {
             Some(shared) => self.value(format!("insertvalue {layout} {owned}, i1 {shared}, 1")),
@@ -129,12 +135,12 @@ impl Emitter<'_, '_> {
     pub(super) fn borrowed_load(&mut self, cell: &Expression, ty: &Type) -> Option<String> {
         let scalar = ty.scalar()?;
         let location = Location::verify(cell, self)?;
-        if scalar == PACKED_I32
+        if let Some(width) = self.packed_read_width(scalar)
             && let Location::Index(base, index) = &location
         {
             let (owner, at) = Location::index(self, base, index);
             return Some(self.value(format!(
-                "call i32 @__vita_array_read_i32(ptr {owner}, i64 {at})"
+                "call i{width} @__vita_array_read_i{width}(ptr {owner}, i64 {at})"
             )));
         }
         let address = location.pointer(self);
