@@ -1,13 +1,16 @@
-//! Cache borrowed array parents during straight-line scalar lowering.
+//! Cache borrowed array paths during straight-line scalar lowering.
 //! Cache entries are created only after a checked traversal succeeds. The
 //! statement whitelist keeps the root and all child maps alive and stable.
-use super::{Binary, Emitter, Expression, ExpressionKind as Expr, PathProjection, Statement, Type};
+use super::{
+    Binary, Emitter, Expression, ExpressionKind as Expr, PathProjection, Span, Statement, Type,
+    packed_width,
+};
 use vita_core::ir::Scalar;
 
 #[derive(Default)]
 pub(super) struct Cache {
     enabled: bool,
-    parents: Vec<(usize, Vec<Index>, String)>,
+    cells: Vec<(usize, Vec<Index>, String)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -76,7 +79,7 @@ fn scalar_location(expression: &Expression) -> bool {
 impl Cache {
     pub(super) fn reset(&mut self) {
         self.enabled = false;
-        self.parents.clear();
+        self.cells.clear();
     }
 
     pub(super) fn begin(&mut self, statement: &Statement) {
@@ -102,21 +105,21 @@ impl Cache {
             _ => false,
         };
         if !self.enabled {
-            self.parents.clear();
+            self.cells.clear();
         }
     }
 
     pub(super) fn end(&mut self, statement: &Statement) {
         self.enabled = false;
         if let Statement::Initialize { local, .. } | Statement::Assign { local, .. } = statement {
-            self.parents
+            self.cells
                 .retain(|(_, indices, _)| !indices.iter().any(|index| index.uses(*local)));
         }
     }
 }
 
 impl Emitter<'_, '_> {
-    fn path_load_parent(&mut self, local: usize, indices: &[&Expression]) -> Option<String> {
+    fn load_path_cell(&mut self, local: usize, indices: &[&Expression]) -> Option<String> {
         if !self.path_reuse.enabled
             || !matches!(self.function.locals[local].ty, Type::CellArray(..))
         {
@@ -130,7 +133,7 @@ impl Emitter<'_, '_> {
             .rev()
             .find_map(|length| {
                 self.path_reuse
-                    .parents
+                    .cells
                     .iter()
                     .find(|(slot, previous, _)| *slot == local && previous == &key[..length])
                     .map(|(_, _, pointer)| (length, pointer.clone()))
@@ -149,10 +152,55 @@ impl Emitter<'_, '_> {
             self.check_array_index(&parent, &offset, index.span);
             parent = self.indexed_cell(&parent, &offset);
             self.path_reuse
-                .parents
+                .cells
                 .push((local, key[..=position].to_vec(), parent.clone()));
         }
         Some(parent)
+    }
+
+    pub(super) fn write_reused_boxed_path(
+        &mut self,
+        local: usize,
+        steps: &[PathProjection<'_>],
+        value: &Expression,
+        compound: Option<Binary>,
+        span: Span,
+    ) -> Option<()> {
+        let scalar = value.ty.scalar()?;
+        if scalar.managed_bytes() || packed_width(scalar).is_some() {
+            return None;
+        }
+        // The checked array slot already owns a scalar cell. Selecting it
+        // before the RHS requires no packed storage materialization.
+        let indices = self.write_indices(steps)?;
+        let cell = self.load_path_cell(local, &indices)?;
+        let bits = scalar.bits();
+        let left = compound.map(|_| self.read_cell_data(&cell, bits));
+        let right = self
+            .expression(value)
+            .expect("verified straight-line value");
+        let result = match (compound, left) {
+            (Some(operation), Some(left)) => {
+                self.arithmetic(operation, &left, &right, scalar, span)
+            }
+            _ => right,
+        };
+        let data = self.widen_cell_data(result, bits);
+        self.write_cell_data(&cell, &data);
+        Some(())
+    }
+
+    fn write_indices<'a>(&self, steps: &[PathProjection<'a>]) -> Option<Vec<&'a Expression>> {
+        if !self.path_reuse.enabled || steps.len() < 2 {
+            return None;
+        }
+        steps
+            .iter()
+            .map(|step| match step {
+                PathProjection::Index(index) => Some(*index),
+                PathProjection::Field(_) => None,
+            })
+            .collect()
     }
 
     pub(super) fn reused_write_coordinates(
@@ -160,19 +208,10 @@ impl Emitter<'_, '_> {
         local: usize,
         steps: &[PathProjection<'_>],
     ) -> Option<(String, String)> {
-        if !self.path_reuse.enabled || steps.len() < 2 {
-            return None;
-        }
-        let mut indices = steps
-            .iter()
-            .map(|step| match step {
-                PathProjection::Index(index) => Some(*index),
-                PathProjection::Field(_) => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let last = indices.pop()?;
+        let indices = self.write_indices(steps)?;
+        let (last, prefix) = indices.split_last()?;
         Index::verify(last)?;
-        self.reused_coordinates(local, &indices, last)
+        self.reused_coordinates(local, prefix, last)
     }
 
     fn reused_coordinates(
@@ -181,7 +220,7 @@ impl Emitter<'_, '_> {
         indices: &[&Expression],
         last: &Expression,
     ) -> Option<(String, String)> {
-        let parent = self.path_load_parent(local, indices)?;
+        let parent = self.load_path_cell(local, indices)?;
         let offset = self.expression(last).expect("verified straight-line index");
         self.check_array_index(&parent, &offset, last.span);
         Some((parent, offset))
@@ -208,6 +247,11 @@ impl Emitter<'_, '_> {
             return None;
         }
         indices.reverse();
+        if packed_width(scalar).is_none() {
+            indices.push(index);
+            let cell = self.load_path_cell(local, &indices)?;
+            return Some(self.read_cell_data(&cell, scalar.bits()));
+        }
         let (parent, offset) = self.reused_coordinates(local, &indices, index)?;
         if let Some(width) = self.packed_read_width(scalar) {
             return Some(self.value(format!(

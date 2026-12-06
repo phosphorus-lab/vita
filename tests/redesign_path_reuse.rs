@@ -126,3 +126,23 @@ fn cell_backed_indices_can_change_during_a_shared_leaf_write() {
     assert!(!llvm::emit(&program).contains("; nested array parent reuse"));
     assert_program(&program, "9\n");
 }
+
+#[test]
+fn a_reused_scalar_cell_observes_each_write_and_keeps_its_alias() {
+    let program = lowered(
+        r#"
+        fn inc(data: usize[][], row: usize, col: usize) -> usize {
+            $old = data[row][col] + 0;
+            &data[row][col] += 5;
+            $now = data[row][col] + 0;
+            &data[row][col] = old + now;
+            data[row][col] + 0
+        }
+        $a = [[1usize, 2usize], [3usize, 4usize]];
+        $alias = a[0][0];
+        print(inc(a, 0, 0));
+        print(alias);
+        "#,
+    );
+    assert_program(&program, "7\n7\n");
+}

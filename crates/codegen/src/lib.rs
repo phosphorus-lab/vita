@@ -2189,6 +2189,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 PathProjection::Field(_) => true,
                 PathProjection::Index(index) => borrowed_load::stable_operand(index),
             });
+        if borrow
+            && self
+                .write_reused_boxed_path(local, &path, value, compound, span)
+                .is_some()
+        {
+            return Some(());
+        }
         let array = if borrow {
             self.load_cell_handle(local)
         } else {
