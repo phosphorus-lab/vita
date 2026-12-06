@@ -483,7 +483,12 @@ impl Parser<'_> {
         } else if self.eat("*") {
             let header = if self.is("{") {
                 LoopHeader::Always
-            } else if self.eat("$") {
+            } else if self.is("$") {
+                return Err(self.error("use `* name: iterable` for iteration"));
+            } else if matches!(
+                self.tokens.get(self.cursor..),
+                Some([(Token::Identifier(_), _), (Token::Symbol(":"), _), ..])
+            ) {
                 let name_span = self.span();
                 let name = self.name()?;
                 self.expect(":")?;

@@ -3,7 +3,7 @@
 fn transform(data: i32[], factor: i32) -> i32[] {
     $index: usize = 0;
 
-    * $value:data {
+    * value:data {
         data[index] = value * factor + 1;
         index += 1;
     }
@@ -14,7 +14,7 @@ fn transform(data: i32[], factor: i32) -> i32[] {
 fn sum(data: i32[]) -> i32 {
     $total = 0;
 
-    * $value:data {
+    * value:data {
         total += value;
     }
 

@@ -114,7 +114,7 @@ fn a_record_can_recur_through_an_array_of_children() {
 
         fn total(tree: Tree) -> i32 {
             $sum = tree.weight;
-            * $child:tree.children {
+            * child:tree.children {
                 sum += total(child);
             }
             sum

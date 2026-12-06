@@ -142,7 +142,7 @@ mod tests {
     fn resolves_bindings_and_uses_in_their_scopes() {
         let (checked, facts) = facts(
             "$n: i64 = 1; ? true { $n = true; print(n); } n += 2; print((n)); \
-             $items = [1, 2]; * $item : items { print(item); }",
+             $items = [1, 2]; * item : items { print(item); }",
         );
         checked.unwrap();
         let facts: Vec<_> = facts

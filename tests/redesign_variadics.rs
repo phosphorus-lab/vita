@@ -8,7 +8,7 @@ fn typed_pack_reserves_fixed_arguments_at_both_ends() {
         r#"
         fn show(head: str, items: i32..., tail: str) {
             print(head);
-            * $item:items { print(item); }
+            * item:items { print(item); }
             print(tail);
         }
         show("start", 1, 2, "stop");
@@ -27,7 +27,7 @@ fn mapping_dispatches_on_checked_types_and_can_return_from_callee() {
             Integer(m) | Float(m) => str::format("{}", m),
             _(m) => { return; },
         }, tail: str) {
-            * $item:items { print(item); }
+            * item:items { print(item); }
             print(tail);
         }
         show("word", 5, 2u32, "tail");

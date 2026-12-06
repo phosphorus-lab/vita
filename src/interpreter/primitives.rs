@@ -85,14 +85,21 @@ pub(super) fn evaluate(
             )?;
             Value::Character(character)
         }
-        (TextCharAt, [Value::Text(text), Value::Integer(index)]) => Value::Character(
-            text.chars()
-                .nth(*index as usize)
+        (CharUtf8Width, [Value::Character(ch)]) => Value::Integer(ch.len_utf8() as i128),
+        (TextCharAt | TextCharAtByte, [Value::Text(text), Value::Integer(index)]) => {
+            Value::Character(
+                (if op == TextCharAtByte {
+                    text.get(*index as usize..)
+                        .and_then(|tail| tail.chars().next())
+                } else {
+                    text.chars().nth(*index as usize)
+                })
                 .ok_or(RuntimeError::Failure {
                     kind: crate::diagnostic::FailureKind::Bounds,
                     span,
                 })?,
-        ),
+            )
+        }
         (
             TextSlice | TextCharSlice,
             [Value::Text(text), Value::Integer(from), Value::Integer(to)],

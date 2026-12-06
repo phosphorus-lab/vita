@@ -138,25 +138,25 @@ fn codecs_enforce_utf8_hex_and_base64_grammar() {
         print(encoding::hex_encode(binary));
         print(encoding::base64_encode(binary));
         print(encoding::base64_encode(bytes::empty()) == "");
-        * $input: ["", "Zg==", "Zm8=", "Zm9v", "AP+AQUI="] {
+        * input: ["", "Zg==", "Zm8=", "Zm9v", "AP+AQUI="] {
             encoding::base64_decode(input) => {
                 Result::Ok(value) => print(bytes::to_hex(value)),
                 Result::Err(_) => print("error"),
             };
         }
-        * $input: ["Zg", "Zh==", "Zm9=", "=m9v", "Zg==AAAA", "Zg=\n", "AA-_", "Zgé="] {
+        * input: ["Zg", "Zh==", "Zm9=", "=m9v", "Zg==AAAA", "Zg=\n", "AA-_", "Zgé="] {
             encoding::base64_decode(input) => {
                 Result::Ok(_) => print("error"),
                 Result::Err(reason) => print(reason),
             };
         }
-        * $input: ["f", "0g", "é", "  ", "00\0f", "aa🚀"] {
+        * input: ["f", "0g", "é", "  ", "00\0f", "aa🚀"] {
             encoding::hex_decode(input) => {
                 Result::Ok(_) => print("error"),
                 Result::Err(reason) => print(reason),
             };
         }
-        * $input: ["80", "c080", "eda080", "f4908080", "f09f", "ff"] {
+        * input: ["80", "c080", "eda080", "f4908080", "f09f", "ff"] {
             $raw = encoding::hex_decode(input) => {
                 Result::Ok(value) => value,
                 Result::Err(_) => bytes::empty(),
@@ -185,7 +185,7 @@ fn base64_validates_padding_across_group_boundaries() {
             Result::Ok(value) => value, Result::Err(_) => bytes::empty()
         };
         print(encoding::base64_encode(buf) == "B64/w==");
-        * $input: ["B64/w==", "B64/x==", "Zg==B64", "!m9vB64"] {
+        * input: ["B64/w==", "B64/x==", "Zg==B64", "!m9vB64"] {
             encoding::base64_decode(input) => {
                 Result::Ok(value) => print(bytes::to_hex(value) == "HEXff"),
                 Result::Err(reason) => print(reason),
@@ -210,7 +210,7 @@ fn utf8_sequences_cross_balanced_decode_boundaries() {
             Result::Ok(decoded) => print(decoded == text),
             Result::Err(reason) => print(reason),
         };
-        * $hex: ["PREFIXf0808080TAIL", "PREFIXf48fbfbfTAIL", "PREFIXe08080TAIL"] {
+        * hex: ["PREFIXf0808080TAIL", "PREFIXf48fbfbfTAIL", "PREFIXe08080TAIL"] {
             $raw = encoding::hex_decode(hex) => {
                 Result::Ok(value) => value, Result::Err(_) => bytes::empty(),
             };

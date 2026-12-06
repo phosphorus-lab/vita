@@ -45,7 +45,7 @@ fn settle(
 fn audit(accounts: i32[]) {
     $total = 0;
 
-    * $balance:accounts {
+    * balance:accounts {
         io::print(balance);
         total += balance;
     }

@@ -44,7 +44,7 @@ fn check_argument(value: str) {
 fn command_arguments(program: str, arguments: str[]) -> str {
     check_argument(program);
     $encoded = program;
-    * $value:arguments {
+    * value:arguments {
         check_argument(value);
         encoded = str::format("{encoded}\0{value}");
     }

@@ -170,8 +170,13 @@ fn char_offset(address: usize, count: usize, start: usize, steps: usize) -> usiz
 
 fn char_at(address: usize, count: usize, index: usize) -> usize {
     $at = char_offset(address, count, 0, index);
+    char_at_byte(address, count, at)
+}
+
+fn char_at_byte(address: usize, count: usize, at: usize) -> usize {
     ? at >= count { return 1114112; }
     $first = load_byte(address + at);
+    ? continuation(first) { return 1114112; }
     decode_scalar(address + at, first, scalar_width(first))
 }
 

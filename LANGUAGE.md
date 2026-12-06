@@ -155,13 +155,15 @@ All three loop forms start with `*`. The header determines how the loop runs.
 | `* expression { ... }` | Evaluate the condition before each iteration. Run the block while the condition is true. |
 | `* statement { ... }` | The header specifies a `for` loop, as in the iteration binding below. |
 
-For example, `* n < 3 { n += 1; }` increments `n` while it is below three. The array example defines the behavior of the `$n:items` header. Which other statements may serve as loop headers is open.
+For example, `* n < 3 { n += 1; }` increments `n` while it is below three. The array example defines the behavior of the `n: items` header. Which other statements may serve as loop headers is open.
 
-`* $n:items { ... }` visits the elements of an array in index order. Each iteration binds `n` to the current element and executes the block.
+`* n:items { ... }` visits the elements of an array in index order. Each iteration binds `n` to the current element and executes the block.
+
+`* ch: txt { ... }` evaluates the string expression once and visits its Unicode scalars in index order. Each iteration binds a fresh `char`. Changing that binding or reassigning the source during the loop leaves the remaining sequence intact. An empty string runs the body zero times.
 
 ```text
 $sum = 0;
-* $n:[10, 20, 30] {
+* n:[10, 20, 30] {
     sum += n;
 }
 ```
@@ -370,7 +372,7 @@ fn show(items: str... => {
     String(m) => m,
     Integer(m) | Boolean(m) => str::format("{}", m),
 }, end: str) {
-    * $item:items { print(item); }
+    * item:items { print(item); }
     print(end);
 }
 

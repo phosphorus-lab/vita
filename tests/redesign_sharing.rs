@@ -469,8 +469,8 @@ fn array_aliases_slice_ranges_and_parameters_share_individual_cells() {
             print(saved);
             $empty = a[3..3];
             $total = 0;
-            * $n:empty { total += n; }
-            * $n:window { total += n; }
+            * n:empty { total += n; }
+            * n:window { total += n; }
             total
         }
         "#,

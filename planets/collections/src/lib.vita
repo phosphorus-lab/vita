@@ -312,7 +312,7 @@ fn split_bucket<K, V>(bucket: Bucket<K, V>, divisor: usize, depth: usize) {
                 $directory = partition_bucket(bucket_entries(task.bucket), task.divisor);
                 &task.bucket = Bucket::Branch(directory);
                 ? task.depth < 15 {
-                    * $child:directory.children {
+                    * child:directory.children {
                         $entries = bucket_entries(child);
                         entries => {
                             Chain::Empty => {},
@@ -509,7 +509,7 @@ impl Set<K, H> {
     @fn new(items: K[], hash: H) -> Set<K, H> {
         $entries: Chain<Entry<K, bool>> = Chain::Empty;
         $table = empty_map(entries, hash);
-        * $item:items { table.put(item, true); }
+        * item:items { table.put(item, true); }
         .{ table = table }
     }
 

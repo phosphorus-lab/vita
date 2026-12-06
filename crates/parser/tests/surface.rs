@@ -77,7 +77,7 @@ fn parses_design_item_and_control_forms() {
         }
         $counter = Counter::init();
         $add = |n: i32| (&counter).add(n);
-        * $n:[1, 2, 3] { add(n); }
+        * n:[1, 2, 3] { add(n); }
         ? true { add(1); }!? false { add(2); }! { add(3); }
         $count = true ? { 1 }! { 2 };
     "#;
@@ -204,4 +204,41 @@ fn deeply_nested_and_flat_chains_have_diagnostics() {
         assert!(parse(&input).unwrap_err().message.contains("limit"));
     }
     assert!(parse(&format!("$data = [{}];", "0,".repeat(500))).is_ok());
+}
+
+#[test]
+fn iteration_binds_a_bare_name_only_before_a_single_colon() {
+    let source = "* ch /* comment */ : txt {} * flag {} * module::ready() {} * {}";
+    let program = parse(source).unwrap();
+    let [
+        Stmt::Loop {
+            header: LoopHeader::Each {
+                name, name_span, ..
+            },
+            ..
+        },
+        Stmt::Loop {
+            header: LoopHeader::While(_),
+            ..
+        },
+        Stmt::Loop {
+            header: LoopHeader::While(_),
+            ..
+        },
+        Stmt::Loop {
+            header: LoopHeader::Always,
+            ..
+        },
+    ] = program.body.statements.as_slice()
+    else {
+        panic!("unexpected loop headers")
+    };
+    assert_eq!(name, "ch");
+    assert_eq!(&source[name_span.start..name_span.end], "ch");
+    assert!(
+        parse("* $ch: txt {}")
+            .unwrap_err()
+            .message
+            .contains("* name: iterable")
+    );
 }

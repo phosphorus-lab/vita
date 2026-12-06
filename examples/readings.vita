@@ -13,7 +13,7 @@ $raw = [10, 20, 30];
 calibrate(raw, 1, 5) => {
     Result::Ok(corrected) => {
         $sum = 0;
-        * $reading:corrected { sum += reading; }
+        * reading:corrected { sum += reading; }
         io::print(raw[1]);
         io::print(corrected[1]);
         io::print(sum);

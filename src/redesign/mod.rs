@@ -926,10 +926,16 @@ impl<'a, 'b> Checker<'a, 'b> {
         if expression_terminates(&iterable) {
             return Ok(Statement::Evaluate(iterable));
         }
+        if matches!(
+            iterable.ty,
+            Type::Scalar(Scalar::Str) | Type::Cell(Scalar::Str)
+        ) {
+            return self.each_text(name, name_span, read(iterable), body, span);
+        }
         let Type::CellArray(element, _) = &iterable.ty else {
             return Err(Diagnostic::new(
                 span,
-                "iteration requires an array or slice",
+                "iteration requires an array, slice, or str",
             ));
         };
         let element = *element.clone();
@@ -947,19 +953,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             },
             span,
         );
-        self.scopes.push(HashMap::new());
-        let item = self.declare(name, element, span)?;
-        self.hover_local(name_span, item);
-        let mut body = self.block_contents(body, Tail::Discard)?;
-        body.statements.insert(
-            0,
-            Statement::Initialize {
-                local: item,
-                value: cell(current, false),
-            },
-        );
-        body.locals.extend(self.scopes.pop().unwrap().into_values());
-        body.locals.sort_unstable();
+        let (_, body) = self.iteration_body(name, name_span, element, current, body, span)?;
         setup.push(Statement::For {
             index,
             start: integer(0, Scalar::Usize, span),
@@ -974,6 +968,105 @@ impl<'a, 'b> Checker<'a, 'b> {
         Ok(Statement::Block(ir::Block {
             statements: setup,
             locals: vec![array],
+            returns: false,
+        }))
+    }
+
+    fn iteration_body(
+        &mut self,
+        name: &str,
+        name_span: ast::Span,
+        element: Type,
+        current: Expression,
+        body: &ast::Block,
+        span: Span,
+    ) -> Result<(usize, ir::Block), Diagnostic> {
+        self.scopes.push(HashMap::new());
+        let item = self.declare(name, element, span)?;
+        self.hover_local(name_span, item);
+        let mut body = self.block_contents(body, Tail::Discard)?;
+        body.statements.insert(
+            0,
+            Statement::Initialize {
+                local: item,
+                value: cell(current, false),
+            },
+        );
+        body.locals.extend(self.scopes.pop().unwrap().into_values());
+        body.locals.sort_unstable();
+        Ok((item, body))
+    }
+
+    fn each_text(
+        &mut self,
+        name: &str,
+        name_span: ast::Span,
+        value: Expression,
+        body: &ast::Block,
+        span: Span,
+    ) -> Result<Statement, Diagnostic> {
+        let word = Type::Scalar(Scalar::Usize);
+        let text = self.temporary(Type::Scalar(Scalar::Str), false, "<iteration text>");
+        let offset = self.temporary(word.clone(), true, "<iteration byte offset>");
+        let length = self.temporary(word.clone(), false, "<iteration byte length>");
+        let primitive = |ty, op, args| expression(ty, IrExpr::Primitive { op, args }, span);
+        let current = primitive(
+            Type::Scalar(Scalar::Char),
+            ir::PrimitiveOp::TextCharAtByte,
+            vec![self.local(text, span), self.local(offset, span)],
+        );
+        let (item, mut body) = self.iteration_body(
+            name,
+            name_span,
+            Type::Cell(Scalar::Char),
+            current,
+            body,
+            span,
+        )?;
+        let width = primitive(
+            word.clone(),
+            ir::PrimitiveOp::CharUtf8Width,
+            vec![read(self.local(item, span))],
+        );
+        // Advance before entering user code so continue and edits to the binding
+        // cannot change the next UTF-8 boundary.
+        body.statements.insert(
+            1,
+            Statement::Assign {
+                local: offset,
+                value: binary(
+                    Binary::Add,
+                    self.local(offset, span),
+                    width,
+                    Scalar::Usize,
+                    span,
+                ),
+            },
+        );
+        Ok(Statement::Block(ir::Block {
+            statements: vec![
+                Statement::Initialize { local: text, value },
+                Statement::Initialize {
+                    local: offset,
+                    value: integer(0, Scalar::Usize, span),
+                },
+                Statement::Initialize {
+                    local: length,
+                    value: primitive(word, ir::PrimitiveOp::ByteLen, vec![self.local(text, span)]),
+                },
+                Statement::While {
+                    condition: binary(
+                        Binary::Less,
+                        self.local(offset, span),
+                        self.local(length, span),
+                        Scalar::Usize,
+                        span,
+                    ),
+                    body,
+                    span,
+                },
+            ],
+            locals: vec![text, offset, length],
             returns: false,
         }))
     }

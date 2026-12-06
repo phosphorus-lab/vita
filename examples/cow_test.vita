@@ -12,6 +12,6 @@ $c = modify(b);
 b[1] += 200;
 c[2] += 300;
 
-* $v:a { io::print(v); }
-* $v:b { io::print(v); }
-* $v:c { io::print(v); }
+* v:a { io::print(v); }
+* v:b { io::print(v); }
+* v:c { io::print(v); }

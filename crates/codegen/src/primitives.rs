@@ -82,6 +82,7 @@ impl Emitter<'_, '_> {
                 PrimitiveOp::TextSlice
                     | PrimitiveOp::TextCharSlice
                     | PrimitiveOp::TextCharAt
+                    | PrimitiveOp::TextCharAtByte
                     | PrimitiveOp::TextCheckOffset
                     | PrimitiveOp::Contains
                     | PrimitiveOp::CharCount
@@ -189,12 +190,25 @@ impl Emitter<'_, '_> {
                 self.guard(&valid, FailureKind::InvalidUnicodeScalar, expression.span);
                 self.value(format!("trunc i64 {value} to i32"))
             }
-            PrimitiveOp::TextCharAt => {
+            PrimitiveOp::CharUtf8Width => {
+                let mut width = "1".to_owned();
+                for (threshold, bytes) in [(128, 2), (2048, 3), (65536, 4)] {
+                    let above = self.value(format!("icmp uge i32 {}, {threshold}", values[0]));
+                    width = self.value(format!("select i1 {above}, i64 {bytes}, i64 {width}"));
+                }
+                width
+            }
+            PrimitiveOp::TextCharAt | PrimitiveOp::TextCharAtByte => {
+                let function = if op == PrimitiveOp::TextCharAtByte {
+                    "char_at_byte"
+                } else {
+                    "char_at"
+                };
                 self.use_primitive_runtime();
                 let (address, descriptor) = self.split_primitive(&values[0]);
                 let count = self.value(format!("and i64 {descriptor}, {}", i64::MAX));
                 let scalar = self.value(format!(
-                    "call i64 @__vita_rt_primitives_char_at(i64 {address}, i64 {count}, i64 {})",
+                    "call i64 @__vita_rt_primitives_{function}(i64 {address}, i64 {count}, i64 {})",
                     values[1]
                 ));
                 let valid = self.value(format!("icmp ult i64 {scalar}, 1114112"));

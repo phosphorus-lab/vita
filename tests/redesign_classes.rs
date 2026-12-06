@@ -195,7 +195,7 @@ fn mapped_arguments_resolve_module_types_classes_and_builtin_groups() {
             UnsignedInteger(n) => str::format("unsigned {}", n),
             Number(n) => str::format("number {}", n),
             Boolean(x) | Character(x) | String(x) => str::format("{}", x),
-        }) { * $x:xs { print(x); } }
+        }) { * x:xs { print(x); } }
     "#,
     )
     .unwrap();

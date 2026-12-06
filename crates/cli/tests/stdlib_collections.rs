@@ -27,7 +27,7 @@ fn lists_are_persistent_and_stacks_and_queues_share_updates() {
         collections::stack_peek(stack) => {
             Result::Ok(item) => print(item), Result::Err(error) => print(error)
         };
-        * $step:[0, 0, 0, 0] {
+        * step:[0, 0, 0, 0] {
             collections::stack_pop(stack) => {
                 Result::Ok(item) => print(item), Result::Err(error) => print(error)
             };
@@ -38,7 +38,7 @@ fn lists_are_persistent_and_stacks_and_queues_share_updates() {
         collections::queue_push(same_queue, 3);
         collections::queue_push(queue, 4);
         print(collections::queue_len(queue));
-        * $step:[0, 0] {
+        * step:[0, 0] {
             collections::queue_pop(same_queue) => {
                 Result::Ok(item) => print(item), Result::Err(error) => print(error)
             };
@@ -47,7 +47,7 @@ fn lists_are_persistent_and_stacks_and_queues_share_updates() {
             Result::Ok(item) => print(item), Result::Err(error) => print(error)
         };
         collections::queue_push(queue, 5);
-        * $step:[0, 0, 0, 0] {
+        * step:[0, 0, 0, 0] {
             collections::queue_pop(queue) => {
                 Result::Ok(item) => print(item), Result::Err(error) => print(error)
             };

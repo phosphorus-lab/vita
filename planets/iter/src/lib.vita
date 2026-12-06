@@ -53,7 +53,7 @@ impl Map<T, F>: collections::Sized {
 // The output array supplies the element type, including when items is empty.
 @fn map_collect<T, U, F>(items: T[], transform: F, output_type: U[]) {
     $result = collections::List::new(output_type[0..0]);
-    * $item:items {
+    * item:items {
         result = result.prepend(transform(item));
     }
     result.reverse()
@@ -61,21 +61,21 @@ impl Map<T, F>: collections::Sized {
 
 @fn filter<T, F>(items: T[], predicate: F) {
     $result = collections::List::new(items[0..0]);
-    * $item:items {
+    * item:items {
         ? predicate(item) { result = result.prepend(item); }
     }
     result.reverse()
 }
 
 @fn fold<T, U, F>(items: T[], initial: U, combine: F) -> U {
-    * $item:items { initial = combine(initial, item); }
+    * item:items { initial = combine(initial, item); }
     initial
 }
 
 // Consume an array in one pass. For each item the predicate runs before
 // its combine call, and rejected items never reach the combiner.
 @fn fold_filtered<T, U, P, C>(items: T[], initial: U, predicate: P, combine: C) -> U {
-    * $item:items {
+    * item:items {
         ? predicate(item) { initial = combine(initial, item); }
     }
     initial

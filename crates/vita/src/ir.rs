@@ -540,6 +540,8 @@ pub enum PrimitiveOp {
     TextSlice,
     TextCharSlice,
     TextCharAt,
+    TextCharAtByte,
+    CharUtf8Width,
     TextReplace,
     TextCheckOffset,
     Trim,

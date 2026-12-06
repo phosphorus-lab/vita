@@ -276,9 +276,15 @@ impl Checker<'_, '_> {
                 }
                 self.scopes.push(HashMap::new());
                 if let LoopHeader::Each { name, iterable, .. } = header
-                    && let Some(Type::CellArray(element, _)) = self.probe_leaf(iterable)
+                    && let Some(ty) = self.probe_leaf(iterable)
                 {
-                    self.probe_bind(name, source_type(&element));
+                    match ty {
+                        Type::CellArray(element, _) => self.probe_bind(name, source_type(&element)),
+                        Type::Scalar(Scalar::Str) => {
+                            self.probe_bind(name, Type::Scalar(Scalar::Char))
+                        }
+                        _ => {}
+                    }
                 }
                 let ty = self.probe_block(body, ProbeGoal::ExplicitReturn);
                 self.scopes.pop();

@@ -160,3 +160,42 @@ fn string_subscripts_reject_invalid_scalar_indices() {
     }
     redesign_support::assert_error(r#"$s = "abc"; s[1] = 'x';"#);
 }
+
+#[test]
+fn string_iteration_decodes_once_per_scalar_and_preserves_control_flow() {
+    let program = vita::redesign::check(
+        r#"
+        fn source() -> str { print("once"); "Aก🙂é\0!" }
+        fn first(s: str) { * ch: s { return ch; } '?' }
+        fn find(s: str, n: i32) {
+            ? n > 0 { return find(s, n - 1); }
+            * ch: s { return ch; }
+            '?'
+        }
+        * ch: source() {
+            ? ch == 'ก' { continue; }
+            ? ch == '!' { break; }
+            print(ch);
+        }
+        $s = str::format("éก🙂"); $alias = s;
+        * ch: s {
+            &alias = "changed";
+            print(ch); &ch = 'x';
+        }
+        print(s); print(first("")); print(first("🙂")); print(find("ก", 2));
+        * ch: "" { print("unexpected"); }
+        * ch: "Aก🙂B"[1..3] { * part: "ok" { print(part); } print(ch); }
+        "#,
+    )
+    .unwrap();
+    let expected = "once\nA\n🙂\ne\ń\n\0\né\nก\n🙂\nchanged\n?\n🙂\nก\no\nk\nก\no\nk\n🙂\n";
+    assert_program(&program, expected);
+    let baseline = vita::llvm::emit_with_lowering_options(
+        &program,
+        vita::llvm::LoweringOptions {
+            native_proofs: false,
+            ..Default::default()
+        },
+    );
+    redesign_support::assert_program_with_ir(&program, expected, 1_000_000, baseline);
+}
