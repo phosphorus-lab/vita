@@ -1,6 +1,6 @@
 #stdlib::process;
 
-fn scan(values: i32[], rounds: usize) -> i32 {
+fn scan(values: i32[], rounds: usize) {
     $total = 0;
     $round: usize = 0;
     * round < rounds {
@@ -11,7 +11,7 @@ fn scan(values: i32[], rounds: usize) -> i32 {
         }
         round += 1;
     }
-    total
+    print(total);
 }
 
 fn main() {
@@ -20,7 +20,7 @@ fn main() {
     ? mode == "repeat" {
         $n: usize = 64;
         $repeated = [3; n];
-        print(scan(repeated, rounds));
+        scan(repeated, rounds);
     }! {
         $values = [
              1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,
@@ -29,6 +29,6 @@ fn main() {
             49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64
         ];
         ? mode == "sparse" { values[17] = 101; &values[39] += 2; }
-        print(scan(values, rounds));
+        scan(values, rounds);
     }
 }
