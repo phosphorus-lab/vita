@@ -36,6 +36,9 @@ jobs:
       - name: Build and exercise the release compiler
         run: |
           cargo build --release -p vitac --locked --offline
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$(target/release/vitac --version)" = "vitac ${GITHUB_REF_NAME#v}"
+          fi
           mkdir dist
           install -m 755 target/release/vitac "dist/$ASSET"
           (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")

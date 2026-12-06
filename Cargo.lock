@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "vita"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "vita-codegen",
  "vita-core",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "vita-codegen"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "vita-core",
  "vita-parser",
@@ -21,15 +21,15 @@ dependencies = [
 
 [[package]]
 name = "vita-core"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "vita-parser"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "vitac"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "vita",
  "vita-parser",
