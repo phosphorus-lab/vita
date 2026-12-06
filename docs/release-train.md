@@ -1,6 +1,6 @@
 # Vita and Venus release train
 
-Both projects use the Bangkok calendar. The first four-week window starts Monday, 7 December 2026. The next starts 4 January 2027. Each repository owns its releases, version numbers and write token.
+Both projects use the Bangkok calendar. The first four-week window starts Monday, 7 December 2026. The first stable review is due Monday, 4 January 2027, after 28 days. If stable approval arrives late, the next freeze moves to the following Monday. Each repository owns its releases, version numbers and write token.
 
 | Channel | Source | Publication |
 | --- | --- | --- |
@@ -10,7 +10,7 @@ Both projects use the Bangkok calendar. The first four-week window starts Monday
 
 ### Working on a release
 
-Continue feature work on `master`. Apply release fixes to `beta` and carry them back to `master` before the next cut. Opening an issue with the `release-blocker` label in either repository holds Stable. Close it or remove the label after resolving the problem. A delayed train keeps its beta branches until both promotions complete. Files already published under a versioned tag retain their original contents.
+Continue feature work on `master`. Apply release fixes to `beta` and carry them back to `master` before the next cut. Opening an issue with the `release-blocker` label in either repository holds Stable. Close it or remove the label after resolving the problem. A delayed train keeps its beta branches until both promotions complete. Venus pins the shared train script from Vita in its channel workflow. Update that revision when changing release policy. Files already published under a versioned tag retain their original contents.
 
 An unchanged project stays on its last stable version. For a changed project the cut picks the next patch, or the higher version declared on master. To plan a minor or major release, set the desired version on master before the cut. The beta tag identifies the weekly candidate, for example `v0.0.3-beta.2`. Its executable reports the proposed stable version so the approved bytes can ship unchanged. Nightly tags include the build date and source SHA. Use the full prerelease tag in `VITA_RELEASE` or `VENUS_RELEASE` to install it. GitHub's `latest` stays on Stable.
 

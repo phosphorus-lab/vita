@@ -21,6 +21,10 @@ class Calendar(unittest.TestCase):
         self.assertEqual(train.window(date(2027, 1, 3)), train.EPOCH)
         self.assertEqual(train.window(date(2027, 1, 4)), date(2027, 1, 4))
 
+    def test_postponed_approval_moves_the_next_freeze_for_both_repos(self):
+        self.assertEqual(train.next_cut(train.EPOCH, date(2027, 1, 4)), date(2027, 1, 4))
+        self.assertEqual(train.next_cut(train.EPOCH, date(2027, 1, 12)), date(2027, 1, 18))
+
     def test_version_numbers_are_independent(self):
         self.assertEqual(train.bump("v0.0.2", "0.0.2"), "0.0.3")
         self.assertEqual(train.bump("v0.0.2", "0.2.0"), "0.2.0")
@@ -62,6 +66,8 @@ class Calendar(unittest.TestCase):
             blocked.return_value = True
             self.assertIsNone(train.selection())
             blocked.return_value = False
+            today.return_value = date(2027, 1, 3)
+            self.assertIsNone(train.selection())
             today.return_value = date(2026, 12, 23)
             self.assertIsNone(train.selection())
             self.assertIsNotNone(train.selection(preview=True))

@@ -28,6 +28,12 @@ def window(day):
     return EPOCH + timedelta(days=(day - EPOCH).days // 28 * 28)
 
 
+def next_cut(previous, approved_on):
+    # If approval slips past the planned Monday, both repos resume on the same next Monday.
+    ready = max(previous + timedelta(weeks=4), approved_on)
+    return ready + timedelta(days=(-ready.weekday()) % 7)
+
+
 def emit(**fields):
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         for key, value in fields.items():
@@ -162,10 +168,14 @@ def prepare(name, mode):
     cut = latest_cut(view)
     current = window(today())
     beta = branch(view, "beta")
+    rotate = cut is None
     if cut and APPROVED + str(cut) in tags(refs("vita")):
-        if cut >= current or not closed(cut):
+        approved_on = date.fromisoformat(approval(cut)["approved_on"])
+        current = next_cut(cut, approved_on)
+        if today() < current or not closed(cut):
             return
-    if cut is None or (cut < current and closed(cut)):
+        rotate = True
+    if rotate:
         previous = tags(view).get(TRAIN + str(cut), stable)
         if beta and beta != stable:
             run("git", "merge-base", "--is-ancestor", beta, master)
@@ -229,7 +239,7 @@ def blocked():
 def selection(preview=False):
     views = {n: refs(n) for n in PROJECTS}
     cut = latest_cut(views["vita"])
-    if not cut or cut != latest_cut(views["venus"]) or today() < cut + timedelta(days=14 if preview else 27):
+    if not cut or cut != latest_cut(views["venus"]) or today() < cut + timedelta(days=14 if preview else 28):
         return None
     if APPROVED + str(cut) in tags(views["vita"]) or blocked():
         return None
@@ -289,7 +299,8 @@ def record(plan, unchanged=False):
         raise RuntimeError("Candidate changed or release blocked; a new verification is required")
     setup_git()
     tag = APPROVED + plan["cycle"]
-    run("git", "tag", "-a", tag, plan["vita"]["sha"], "-m", json.dumps(plan, sort_keys=True))
+    receipt = {**plan, "approved_on": today().isoformat()}
+    run("git", "tag", "-a", tag, plan["vita"]["sha"], "-m", json.dumps(receipt, sort_keys=True))
     run("git", "push", "origin", "refs/tags/" + tag)
 
 
