@@ -7,6 +7,129 @@ use visit::Visit;
 use vita_core::diagnostic::Diagnostic;
 use vita_parser::ast::{self, *};
 
+// Import destinations come from the loader, including Venus aliases and re-exports.
+// Built-in imports have their declarations in the compiler's module registry.
+pub(super) fn import_symbol(
+    path: &[String],
+    span: Span,
+    exports: &super::Exports,
+    module: Option<&super::ModuleIdentity>,
+    loader: &super::Loader<'_>,
+) -> Option<EditorSymbol> {
+    let installed = || {
+        std::env::current_exe()
+            .ok()?
+            .parent()?
+            .parent()
+            .map(|p| p.join("share/vita"))
+    };
+    let (file, start, end) = match module {
+        Some(super::ModuleIdentity::File(file)) => (file.clone(), 0, 0),
+        Some(super::ModuleIdentity::Embedded { name, .. }) => {
+            let installed_file = installed().map(|dir| dir.join(name));
+            let file = installed_file.filter(|p| p.is_file()).or_else(|| {
+                super::RUNTIME_SOURCES
+                    .iter()
+                    .find(|(key, _, _)| key == name)
+                    .map(|(_, disk, _)| std::path::PathBuf::from(disk))
+                    .filter(|p| p.is_file())
+            })?;
+            (file, 0, 0)
+        }
+        None => {
+            let registry = Path::new("src/redesign_prepare/modules.rs");
+            let checkout = loader
+                .stdlib
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|root| root.join(registry));
+            let packaged = installed().map(|root| root.join("compiler").join(registry));
+            let file = [
+                checkout,
+                packaged,
+                Some(Path::new(env!("CARGO_MANIFEST_DIR")).join(registry)),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|file| file.is_file())?;
+            let source = std::fs::read_to_string(&file).ok()?;
+            let anchor = format!("{path:?}");
+            let end = source.find(&anchor)? + anchor.len() - 2;
+            (file, end - path.last()?.len(), end)
+        }
+    };
+    let mut details = Vec::new();
+    if let Some(module) = module {
+        let source = match module {
+            super::ModuleIdentity::Embedded { source, .. } => Some(*source),
+            super::ModuleIdentity::File(file) => loader
+                .locations
+                .iter()
+                .position(|loc| &loc.path == file)
+                .map(|i| {
+                    let end = loader
+                        .locations
+                        .get(i + 1)
+                        .map_or(loader.source.len(), |next| next.start - 1);
+                    &loader.source[loader.locations[i].start..end]
+                }),
+        };
+        if let Some(source) = source {
+            let docs = source
+                .trim_start()
+                .lines()
+                .map_while(|line| line.trim_start().strip_prefix("//!"))
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !docs.is_empty() {
+                details.push(docs);
+            }
+        }
+    }
+    details.push(format!("File: {}", file.display()));
+    let mut types: Vec<_> = exports
+        .types
+        .keys()
+        .filter(|name| !exports.classes.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    let mut functions = Vec::new();
+    for (name, symbol) in &exports.functions {
+        if symbol == "#octets" {
+            types.push(name);
+        } else {
+            functions.push(name.as_str());
+        }
+    }
+    for (group, names) in [
+        ("Types", types),
+        (
+            "Classes",
+            exports.classes.keys().map(String::as_str).collect(),
+        ),
+        ("Functions", functions),
+    ] {
+        if !names.is_empty() {
+            details.push(format!("{group}: {}", names.join(", ")));
+        }
+    }
+    Some(EditorSymbol {
+        start: span.start,
+        end: span.end,
+        declaration: Arc::new(EditorDeclaration {
+            label: format!("module {}", path.join("::")),
+            documentation: details.join("\n"),
+            variable: false,
+            target: EditorTarget::Source {
+                path: file,
+                start,
+                end,
+            },
+        }),
+    })
+}
+
 type Decl = Arc<EditorDeclaration>;
 
 pub(super) struct Index<'a> {

@@ -1,3 +1,4 @@
+//! Immutable views over packed bytes. Slices and splits share the original storage.
 #stdlib::octets;
 #stdlib::storage;
 #search;

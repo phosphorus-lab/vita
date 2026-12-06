@@ -77,7 +77,7 @@ fn builtin(path: &[String], bundled: bool) -> Option<Exports> {
     })
 }
 
-fn imports(p: &Program) -> Vec<Vec<String>> {
+fn imports(p: &Program) -> Vec<vita_parser::ast::ImportPath> {
     let mut result = Vec::new();
     for item in &p.items {
         if let Item::Import { paths, .. } = item {
@@ -249,7 +249,8 @@ impl Namespace {
             } = item
             {
                 for path in paths {
-                    let imported = &this.imports[path.last().expect("nonempty import path")];
+                    let imported =
+                        &this.imports[path.segments.last().expect("nonempty import path")];
                     forward_symbols(&mut exports, &imported.functions)?;
                     forward_symbols(&mut public_types, &imported.types)?;
                     forward_symbols(&mut public_classes, &imported.classes)?;
@@ -541,6 +542,7 @@ struct Loader<'a> {
     // linking a file's dependencies.
     modules: Vec<ModuleIdentity>,
     resolved_imports: Vec<(PathBuf, Imports)>,
+    editor_imports: Option<Vec<crate::EditorSymbol>>,
     visiting: BTreeSet<ModuleIdentity>,
     overlays: BTreeMap<PathBuf, (&'a Path, &'a str)>,
 }
@@ -560,6 +562,7 @@ impl<'a> Loader<'a> {
             loaded: BTreeMap::new(),
             modules: Vec::new(),
             resolved_imports: Vec::new(),
+            editor_imports: None,
             checkout_planets: super::stdlib::checkout_planets(stdlib.as_deref()),
             stdlib,
             packages: Default::default(),
@@ -805,7 +808,10 @@ impl<'a> Loader<'a> {
             None => None,
         };
         let mut map = Imports::new();
-        for path in imports(p) {
+        let track = depth == 0 && self.editor_imports.is_some();
+        for import in imports(p) {
+            let path = import.segments;
+            let mut target = None;
             let exports = if path == ["runtime", "time_abi"]
                 && runtime_origin == Some(Path::new("runtime/host/src/time.vita"))
             {
@@ -856,6 +862,9 @@ impl<'a> Loader<'a> {
                 } else {
                     ModuleIdentity::Embedded { name, source }
                 };
+                if track {
+                    target = Some(module.clone());
+                }
                 self.read(module, document, depth + 1)?
             } else if let Some(b) = builtin(&path, bundled) {
                 b
@@ -909,6 +918,9 @@ impl<'a> Loader<'a> {
                     ));
                 }
                 let toolchain_module = standard.as_ref() == Some(&module);
+                if track {
+                    target = Some(module.clone());
+                }
                 let mut exports = self.read(module, document, depth + 1)?;
                 if toolchain_module && path == ["stdlib", "ffi"] {
                     exports.functions.extend(ffi_intrinsics());
@@ -920,6 +932,17 @@ impl<'a> Loader<'a> {
                 }
                 exports
             };
+            if track
+                && let Some(symbol) = navigation::import_symbol(
+                    &path,
+                    import.name_span,
+                    &exports,
+                    target.as_ref(),
+                    self,
+                )
+            {
+                self.editor_imports.as_mut().unwrap().push(symbol);
+            }
             bind_import(&mut map, &path, exports)
                 .map_err(|error| LocatedDiagnostic::at_start(document, error))?;
         }
@@ -1291,7 +1314,10 @@ pub(crate) fn analyze(
         .iter()
         .map(|(path, source)| (file_identity(path), (path.as_path(), source.as_str())))
         .collect();
-    loader.link(&mut program, path, Some(path), None, false)?;
+    loader.editor_imports = Some(Vec::new());
+    let linked = loader.link(&mut program, path, Some(path), None, false);
+    symbols.extend(loader.editor_imports.take().unwrap());
+    linked?;
     let mut index =
         navigation::Index::new(&loader.source, source.len(), &loader.locations, symbols);
     index.collect(&mut program)?;

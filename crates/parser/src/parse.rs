@@ -85,30 +85,41 @@ impl Parser<'_> {
     fn item(&mut self) -> Parsed<Item> {
         let public = self.eat("@");
         if self.eat("#") {
+            let mut name_span = self.span();
             let mut path = vec![self.name()?];
             while self.eat("::") {
                 self.check_limit(path.len(), "import path")?;
                 if self.eat("{") {
-                    let names = self.list("}", Self::name)?;
+                    let names = self.list("}", |parser| {
+                        let span = parser.span();
+                        Ok((parser.name()?, span))
+                    })?;
                     self.expect(";")?;
                     return Ok(Item::Import {
                         public,
                         paths: names
                             .into_iter()
-                            .map(|name| {
-                                let mut path = path.clone();
-                                path.push(name);
-                                path
+                            .map(|(name, name_span)| {
+                                let mut segments = path.clone();
+                                segments.push(name);
+                                ImportPath {
+                                    segments,
+                                    name_span,
+                                }
                             })
                             .collect(),
                     });
                 }
+                name_span = self.span();
                 path.push(self.name()?);
             }
             self.expect(";")?;
             return Ok(Item::Import {
                 public,
-                paths: vec![path],
+                paths: vec![ImportPath {
+                    segments: path,
+                    name_span,
+                }],
             });
         }
         if self.eat_word("class") {

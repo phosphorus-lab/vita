@@ -38,9 +38,15 @@ pub enum Item {
     },
     Import {
         public: bool,
-        paths: Vec<Vec<String>>,
+        paths: Vec<ImportPath>,
     },
 }
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportPath {
+    pub segments: Vec<String>,
+    pub name_span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub source: Option<FunctionSource>,

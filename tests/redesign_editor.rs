@@ -330,3 +330,81 @@ fn private_octets_cannot_escape_as_the_program_result() {
             .contains("main cannot return private binary storage")
     );
 }
+
+#[test]
+fn module_imports_link_each_name_to_its_resolved_source() {
+    let scratch = redesign_support::Scratch::new();
+    let source = "// ไทย\n@#local; #stdlib::{bytes, math};";
+    let local = scratch.0.join("local.vita");
+    let overlays = HashMap::from([(
+        local.clone(),
+        "//! Local tools.\n@fn calculate() { 1 } fn hidden() { 2 }".into(),
+    )]);
+    let analysis = analyze_redesign_buffer(&scratch.0.join("lib.vita"), source, &overlays);
+    assert!(analysis.diagnostic.is_none(), "{:?}", analysis.diagnostic);
+    for (name, file, label) in [
+        ("local", local, "module local"),
+        (
+            "bytes",
+            PathBuf::from("bytes/src/lib.vita"),
+            "module stdlib::bytes",
+        ),
+        (
+            "math",
+            PathBuf::from("math/src/lib.vita"),
+            "module stdlib::math",
+        ),
+    ] {
+        let symbol = analysis
+            .symbols
+            .iter()
+            .find(|s| &source[s.start..s.end] == name)
+            .unwrap();
+        assert_eq!(symbol.declaration.label, label);
+        let vita::EditorTarget::Source {
+            path,
+            start: 0,
+            end: 0,
+        } = &symbol.declaration.target
+        else {
+            panic!("expected a module file")
+        };
+        assert!(path.ends_with(file));
+        if name == "local" {
+            let docs = &symbol.declaration.documentation;
+            assert!(
+                docs.contains("Local tools.")
+                    && docs.contains("Functions: calculate")
+                    && !docs.contains("hidden")
+            );
+        }
+    }
+}
+
+#[test]
+fn private_module_imports_link_to_their_compiler_registration() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("planets/bytes/src/buffer.vita");
+    let source = "#stdlib::{octets, storage};";
+    let analysis = analyze_redesign_buffer(&path, source, &HashMap::new());
+    for name in ["octets", "storage"] {
+        let symbol = analysis
+            .symbols
+            .iter()
+            .find(|s| &source[s.start..s.end] == name)
+            .unwrap();
+        let vita::EditorTarget::Source { path, start, end } = &symbol.declaration.target else {
+            panic!("missing registry")
+        };
+        assert_eq!(&std::fs::read_to_string(path).unwrap()[*start..*end], name);
+        assert!(
+            symbol
+                .declaration
+                .documentation
+                .contains(if name == "storage" {
+                    "clone"
+                } else {
+                    "Types: Storage"
+                })
+        );
+    }
+}
