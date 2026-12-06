@@ -47,3 +47,5 @@ The default repeated measurements use smaller numeric inputs to keep a full suit
 [Six-workload storage and loop optimization comparison](../results/0.0.1-9deb904-20261206/README.md)
 
 [Eleven-workload abstraction costs, allocations and peak memory](../results/0.0.1-31f6daa-20261206/README.md)
+
+[Array layout, closure and formatting comparison, including matrix phase timings](../results/0.0.1-2e3ac01-20261206/README.md)
