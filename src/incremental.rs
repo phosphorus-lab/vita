@@ -1,3 +1,4 @@
+use crate::driver::{Lto, Optimization, Pgo};
 use crate::llvm::TARGET;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -48,7 +49,7 @@ pub(crate) fn build_artifact(
     fingerprint: &[u8],
     output: &Path,
     cache_dir: &Path,
-    optimization: &str,
+    optimization: Optimization<'_>,
     kind: BuildKind<'_>,
     build_log: Option<BuildLog<'_>>,
     generate: impl FnOnce() -> Result<BTreeMap<String, String>, String>,
@@ -89,13 +90,48 @@ pub(crate) fn build_artifact(
         BuildKind::Object => (None, None),
     };
     let is_object = matches!(kind, BuildKind::Object);
-    let clang = Compiler::new(OsStr::new("clang"), true, optimization)?;
-    let native = native_source
-        .map(|_| {
-            let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-            Compiler::new(&cc, false, optimization)
-        })
-        .transpose()?;
+    // Compile and link against the same bytes that are recorded in cache keys,
+    // even if a training job replaces its merged profile during this build.
+    let profile_copy;
+    let (profile_flag, profile_key) = match optimization.pgo {
+        Pgo::Off => (None, None),
+        Pgo::Generate(directory) => {
+            let flag = match directory {
+                Some(directory) => path_flag("-fprofile-generate=", directory),
+                None => "-fprofile-generate".into(),
+            };
+            (Some(flag), None)
+        }
+        Pgo::Use(path) => {
+            let bytes = fs::read(path).map_err(|error| file_error(path, error))?;
+            let key = signature(&bytes);
+            profile_copy = TempDir::new(&cache_dir)?;
+            let snapshot = profile_copy.0.join("profile.profdata");
+            fs::write(&snapshot, bytes).map_err(|error| file_error(&snapshot, error))?;
+            (Some(path_flag("-fprofile-use=", &snapshot)), Some(key))
+        }
+    };
+    let clang = Compiler::new(
+        OsStr::new("clang"),
+        true,
+        optimization.level,
+        optimization.lto,
+        profile_flag.as_deref(),
+        profile_key,
+    )?;
+    let native = if native_source.is_some() && !optimization.needs_planets() {
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        Some(Compiler::new(
+            &cc,
+            false,
+            optimization.level,
+            Lto::Off,
+            None,
+            None,
+        )?)
+    } else {
+        None
+    };
     let linker = native.as_ref().unwrap_or(&clang);
     let cache = ObjectCache {
         compiler: &clang,
@@ -129,12 +165,13 @@ pub(crate) fn build_artifact(
             for (name, ir) in generate()? {
                 let stem = unit_stem(&name);
                 let bundled = (!is_object
+                    && !optimization.needs_planets()
                     && (name.starts_with("stdlib/") || name.starts_with("runtime/")))
                 .then(|| {
                     BUNDLED_OBJECTS
                         .iter()
                         .filter(|(_, source, _)| *source == ir.as_bytes())
-                        .max_by_key(|(opt, _, _)| *opt == optimization)
+                        .max_by_key(|(opt, _, _)| *opt == optimization.level)
                         .map(|(_, _, object)| *object)
                 })
                 .flatten();
@@ -179,18 +216,23 @@ pub(crate) fn build_artifact(
             .strip_prefix(clang.identity.as_slice())
             .and_then(|v| v.strip_prefix(b"ir\0"))
             .ok_or("invalid library compilation receipt")?;
-        let mut receipt =
-            format!("vita-object-v1 {optimization} {:016x}\n", object.bytes).into_bytes();
+        let mut receipt = format!(
+            "vita-object-v1 {} {:016x}\n",
+            optimization.level, object.bytes
+        )
+        .into_bytes();
         receipt.extend_from_slice(ir);
         let receipt_path = output.with_added_extension("vita-ir");
         if fs::read(&receipt_path).ok().as_ref() != Some(&receipt) {
             atomic_write(&receipt_path, &receipt)?;
         }
     }
-    if let Some((source, compiler)) = native_source.zip(native.as_ref()) {
+    if let Some(source) = native_source {
+        let compiler = native.as_ref().unwrap_or(&clang);
         // Compile the same preprocessed bytes used for lookup so included header
         // changes cannot leave the cached object associated with stale inputs.
-        let preprocessed = compiler_output(compiler.command().args(["-E", "-x", "c"]).arg(source))?;
+        let preprocessed =
+            compiler_output(compiler.base_command().args(["-E", "-x", "c"]).arg(source))?;
         let native_cache = ObjectCache {
             compiler,
             dir: &cache_dir,
@@ -216,8 +258,9 @@ pub(crate) fn build_artifact(
             ))
         })
         .transpose()?;
+    let linker_path = (!is_object).then(|| linker.linker_path()).transpose()?;
     let link_key = signature(&(
-        (!is_object).then(|| linker.linker_identity()).transpose()?,
+        linker_path.as_deref().map(program_identity).transpose()?,
         &linker.identity,
         &objects,
         library_key,
@@ -244,7 +287,18 @@ pub(crate) fn build_artifact(
     if is_object {
         fs::copy(&objects[0].path, &artifact).map_err(|error| file_error(&artifact, error))?;
     } else {
-        let mut command = linker.command();
+        let mut command = linker.base_command();
+        if let Some(lto) = optimization.lto.flag() {
+            command.arg(lto).arg(path_flag(
+                "--ld-path=",
+                linker_path.as_deref().expect("an executable has a linker"),
+            ));
+        }
+        // Generation also links the profiling runtime. Only LTO links consume
+        // the profile themselves because they still run LLVM optimization.
+        if matches!(optimization.pgo, Pgo::Generate(_)) || optimization.lto.flag().is_some() {
+            command.args(profile_flag.as_deref());
+        }
         command.args(objects.iter().map(|object| &object.path));
         command.args(["-Wl,--push-state,--as-needed", "-lm", "-Wl,--pop-state"]);
         if let Some(path) = c_library {
@@ -375,7 +429,7 @@ impl ObjectCache<'_> {
         } else {
             let mut child = self
                 .compiler
-                .command()
+                .compile_command()
                 .args(["-x", language, "-c", "-", "-o"])
                 .arg(&object)
                 .stdin(Stdio::piped())
@@ -416,11 +470,20 @@ struct Compiler<'a> {
     path: PathBuf,
     explicit_target: bool,
     optimization: &'a str,
+    lto: Lto,
+    profile: Option<&'a OsStr>,
     identity: Vec<u8>,
 }
 
 impl<'a> Compiler<'a> {
-    fn new(name: &OsStr, explicit_target: bool, optimization: &'a str) -> Result<Self, String> {
+    fn new(
+        name: &OsStr,
+        explicit_target: bool,
+        optimization: &'a str,
+        lto: Lto,
+        profile: Option<&'a OsStr>,
+        profile_key: Option<u64>,
+    ) -> Result<Self, String> {
         let path = find_program(name)
             .ok_or_else(|| format!("cannot find compiler {}", name.to_string_lossy()))?;
         let version = compiler_output(Command::new(&path).arg("--version"))?;
@@ -437,6 +500,22 @@ impl<'a> Compiler<'a> {
             identity.extend_from_slice(&(piece.len() as u64).to_le_bytes());
             identity.extend_from_slice(piece);
         }
+        identity.push(u8::from(explicit_target));
+        let lto_key = lto.flag().unwrap_or_default().as_bytes();
+        identity.extend_from_slice(&(lto_key.len() as u64).to_le_bytes());
+        identity.extend_from_slice(lto_key);
+        match profile_key {
+            Some(key) => {
+                identity.push(1);
+                identity.extend_from_slice(&key.to_le_bytes());
+            }
+            None => {
+                identity.push(0);
+                let bytes = profile.unwrap_or_default().as_encoded_bytes();
+                identity.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                identity.extend_from_slice(bytes);
+            }
+        }
         for name in ["PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "LIBRARY_PATH"] {
             let value = std::env::var_os(name).unwrap_or_default();
             let bytes = value.as_encoded_bytes();
@@ -447,11 +526,13 @@ impl<'a> Compiler<'a> {
             path,
             explicit_target,
             optimization,
+            lto,
+            profile,
             identity,
         })
     }
 
-    fn command(&self) -> Command {
+    fn base_command(&self) -> Command {
         let mut command = Command::new(&self.path);
         if self.explicit_target {
             command.args(["-target", TARGET]);
@@ -460,14 +541,33 @@ impl<'a> Compiler<'a> {
         command
     }
 
-    fn linker_identity(&self) -> Result<Vec<u8>, String> {
-        let linker_path = compiler_output(self.command().arg("-print-prog-name=ld"))?;
+    fn compile_command(&self) -> Command {
+        let mut command = self.base_command();
+        command.args(self.lto.flag()).args(self.profile);
+        command
+    }
+
+    fn linker_path(&self) -> Result<PathBuf, String> {
+        let program = if self.lto.flag().is_some() {
+            "ld.lld"
+        } else {
+            "ld"
+        };
+        let linker_path = compiler_output(
+            self.base_command()
+                .arg(format!("-print-prog-name={program}")),
+        )?;
         let linker_path = String::from_utf8(linker_path.stdout)
             .map_err(|_| "native compiler reported an invalid linker path")?;
-        let linker = find_program(OsStr::new(linker_path.trim()))
-            .ok_or("cannot find native compiler linker")?;
-        program_identity(&linker)
+        find_program(OsStr::new(linker_path.trim()))
+            .ok_or_else(|| format!("cannot find native compiler linker {program}"))
     }
+}
+
+fn path_flag(prefix: &str, path: &Path) -> std::ffi::OsString {
+    let mut flag = std::ffi::OsString::from(prefix);
+    flag.push(path);
+    flag
 }
 
 fn find_program(name: &OsStr) -> Option<PathBuf> {
@@ -627,7 +727,11 @@ mod tests {
             fingerprint,
             output,
             cache_dir,
-            optimization,
+            Optimization {
+                level: optimization,
+                lto: Lto::Off,
+                pgo: Pgo::Off,
+            },
             BuildKind::Executable {
                 native_source,
                 c_library,
@@ -648,7 +752,11 @@ mod tests {
             fingerprint,
             output,
             cache_dir,
-            optimization,
+            Optimization {
+                level: optimization,
+                lto: Lto::Off,
+                pgo: Pgo::Off,
+            },
             BuildKind::Object,
             None,
             generate,

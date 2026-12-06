@@ -9,7 +9,7 @@ pub(crate) struct Options<'a> {
     pub output: &'a Path,
     pub cache: Option<&'a Path>,
     pub build_log: Option<incremental::BuildLog<'a>>,
-    pub optimization: &'a str,
+    pub optimization: crate::driver::Optimization<'a>,
     pub proofs: bool,
     pub auto_parallel: bool,
     pub library: bool,
@@ -133,7 +133,7 @@ impl Options<'_> {
                     "-x",
                     "ir",
                     "-",
-                    self.optimization,
+                    self.optimization.level,
                     "-c",
                     "-o",
                 ])

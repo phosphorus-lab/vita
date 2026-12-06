@@ -13,6 +13,9 @@ Options:
   -S              Emit an assembly file (.s).
   -O0, -O1, -O2, -O3, -Os
                   Set the native optimization level (default: -O2).
+  --lto[=thin|full]    Optimize across planet boundaries at link time (--lto selects thin).
+  --pgo-generate[=<dir>]  Build an executable that collects an LLVM profile.
+  --pgo-use <file>     Use an indexed LLVM profile to optimize an executable.
   --incremental <dir>  Cache and link one object per planet in the build directory.
   --build-log[=<label>]  Report completed units and cache hits, optionally naming the target.
   --color=auto|always|never  Color build-log status words (default: auto).
@@ -120,7 +123,7 @@ fn build_args(args: &[String]) -> Result<Vec<String>, String> {
         } else if !positional
             && matches!(
                 arg.as_str(),
-                "-o" | "--c-lib" | "--incremental" | "--native-source"
+                "-o" | "--c-lib" | "--incremental" | "--native-source" | "--pgo-use"
             )
         {
             flags.push(arg.clone());

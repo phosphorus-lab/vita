@@ -3,6 +3,43 @@ use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+#[derive(Clone, Copy)]
+pub(crate) enum Lto {
+    Off,
+    Thin,
+    Full,
+}
+
+impl Lto {
+    pub(crate) fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Thin => Some("-flto=thin"),
+            Self::Full => Some("-flto=full"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Pgo<'a> {
+    Off,
+    Generate(Option<&'a Path>),
+    Use(&'a Path),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Optimization<'a> {
+    pub level: &'a str,
+    pub lto: Lto,
+    pub pgo: Pgo<'a>,
+}
+
+impl Optimization<'_> {
+    pub(crate) fn needs_planets(self) -> bool {
+        self.lto.flag().is_some() || !matches!(self.pgo, Pgo::Off)
+    }
+}
+
 /// Execute a file-oriented compiler command. The hosted standard library can
 /// exit the current process on behalf of a guest during `run`.
 pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
@@ -20,7 +57,11 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     let mut imports = None;
     let mut output = None;
     let mut library = false;
-    let mut optimization = "-O2";
+    let mut optimization = Optimization {
+        level: "-O2",
+        lto: Lto::Off,
+        pgo: Pgo::Off,
+    };
     let mut stage = None;
     let mut fuel = 1_000_000;
     let mut proofs = true;
@@ -73,7 +114,54 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 stage = Some(option);
             }
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" if command == "build" => {
-                optimization = &arguments[index];
+                optimization.level = &arguments[index];
+            }
+            option @ ("--lto" | "--lto=thin" | "--lto=full") if command == "build" => {
+                if !matches!(optimization.lto, Lto::Off) {
+                    return Err(problem("duplicate --lto"));
+                }
+                optimization.lto = if option == "--lto=full" {
+                    Lto::Full
+                } else {
+                    Lto::Thin
+                };
+            }
+            option if command == "build" && option.starts_with("--lto=") => {
+                return Err(problem("expected --lto=thin or --lto=full"));
+            }
+            option
+                if command == "build"
+                    && (option == "--pgo-generate"
+                        || option.starts_with("--pgo-generate=")
+                        || option == "--pgo-use"
+                        || option.starts_with("--pgo-use=")) =>
+            {
+                if !matches!(optimization.pgo, Pgo::Off) {
+                    return Err(problem("choose either --pgo-generate or --pgo-use"));
+                }
+                optimization.pgo = if option == "--pgo-generate" {
+                    Pgo::Generate(None)
+                } else if let Some(directory) = option.strip_prefix("--pgo-generate=") {
+                    if directory.is_empty() {
+                        return Err(problem("missing profile output directory"));
+                    }
+                    Pgo::Generate(Some(Path::new(directory)))
+                } else {
+                    let path = if option == "--pgo-use" {
+                        index += 1;
+                        arguments
+                            .get(index)
+                            .map(String::as_str)
+                            .filter(|path| !path.starts_with('-'))
+                            .unwrap_or_default()
+                    } else {
+                        option.strip_prefix("--pgo-use=").unwrap_or_default()
+                    };
+                    if path.is_empty() {
+                        return Err(problem("missing profile data path after --pgo-use"));
+                    }
+                    Pgo::Use(Path::new(path))
+                };
             }
             "--experimental-auto-parallel" if matches!(command, "emit-llvm" | "build") => {
                 auto_parallel = true
@@ -127,6 +215,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             }
         }
         index += 1;
+    }
+    if optimization.needs_planets() && stage.is_some() {
+        return Err(problem("--lto and PGO require an executable build"));
     }
     if auto_parallel && (!proofs || library) {
         return Err(problem(
@@ -188,6 +279,11 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             if native_source.and_then(|p| p.canonicalize().ok()).as_ref() == Some(&destination) {
                 return Err(problem("refusing to overwrite the native source"));
             }
+            if let Pgo::Use(path) = optimization.pgo
+                && path.canonicalize().ok().as_ref() == Some(&destination)
+            {
+                return Err(problem("refusing to overwrite the merged profile"));
+            }
             if c_library.as_ref() == Some(&destination) {
                 return Err(problem("refusing to overwrite the C library"));
             }
@@ -201,13 +297,13 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     if cache_dir.is_none()
         && command == "build"
         && stage.is_none()
-        && crate::incremental::has_bundled_objects()
+        && (optimization.needs_planets() || crate::incremental::has_bundled_objects())
     {
         temporary_cache =
             crate::incremental::TempDir::new(&std::env::temp_dir()).map_err(problem)?;
         cache_dir = Some(&temporary_cache.0);
     }
-    if cache_dir.is_some() || (command == "build" && library) {
+    if cache_dir.is_some() || (command == "build" && (library || optimization.needs_planets())) {
         #[cfg(not(target_os = "linux"))]
         return Err(problem("planet object builds require a Linux host"));
         #[cfg(target_os = "linux")]
@@ -345,7 +441,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 "-x",
                 "ir",
                 "-",
-                optimization,
+                optimization.level,
             ]);
             if let Some(option) = stage {
                 clang.arg(option);
