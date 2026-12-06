@@ -377,9 +377,23 @@ show("answer", 42, true, "done");
 
 The compiler selects the first arm matching the argument's static type. Each alternative in an arm binds the same name. Patterns can name a concrete type, an implemented class, or a built-in group. `Number` covers `Integer` (including `SignedInteger` and `UnsignedInteger`) and `Float`. `Literal` covers `Number`, `String`, `Character`, and `Boolean`. Use `String(m) | Character(m) | Boolean(m)` to select just those three groups. An argument with no matching arm is a compile-time error. A final `_(m)` captures any remaining value and `_` discards it.
 
-Arguments are evaluated from left to right. Each variadic argument is mapped before the next argument is evaluated. A `return` inside the mapping exits the called function and skips subsequent arguments. A `return` in an argument expression exits the caller. A mapping can read a fixed parameter that appears before the pack. Use an explicit shared write such as `&count += 1` to update that parameter. Fixed parameters after the pack become available in the function body.
+Arguments are evaluated from left to right. Each variadic argument is mapped before the next argument is evaluated. A `return` inside the mapping exits the called function and skips subsequent arguments. A `return` in an argument expression exits the caller.
 
-A mapped function can call itself. The compiler reports an error for a recursive cycle if it cannot establish the mapper signature before checking the recursive call. For `thread::parallel`, use a named worker with an ordinary input parameter. Its body can call mapped functions subject to the usual worker effect checks.
+A mapping sees the fixed parameters before the pack. An ordinary assignment updates the parameter binding for subsequent elements and for the function body. A shared write such as `&base += n` updates the cell that `base` currently refers to. Fixed parameters after the pack become available in the function body.
+
+```vita
+fn total(base: i32, xs: i32... => {
+    i32(n) => { base += n; base },
+}) -> i32 { base }
+
+$start = 10;
+print(total(start, 1, 2)); // 13
+print(start);              // 10
+```
+
+When an array parameter or return type uses a leading parameter as a dimension, its length is captured before the first mapping. Rebinding that parameter inside the mapping leaves the captured length in effect. A mapper that returns early can use only dimensions already available at that point.
+
+Mapped functions can call each other recursively under the usual return-type inference rules. A named mapped function can also be passed directly to `thread::parallel`. Each job maps its own input, and an early return produces that job's result. The same worker effect restrictions apply to the mapping and the function body.
 
 ## Anonymous functions
 
