@@ -6,6 +6,10 @@ const U64: Scalar = Scalar::Integer {
 };
 pub(crate) const OCTET_INTRINSICS: &[(&str, OctetOp, &[Scalar], Scalar)] = {
     use Scalar::{Bool, Octets, Str, Usize};
+    const I64: Scalar = Scalar::Integer {
+        bits: 64,
+        signed: true,
+    };
     &[
         ("zero", OctetOp::Zero, &[Usize], Octets),
         ("from_text", OctetOp::FromText, &[Str], Octets),
@@ -22,6 +26,22 @@ pub(crate) const OCTET_INTRINSICS: &[(&str, OctetOp, &[Scalar], Scalar)] = {
         ("slice", OctetOp::Slice, &[Octets, Usize, Usize], Octets),
         ("concat", OctetOp::Concat, &[Octets, Octets], Octets),
         ("to_text", OctetOp::ToText, &[Octets], Str),
+        ("i8_to_bits", OctetOp::I8ToBits, &[I64], U64),
+        ("i8_from_bits", OctetOp::I8FromBits, &[U64], I64),
+        ("f32_to_bits", OctetOp::F32ToBits, &[Scalar::Float(32)], U64),
+        (
+            "f32_from_bits",
+            OctetOp::F32FromBits,
+            &[U64],
+            Scalar::Float(32),
+        ),
+        ("f64_to_bits", OctetOp::F64ToBits, &[Scalar::Float(64)], U64),
+        (
+            "f64_from_bits",
+            OctetOp::F64FromBits,
+            &[U64],
+            Scalar::Float(64),
+        ),
     ]
 };
 

@@ -1,0 +1,87 @@
+#stdlib::octets;
+#stdlib::storage;
+#search;
+
+// Each view owns a reference to the same packed storage as its source.
+@struct Bytes { raw: octets::Storage, start: usize, length: usize }
+@struct Split { left: Bytes, right: Bytes }
+
+impl Bytes {
+    @fn new() -> Bytes { .{ raw = octets::zero(0), start = 0, length = 0 } }
+
+    @fn from_utf8(text: str) -> Bytes {
+        .{ raw = octets::from_text(text), start = 0, length = text.byte_len() }
+    }
+
+    @fn from_hex(hex: str) -> Result<Bytes, str> {
+        ? hex.byte_len() % 2 != 0 { return Result::Err("invalid hex"); }
+        $raw = octets::from_hex(hex);
+        $length = octets::len(raw);
+        ? length != hex.byte_len() / 2 { return Result::Err("invalid hex"); }
+        Result::Ok(.{ raw = raw, start = 0, length = length })
+    }
+
+    @fn len() -> usize { storage::copy(.length) }
+    @fn is_empty() -> bool { .length == 0 }
+
+    @fn get(index: usize) -> Result<u64, str> {
+        ? index >= .length { return Result::Err("byte range out of bounds"); }
+        Result::Ok(octets::read(.raw, .start + index, 1, false))
+    }
+
+    @fn slice(from: usize, to: usize) -> Result<Bytes, str> {
+        ? from > to || to > .length { return Result::Err("byte range out of bounds"); }
+        Result::Ok(.{ raw = .raw, start = .start + from, length = to - from })
+    }
+
+    @fn split(index: usize) -> Result<Split, str> {
+        ? index > .length { return Result::Err("byte range out of bounds"); }
+        $left: Bytes = .{ raw = .raw, start = .start, length = storage::copy(index) };
+        $right: Bytes = .{ raw = .raw, start = .start + index, length = .length - index };
+        Result::Ok(.{ left = left, right = right })
+    }
+
+    // Octet conversions accept whole descriptors. Copy only proper subranges.
+    fn materialize() -> octets::Storage {
+        ? .start == 0 && .length == octets::len(.raw) { return .raw; }
+        octets::slice(.raw, .start, .start + .length)
+    }
+
+    @fn concat(right: Bytes) -> Bytes {
+        ? .is_empty() { return right; }
+        ? right.is_empty() { return Bytes { raw = .raw, start = .start, length = .length }; }
+        $raw = octets::concat(.materialize(), right.materialize());
+        .{ raw = raw, start = 0, length = octets::len(raw) }
+    }
+
+    @fn find(needle: Bytes) -> Result<usize, str> {
+        search::find(.raw, .start, .length, needle.raw, needle.start, needle.length)
+    }
+
+    @fn contains(needle: Bytes) -> bool {
+        .find(needle) => { Result::Ok(_) => true, Result::Err(_) => false }
+    }
+
+    @fn starts_with(prefix: Bytes) -> bool {
+        prefix.length <= .length &&
+            search::compare(.raw, .start, prefix.length, prefix.raw, prefix.start, prefix.length) == 0
+    }
+
+    @fn ends_with(suffix: Bytes) -> bool {
+        suffix.length <= .length &&
+            search::compare(.raw, .start + (.length - suffix.length), suffix.length,
+                            suffix.raw, suffix.start, suffix.length) == 0
+    }
+
+    @fn compare(right: Bytes) -> i64 {
+        search::compare(.raw, .start, .length, right.raw, right.start, right.length)
+    }
+
+    @fn to_hex() -> str { octets::to_hex(.materialize()) }
+
+    @fn to_utf8() -> Result<str, str> {
+        $text = octets::to_text(.materialize());
+        ? text.byte_len() == 0 && .length != 0 { return Result::Err("invalid UTF-8"); }
+        Result::Ok(text)
+    }
+}

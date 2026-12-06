@@ -657,9 +657,7 @@ impl Compiler<'_> {
                 });
                 continue;
             }
-            if self.instances.len() >= 256 {
-                return Err(Diagnostic::new(span, "function instance limit exceeded"));
-            }
+            self.check_instance_budget(span)?;
             let id = self.instances.len();
             let outcome = Type::CellEnum {
                 name: format!("#mapping:{id}"),

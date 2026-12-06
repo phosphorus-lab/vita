@@ -262,6 +262,15 @@ struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
+    fn check_instance_budget(&self, span: Span) -> Result<(), Diagnostic> {
+        // Each source function may need a checked body even when its module
+        // is only imported. Keep a separate allowance for specializations.
+        if self.instances.len() >= self.functions.len().saturating_add(256) {
+            return Err(Diagnostic::new(span, "function instance limit exceeded"));
+        }
+        Ok(())
+    }
+
     fn hover(&mut self, span: ast::Span, name: &str, ty: &Type) {
         if self.return_probe.is_none()
             && let Some((source, hovers)) = &mut self.hovers
@@ -325,9 +334,7 @@ impl Compiler<'_> {
             self.record_call(index, span)?;
             return Ok(index);
         }
-        if self.instances.len() >= 256 {
-            return Err(Diagnostic::new(span, "function instance limit exceeded"));
-        }
+        self.check_instance_budget(span)?;
         if self.active_calls.len() == MAX_CALL_DEPTH {
             return Err(Diagnostic::new(
                 span,

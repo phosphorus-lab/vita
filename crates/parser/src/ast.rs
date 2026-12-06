@@ -37,6 +37,7 @@ pub enum Item {
         methods: Vec<Function>,
     },
     Import {
+        public: bool,
         paths: Vec<Vec<String>>,
     },
 }

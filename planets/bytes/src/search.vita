@@ -1,0 +1,32 @@
+#stdlib::octets;
+
+@fn compare(left: octets::Storage, left_start: usize, left_len: usize,
+            right: octets::Storage, right_start: usize, right_len: usize) -> i64 {
+    $index: usize = 0;
+    * index < left_len && index < right_len {
+        $first = octets::read(left, left_start + index, 1, false);
+        $second = octets::read(right, right_start + index, 1, false);
+        ? first < second { return -1; }
+        ? first > second { return 1; }
+        index += 1;
+    }
+    ? left_len < right_len { return -1; }
+    ? left_len > right_len { return 1; }
+    0
+}
+
+@fn find(raw: octets::Storage, start: usize, length: usize,
+         needle: octets::Storage, needle_start: usize, needle_len: usize) -> Result<usize, str> {
+    ? needle_len == 0 { return Result::Ok(0); }
+    ? needle_len > length { return Result::Err("byte sequence not found"); }
+
+    $last = length - needle_len;
+    $index: usize = 0;
+    * index <= last {
+        ? compare(raw, start + index, needle_len, needle, needle_start, needle_len) == 0 {
+            return Result::Ok(index);
+        }
+        index += 1;
+    }
+    Result::Err("byte sequence not found")
+}

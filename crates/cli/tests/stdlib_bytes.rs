@@ -288,6 +288,16 @@ fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
             Result::Err(_) => print(999),
         };
         print(first(receiver));
+        $growing = bytes::Buffer::with_capacity(100057);
+        * i: [1u64, 2u64, 3u64] { growing.push(i).unwrap(); }
+        print(growing.to_hex());
+        $builder = bytes::Buffer::with_capacity(100069);
+        builder.push(17).unwrap();
+        $snapshot = builder.freeze().slice(0, 1).unwrap();
+        builder.push(18).unwrap();
+        builder.push(19).unwrap();
+        print(snapshot.to_hex());
+        print(builder.to_hex());
         "#,
     )
     .unwrap();
@@ -300,7 +310,7 @@ fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
                 .unwrap(),
         )
     };
-    let expected = b"41\n42\n43\n0\n44\n0\n";
+    let expected = b"41\n42\n43\n0\n44\n0\n010203\n11\n111213\n";
     assert_eq!(vitac(&["run", "test.vita"]), expected);
     vitac(&["emit-llvm", "test.vita", "-o", "test.ll"]);
     let llvm = scratch.0.join("test.ll");
@@ -321,16 +331,16 @@ fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
         r#"
         #include <assert.h>
         #include <stddef.h>
-        static const size_t payloads[] = {100003, 100019, 100043, 100049};
-        static unsigned allocations[4], copies[4];
+        static const size_t payloads[] = {100003, 100019, 100043, 100049, 100057, 100069};
+        static unsigned allocations[6], copies[6];
         void *__real_malloc(size_t);
         void *__wrap_malloc(size_t n) {
-            for (size_t i = 0; i < 4; ++i)
+            for (size_t i = 0; i < 6; ++i)
                 if (n == payloads[i] + 8) ++allocations[i];
             return __real_malloc(n);
         }
         void count_copy(size_t n) {
-            for (size_t i = 0; i < 4; ++i)
+            for (size_t i = 0; i < 6; ++i)
                 if (n == payloads[i]) ++copies[i];
         }
         __attribute__((destructor)) static void verify(void) {
@@ -338,6 +348,8 @@ fn public_writes_reuse_unique_backing_and_copy_shared_backing() {
             assert(allocations[1] == 1 && copies[1] == 0);
             assert(allocations[2] == 2 && copies[2] == 1);
             assert(allocations[3] == 2 && copies[3] == 1);
+            assert(allocations[4] == 1 && copies[4] == 0);
+            assert(allocations[5] == 2 && copies[5] == 1);
         }
         "#,
     )
@@ -381,5 +393,36 @@ fn exported_buffer_methods_share_the_codec_and_copy_on_write_behavior() {
         };
         "#,
         "6f6e65\n4f6e65\nT25l\nne\n",
+    );
+}
+
+#[test]
+fn public_byte_views_buffers_and_cursors() {
+    assert_modes(
+        include_str!("../../../planets/bytes/tests/views.vita"),
+        "true\n",
+    );
+    assert_modes(
+        include_str!("../../../planets/bytes/tests/buffer.vita"),
+        "true\n",
+    );
+    assert_modes(
+        include_str!("../../../planets/bytes/tests/cursor.vita"),
+        "true\ntrue\ntrue\n",
+    );
+}
+
+#[test]
+fn packed_receiver_is_captured_before_evaluating_arguments() {
+    assert_modes(
+        r#"
+        #stdlib::bytes;
+        $b = bytes::Buffer::from_utf8("a");
+        b.push({ b = bytes::Buffer::from_utf8("b"); 99u64 }).unwrap();
+        print(b.to_utf8().unwrap());
+        b.push({ b = bytes::Buffer::from_utf8("d"); 300u64 });
+        print(b.to_utf8().unwrap());
+    "#,
+        "ac\nd\n",
     );
 }

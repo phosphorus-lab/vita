@@ -1,0 +1,265 @@
+#stdlib::octets;
+#stdlib::storage;
+#bytes;
+
+// Storage length is the allocated capacity. Only the logical prefix is exposed.
+@struct Buffer { raw: octets::Storage, length: usize }
+
+impl Buffer {
+    @fn empty() -> Buffer { .{ raw = octets::zero(0), length = 0 } }
+
+    // An optional zero-filled length preserves the original constructor.
+    @fn new(lengths: usize...) -> Buffer {
+        ? lengths.len() == 0 { return Buffer::empty(); }
+        ? lengths.len() > 1 { return error("Buffer::new expects zero or one length").unwrap(); }
+        $length = lengths[0];
+        .{ raw = octets::zero(length), length = storage::copy(length) }
+    }
+    @fn with_capacity(capacity: usize) -> Buffer {
+        .{ raw = octets::zero(capacity), length = 0 }
+    }
+
+    @fn from_hex(hex: str) -> Result<Buffer, str> {
+        ? hex.byte_len() % 2 != 0 { return Result::Err("invalid hex"); }
+        $raw = octets::from_hex(hex);
+        $length = octets::len(raw);
+        ? length != hex.byte_len() / 2 { return Result::Err("invalid hex"); }
+        Result::Ok(.{ raw = raw, length = length })
+    }
+
+    @fn from_utf8(text: str) -> Buffer {
+        .{ raw = octets::from_text(text), length = text.byte_len() }
+    }
+
+    @fn from_byte(value: u64) -> Result<Buffer, str> {
+        write_buffer(Buffer::new(1), 0, 1, value, false)
+    }
+
+    @fn len() -> usize { storage::copy(.length) }
+    @fn is_empty() -> bool { .length == 0 }
+    @fn capacity() -> usize { octets::len(.raw) }
+
+    @fn freeze() -> bytes::Bytes {
+        bytes::Bytes { raw = storage::copy(.raw), start = 0, length = storage::copy(.length) }
+    }
+
+    @fn to_hex() -> str { .freeze().to_hex() }
+    @fn to_utf8() -> Result<str, str> { .freeze().to_utf8() }
+
+    @fn slice(from: usize, to: usize) -> Result<Buffer, str> {
+        ? from > to || to > .length { return Result::Err("byte range out of bounds"); }
+        Result::Ok(.{ raw = octets::slice(.raw, from, to), length = to - from })
+    }
+
+    @fn concat(right: Buffer) -> Buffer {
+        $left_raw = used_storage(.raw, .length);
+        $right_raw = used_storage(right.raw, right.length);
+        .{ raw = octets::concat(left_raw, right_raw), length = .length + right.length }
+    }
+
+    @fn reserve(additional: usize) {
+        $required = .length + additional;
+        $capacity = .capacity();
+        ? required > capacity {
+            $new_capacity = required;
+            // The octet descriptor reserves the high bit and eight bytes for ownership.
+            $max_capacity: usize = 9223372036854775799;
+            ? capacity <= max_capacity / 2 {
+                $doubled = capacity * 2;
+                ? doubled > new_capacity { new_capacity = doubled; }
+            }
+            ? new_capacity < 8 { new_capacity = 8; }
+            $used = used_storage(.raw, .length);
+            .raw = octets::concat(used, octets::zero(new_capacity - .length));
+        }
+    }
+
+    @fn truncate(length: usize) {
+        ? length < .length { .length = storage::copy(length); }
+    }
+
+    @fn clear() { .length = 0; }
+
+    @fn resize(length: usize) {
+        ? length > .length {
+            .reserve(length - .length);
+            $raw = .take_storage();
+            $index = .length;
+            * index < length {
+                raw = octets::write(raw, index, 1, 0, false);
+                index += 1;
+            }
+            .raw = raw;
+        }
+        .length = storage::copy(length);
+    }
+
+    @fn push(value: u64) -> Result<bool, str> {
+        ? value > 255 { return Result::Err("value does not fit in byte width"); }
+        .reserve(1);
+        $index = .length;
+        $raw = .take_storage();
+        .raw = octets::write(raw, index, 1, value, false);
+        .length = index + 1;
+        Result::Ok(true)
+    }
+
+    @fn pop() -> Result<u64, str> {
+        ? .length == 0 { return Result::Err("byte range out of bounds"); }
+        .length -= 1;
+        Result::Ok(octets::read(.raw, .length, 1, false))
+    }
+
+    @fn append(data: bytes::Bytes) {
+        ? data.length == 0 { return; }
+        .reserve(data.length);
+        $raw = .take_storage();
+        $index: usize = 0;
+        * index < data.length {
+            $value = octets::read(data.raw, data.start + index, 1, false);
+            raw = octets::write(raw, .length + index, 1, value, false);
+            index += 1;
+        }
+        .raw = raw;
+        .length += data.length;
+    }
+
+    @fn insert(index: usize, value: u64) -> Result<bool, str> {
+        ? index > .length { return Result::Err("byte range out of bounds"); }
+        ? value > 255 { return Result::Err("value does not fit in byte width"); }
+        .reserve(1);
+        $raw = .take_storage();
+        $at = .length;
+        * at > index {
+            $byte = octets::read(raw, at - 1, 1, false);
+            raw = octets::write(raw, at, 1, byte, false);
+            at -= 1;
+        }
+        .raw = octets::write(raw, index, 1, value, false);
+        .length += 1;
+        Result::Ok(true)
+    }
+
+    @fn remove(index: usize) -> Result<u64, str> {
+        ? index >= .length { return Result::Err("byte range out of bounds"); }
+        $raw = .take_storage();
+        $removed = octets::read(raw, index, 1, false);
+        $at = index + 1;
+        * at < .length {
+            $value = octets::read(raw, at, 1, false);
+            raw = octets::write(raw, at - 1, 1, value, false);
+            at += 1;
+        }
+        .raw = raw;
+        .length -= 1;
+        Result::Ok(removed)
+    }
+
+    @fn fill(value: u64) -> Result<bool, str> {
+        ? value > 255 { return Result::Err("value does not fit in byte width"); }
+        $raw = .take_storage();
+        $index: usize = 0;
+        * index < .length {
+            raw = octets::write(raw, index, 1, value, false);
+            index += 1;
+        }
+        .raw = raw;
+        Result::Ok(true)
+    }
+
+    @fn get(index: usize) -> Result<u64, str> { .read(index, 1, false) }
+
+    @fn set(index: usize, value: u64) -> Result<bool, str> {
+        ? index >= .length { return Result::Err("byte range out of bounds"); }
+        ? value > 255 { return Result::Err("value does not fit in byte width"); }
+        $raw = .take_storage();
+        .raw = octets::write(raw, index, 1, value, false);
+        Result::Ok(true)
+    }
+
+    // Release this field's storage before the write so unique buffers can update in place.
+    fn take_storage() -> octets::Storage {
+        $raw = storage::copy(.raw);
+        .raw = octets::zero(0);
+        raw
+    }
+
+    fn fits(offset: usize, width: usize) -> bool { range_fits(.length, offset, width) }
+
+    fn read(offset: usize, width: usize, little: bool) -> Result<u64, str> {
+        ? !.fits(offset, width) { return Result::Err("byte range out of bounds"); }
+        Result::Ok(octets::read(.raw, offset, width, little))
+    }
+
+    fn write(offset: usize, width: usize, value: u64, little: bool) -> Result<Buffer, str> {
+        write_buffer(Buffer { raw = .raw, length = .length }, offset, width, value, little)
+    }
+
+    @fn read_u8(offset: usize) -> Result<u64, str> { .read(offset, 1, false) }
+    @fn read_u16_le(offset: usize) -> Result<u64, str> { .read(offset, 2, true) }
+    @fn read_u16_be(offset: usize) -> Result<u64, str> { .read(offset, 2, false) }
+    @fn read_u32_le(offset: usize) -> Result<u64, str> { .read(offset, 4, true) }
+    @fn read_u32_be(offset: usize) -> Result<u64, str> { .read(offset, 4, false) }
+    @fn read_u64_le(offset: usize) -> Result<u64, str> { .read(offset, 8, true) }
+    @fn read_u64_be(offset: usize) -> Result<u64, str> { .read(offset, 8, false) }
+
+    @fn write_u8(offset: usize, value: u64) -> Result<Buffer, str> { .write(offset, 1, value, false) }
+    @fn write_u16_le(offset: usize, value: u64) -> Result<Buffer, str> { .write(offset, 2, value, true) }
+    @fn write_u16_be(offset: usize, value: u64) -> Result<Buffer, str> { .write(offset, 2, value, false) }
+    @fn write_u32_le(offset: usize, value: u64) -> Result<Buffer, str> { .write(offset, 4, value, true) }
+    @fn write_u32_be(offset: usize, value: u64) -> Result<Buffer, str> { .write(offset, 4, value, false) }
+    @fn write_u64_le(offset: usize, value: u64) -> Result<Buffer, str> { .write(offset, 8, value, true) }
+    @fn write_u64_be(offset: usize, value: u64) -> Result<Buffer, str> { .write(offset, 8, value, false) }
+}
+
+fn used_storage(raw: octets::Storage, length: usize) -> octets::Storage {
+    ? length == octets::len(raw) { return raw; }
+    octets::slice(raw, 0, length)
+}
+
+fn range_fits(length: usize, offset: usize, width: usize) -> bool {
+    (width == 1 || width == 2 || width == 4 || width == 8) &&
+        offset <= length && width <= length - offset
+}
+
+fn word_fits(width: usize, value: u64) -> bool {
+    width == 8 || (width == 1 && value <= 255) ||
+        (width == 2 && value <= 65535) || (width == 4 && value <= 4294967295)
+}
+
+fn write_buffer(data: Buffer, offset: usize, width: usize, value: u64, little: bool) -> Result<Buffer, str> {
+    $length = storage::copy(data.length);
+    ? !range_fits(length, offset, width) { return Result::Err("byte range out of bounds"); }
+    ? !word_fits(width, value) { return Result::Err("value does not fit in byte width"); }
+    $raw = data.raw;
+    Result::Ok(Buffer { raw = octets::write(raw, offset, width, value, little), length = length })
+}
+
+// Function forms preserve the public module API.
+@fn error(reason: str) -> Result<Buffer, str> { Result::Err(reason) }
+@fn empty() -> Buffer { Buffer::empty() }
+@fn new(length: usize) -> Buffer { Buffer::new(length) }
+@fn from_hex(hex: str) -> Result<Buffer, str> { Buffer::from_hex(hex) }
+@fn from_utf8(text: str) -> Buffer { Buffer::from_utf8(text) }
+@fn from_byte(value: u64) -> Result<Buffer, str> { Buffer::from_byte(value) }
+@fn len(data: Buffer) -> usize { data.len() }
+@fn to_hex(data: Buffer) -> str { data.to_hex() }
+@fn to_utf8(data: Buffer) -> Result<str, str> { data.to_utf8() }
+@fn slice(data: Buffer, from: usize, to: usize) -> Result<Buffer, str> { data.slice(from, to) }
+@fn concat(left: Buffer, right: Buffer) -> Buffer { left.concat(right) }
+
+@fn read_u8(data: Buffer, offset: usize) -> Result<u64, str> { data.read_u8(offset) }
+@fn read_u16_le(data: Buffer, offset: usize) -> Result<u64, str> { data.read_u16_le(offset) }
+@fn read_u16_be(data: Buffer, offset: usize) -> Result<u64, str> { data.read_u16_be(offset) }
+@fn read_u32_le(data: Buffer, offset: usize) -> Result<u64, str> { data.read_u32_le(offset) }
+@fn read_u32_be(data: Buffer, offset: usize) -> Result<u64, str> { data.read_u32_be(offset) }
+@fn read_u64_le(data: Buffer, offset: usize) -> Result<u64, str> { data.read_u64_le(offset) }
+@fn read_u64_be(data: Buffer, offset: usize) -> Result<u64, str> { data.read_u64_be(offset) }
+
+@fn write_u8(data: Buffer, offset: usize, value: u64) -> Result<Buffer, str> { write_buffer(data, offset, 1, value, false) }
+@fn write_u16_le(data: Buffer, offset: usize, value: u64) -> Result<Buffer, str> { write_buffer(data, offset, 2, value, true) }
+@fn write_u16_be(data: Buffer, offset: usize, value: u64) -> Result<Buffer, str> { write_buffer(data, offset, 2, value, false) }
+@fn write_u32_le(data: Buffer, offset: usize, value: u64) -> Result<Buffer, str> { write_buffer(data, offset, 4, value, true) }
+@fn write_u32_be(data: Buffer, offset: usize, value: u64) -> Result<Buffer, str> { write_buffer(data, offset, 4, value, false) }
+@fn write_u64_le(data: Buffer, offset: usize, value: u64) -> Result<Buffer, str> { write_buffer(data, offset, 8, value, true) }
+@fn write_u64_be(data: Buffer, offset: usize, value: u64) -> Result<Buffer, str> { write_buffer(data, offset, 8, value, false) }

@@ -453,6 +453,7 @@ impl Interpreter<'_, '_> {
             .enumerate()
             .filter(|&(ordinal, value)| {
                 matches!(value, Value::Cell(..) | Value::CellMap(..))
+                    && !(ordinal == 0 && callee.transfers_buffer_receiver())
                     && !callee.consumes_octet_parameter(ordinal)
             })
             .map(|(_, value)| value.clone())
@@ -1295,6 +1296,37 @@ impl Interpreter<'_, '_> {
                 arguments,
                 shared,
             } => {
+                if let CellReceiver::Place { local, path } = receiver
+                    && path.is_empty()
+                    && let ReceiverCallee::Function(function) = callee
+                    && self.program.functions[*function].transfers_buffer_receiver()
+                {
+                    let Some(Value::CellMap(original, grant)) = locals[*local].clone() else {
+                        unreachable!("checked Buffer receiver")
+                    };
+                    let mut values = vec![Value::CellMap(original.clone(), *shared || grant)];
+                    for argument in arguments {
+                        values.push(self.expression(argument, locals)?);
+                    }
+                    // Arguments can rebind the receiver. Keep the old snapshot
+                    // for conditional writeback when that actually happened.
+                    let snapshot = if matches!(&locals[*local], Some(Value::CellMap(current, g)) if *g == grant && Rc::ptr_eq(current, &original))
+                    {
+                        locals[*local] = None;
+                        drop(original);
+                        None
+                    } else {
+                        Some(original)
+                    };
+                    let (result, receiver) = self.call_values(*function, values)?;
+                    let Some(Value::CellMap(updated, _)) = receiver else {
+                        unreachable!("checked Buffer writeback")
+                    };
+                    if snapshot.is_none_or(|old| !Rc::ptr_eq(&old, &updated)) {
+                        locals[*local] = Some(Value::CellMap(updated, grant));
+                    }
+                    return Ok(result);
+                }
                 let (receiver, destination) = match receiver {
                     CellReceiver::Place { local, path } => {
                         let Some(Value::CellMap(root, granted)) = locals[*local].clone() else {

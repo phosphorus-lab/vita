@@ -1,0 +1,148 @@
+#bytes;
+#stdlib::octets;
+#stdlib::storage;
+
+// A position within a bounded byte view. Ordinary cursor bindings are independent.
+@struct Cursor { data: bytes::Bytes, offset: usize }
+
+// Capture fresh cells while retaining the same immutable payload.
+fn snapshot(data: bytes::Bytes) -> bytes::Bytes {
+    bytes::Bytes {
+        raw = storage::copy(data.raw),
+        start = storage::copy(data.start),
+        length = storage::copy(data.length),
+    }
+}
+
+impl Cursor {
+    @fn new(data: bytes::Bytes) -> Cursor { .{ data = snapshot(data), offset = 0 } }
+    @fn bytes() -> bytes::Bytes { snapshot(.data) }
+    @fn position() -> usize { storage::copy(.offset) }
+    @fn remaining() -> usize { .data.length - .offset }
+
+    @fn seek(position: usize) -> Result<bool, str> {
+        ? position > .data.length { return Result::Err("byte range out of bounds"); }
+        .offset = storage::copy(position);
+        Result::Ok(true)
+    }
+
+    @fn skip(count: usize) -> Result<bool, str> {
+        ? count > .remaining() { return Result::Err("byte range out of bounds"); }
+        .offset += count;
+        Result::Ok(true)
+    }
+
+    @fn rewind() { .offset = 0; }
+
+    @fn peek(count: usize) -> Result<bytes::Bytes, str> {
+        ? count > .remaining() { return Result::Err("byte range out of bounds"); }
+        .data.slice(.offset, .offset + count)
+    }
+
+    @fn read_bytes(count: usize) -> Result<bytes::Bytes, str> {
+        ? count > .remaining() { return Result::Err("byte range out of bounds"); }
+        $value = .data.slice(.offset, .offset + count);
+        .offset += count;
+        value
+    }
+
+    @fn write_bytes(source: bytes::Bytes) -> Result<bool, str> {
+        ? source.length > .remaining() { return Result::Err("byte range out of bounds"); }
+        $raw = .data.raw;
+        $at = 0usize;
+        $start = .data.start + .offset;
+        * at < source.length {
+            $width = source.length - at;
+            ? width > 8 { width = 8; }
+            $word = octets::read(source.raw, source.start + at, width, false);
+            raw = octets::write(raw, start + at, width, word, false);
+            at += width;
+        }
+        .data = bytes::Bytes { raw = raw, start = .data.start, length = .data.length };
+        .offset += source.length;
+        Result::Ok(true)
+    }
+
+    fn read_word(width: usize, little: bool) -> Result<u64, str> {
+        ? width > .remaining() { return Result::Err("byte range out of bounds"); }
+        $word = octets::read(.data.raw, .data.start + .offset, width, little);
+        .offset += width;
+        Result::Ok(word)
+    }
+
+    fn write_word(width: usize, value: u64, little: bool) -> Result<bool, str> {
+        ? width > .remaining() { return Result::Err("byte range out of bounds"); }
+        ? (width == 1 && value > 255) || (width == 2 && value > 65535) || (width == 4 && value > 4294967295) {
+            return Result::Err("value does not fit in byte width");
+        }
+        $raw = octets::write(.data.raw, .data.start + .offset, width, value, little);
+        .data = bytes::Bytes { raw = raw, start = .data.start, length = .data.length };
+        .offset += width;
+        Result::Ok(true)
+    }
+
+    @fn read_u8() -> Result<u64, str> { .read_word(1, false) }
+    @fn write_u8(value: u64) -> Result<bool, str> { .write_word(1, value, false) }
+
+    @fn read_i8() -> Result<i64, str> {
+        .read_word(1, false) => {
+            Result::Ok(word) => Result::Ok(octets::i8_from_bits(word)),
+            Result::Err(error) => Result::Err(error),
+        }
+    }
+    @fn write_i8(value: i64) -> Result<bool, str> {
+        ? .remaining() == 0 { return Result::Err("byte range out of bounds"); }
+        ? value < -128 || value > 127 { return Result::Err("value does not fit in byte width"); }
+        .write_word(1, octets::i8_to_bits(value), false)
+    }
+
+    @fn read_u16_le() -> Result<u64, str> { .read_word(2, true) }
+    @fn write_u16_le(value: u64) -> Result<bool, str> { .write_word(2, value, true) }
+
+    @fn read_u16_be() -> Result<u64, str> { .read_word(2, false) }
+    @fn write_u16_be(value: u64) -> Result<bool, str> { .write_word(2, value, false) }
+
+    @fn read_u32_le() -> Result<u64, str> { .read_word(4, true) }
+    @fn write_u32_le(value: u64) -> Result<bool, str> { .write_word(4, value, true) }
+
+    @fn read_u32_be() -> Result<u64, str> { .read_word(4, false) }
+    @fn write_u32_be(value: u64) -> Result<bool, str> { .write_word(4, value, false) }
+
+    @fn read_u64_le() -> Result<u64, str> { .read_word(8, true) }
+    @fn write_u64_le(value: u64) -> Result<bool, str> { .write_word(8, value, true) }
+
+    @fn read_u64_be() -> Result<u64, str> { .read_word(8, false) }
+    @fn write_u64_be(value: u64) -> Result<bool, str> { .write_word(8, value, false) }
+
+    @fn read_f32_le() -> Result<f32, str> {
+        .read_word(4, true) => {
+            Result::Ok(word) => Result::Ok(octets::f32_from_bits(word)),
+            Result::Err(error) => Result::Err(error),
+        }
+    }
+    @fn write_f32_le(value: f32) -> Result<bool, str> { .write_word(4, octets::f32_to_bits(value), true) }
+
+    @fn read_f32_be() -> Result<f32, str> {
+        .read_word(4, false) => {
+            Result::Ok(word) => Result::Ok(octets::f32_from_bits(word)),
+            Result::Err(error) => Result::Err(error),
+        }
+    }
+    @fn write_f32_be(value: f32) -> Result<bool, str> { .write_word(4, octets::f32_to_bits(value), false) }
+
+    @fn read_f64_le() -> Result<f64, str> {
+        .read_word(8, true) => {
+            Result::Ok(word) => Result::Ok(octets::f64_from_bits(word)),
+            Result::Err(error) => Result::Err(error),
+        }
+    }
+    @fn write_f64_le(value: f64) -> Result<bool, str> { .write_word(8, octets::f64_to_bits(value), true) }
+
+    @fn read_f64_be() -> Result<f64, str> {
+        .read_word(8, false) => {
+            Result::Ok(word) => Result::Ok(octets::f64_from_bits(word)),
+            Result::Err(error) => Result::Err(error),
+        }
+    }
+    @fn write_f64_be(value: f64) -> Result<bool, str> { .write_word(8, octets::f64_to_bits(value), false) }
+}

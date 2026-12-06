@@ -4149,6 +4149,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.line(format!("call void @__vita_cell_retain(ptr {original})"));
                 self.track_map(&original);
                 let permission = if *shared { "true" } else { &grant };
+                let mut snapshot = original.clone();
                 let (result, changed, leases) = match callee {
                     ReceiverCallee::Function(function) => {
                         let method = &self.program.functions[*function];
@@ -4161,6 +4162,28 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                             self.call_arguments(arguments, &mut args, None, None, |ordinal| {
                                 method.consumes_octet_parameter(ordinal + 1)
                             })?;
+                        if method.transfers_buffer_receiver()
+                            && let Some((local, _, None)) = &target
+                        {
+                            // Capture precedes argument evaluation. Transfer the local's
+                            // reference only if it still denotes the captured binding.
+                            let current = self.load_cell_handle(*local);
+                            let (pointer, current_grant) = self.cell_pointer_and_grant(&current);
+                            let same = self.value(format!("icmp eq ptr {pointer}, {original}"));
+                            let same_grant =
+                                self.value(format!("icmp eq i1 {current_grant}, {grant}"));
+                            let transfer = self.value(format!("and i1 {same}, {same_grant}"));
+                            let take = self.fresh_label();
+                            let ready = self.fresh_label();
+                            self.conditional(&transfer, &take, &ready);
+                            self.label(&take);
+                            self.release_slot(*local);
+                            self.line(format!("call void @__vita_array_release(ptr {original})"));
+                            self.branch(&ready);
+                            self.label(&ready);
+                            snapshot = self
+                                .value(format!("select i1 {transfer}, ptr null, ptr {original}"));
+                        }
                         let layout = abi_result(method);
                         let symbol = self.function_reference(*function);
                         let pair =
@@ -4199,7 +4222,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 };
                 if let Some((local, root, projected)) = target {
                     let root_type = &self.function.locals[local].ty;
-                    let different = self.value(format!("icmp ne ptr {original}, {changed}"));
+                    let different = self.value(format!("icmp ne ptr {snapshot}, {changed}"));
                     let writeback = self.fresh_label();
                     let forget = self.fresh_label();
                     let done = self.fresh_label();
@@ -4230,7 +4253,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                     self.line(format!("call void @__vita_array_release(ptr {changed})"));
                 }
                 self.release_leases(leases);
-                self.line(format!("call void @__vita_array_release(ptr {original})"));
+                self.line(format!("call void @__vita_array_release(ptr {snapshot})"));
                 result
             }
             ExpressionKind::Parallel { function, args } => {

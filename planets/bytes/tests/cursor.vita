@@ -1,0 +1,104 @@
+#stdlib::bytes;
+
+fn fails<T>(result: Result<T, str>, message: str) -> bool {
+    result => { Result::Ok(_) => false, Result::Err(actual) => actual == message }
+}
+
+fn check_cursor() -> bool {
+    $data = bytes::Bytes::from_hex("aa0102030405060708090a00000000bb").unwrap();
+    $view = data.slice(1, 15).unwrap();
+    $cursor = bytes::Cursor::new(view);
+    $copy = cursor;
+    $range = "byte range out of bounds";
+    $peeked = cursor.peek(2).unwrap().to_hex() == "0102" && cursor.position() == 0;
+    $read = cursor.read_bytes(2).unwrap().to_hex() == "0102" && cursor.position() == 2;
+    $advance = cursor.skip(2).unwrap() && cursor.position() == 4 && cursor.remaining() == 10;
+    $failures = fails(cursor.seek(18446744073709551615), range) &&
+        fails(cursor.skip(18446744073709551615), range) &&
+        fails(cursor.peek(11), range) && fails(cursor.read_bytes(11), range) &&
+        fails(cursor.write_bytes(data), range) && cursor.position() == 4 &&
+        cursor.bytes().compare(view) == 0;
+    $overlap = view.slice(0, 10).unwrap();
+    $wrote = cursor.write_bytes(overlap).unwrap() && cursor.position() == 14 &&
+        cursor.bytes().to_hex() == "010203040102030405060708090a";
+    $end = cursor.peek(0).unwrap().is_empty() && cursor.read_bytes(0).unwrap().is_empty() &&
+        cursor.write_bytes(bytes::Bytes::new()).unwrap() &&
+        fails(cursor.read_u8(), range) && fails(cursor.write_u8(1), range);
+    cursor.rewind();
+    peeked && read && advance && failures && wrote && end && cursor.position() == 0 &&
+        copy.position() == 0 && copy.bytes().compare(view) == 0 &&
+        data.to_hex() == "aa0102030405060708090a00000000bb"
+}
+
+fn check_shared_receiver() -> bool {
+    $input = bytes::Bytes::from_hex("010203").unwrap();
+    $cursor = bytes::Cursor::new(input);
+    $alias = cursor;
+    $snapshot = cursor.bytes();
+    $peeked = cursor.peek(3).unwrap();
+    $independent = bytes::Cursor::new(snapshot);
+    $position = cursor.position();
+    $wrote = (&cursor).write_u8(42).unwrap() && cursor.position() == 1 &&
+        alias.position() == 1 && alias.bytes().to_hex() == "2a0203" && position == 0;
+    $read_position = cursor.position();
+    $seek_position = 1usize;
+    $seeker = bytes::Cursor::new(input);
+    $read = (&cursor).read_u8().unwrap() == 2 && alias.position() == 2 && read_position == 1 &&
+        seeker.seek(seek_position).unwrap() && (&seeker).read_u8().unwrap() == 2 && seek_position == 1;
+    $read_view = (&cursor).read_bytes(1).unwrap();
+    (&cursor).rewind();
+    $wrote_again = (&cursor).write_bytes(input).unwrap() && alias.position() == 3;
+    wrote && read && wrote_again && independent.position() == 0 &&
+        input.to_hex() == "010203" && snapshot.compare(input) == 0 && peeked.compare(input) == 0 &&
+        independent.bytes().compare(input) == 0 && read_view.to_hex() == "03"
+}
+
+fn check_words() -> bool {
+    $view = bytes::Bytes::from_hex("00000000000000000000000000000000").unwrap();
+    $cursor = bytes::Cursor::new(view);
+    $overflow = "value does not fit in byte width";
+    $range = "byte range out of bounds";
+    $rejected = fails(cursor.write_u8(256), overflow) &&
+        fails(cursor.write_i8(-129), overflow) && fails(cursor.write_i8(128), overflow) &&
+        fails(cursor.write_u16_be(65536), overflow) &&
+        fails(cursor.write_u32_le(4294967296), overflow) &&
+        cursor.position() == 0 && cursor.bytes().compare(view) == 0;
+    $wrote = cursor.write_i8(-128).unwrap() && cursor.write_u8(255).unwrap() &&
+        cursor.write_u16_be(258).unwrap() && cursor.write_u32_le(16909060).unwrap() &&
+        cursor.write_u64_be(18446744073709551615).unwrap() && cursor.remaining() == 0 &&
+        cursor.bytes().to_hex() == "80ff010204030201ffffffffffffffff";
+    cursor.rewind();
+    $read = cursor.read_i8().unwrap() == -128 && cursor.read_u8().unwrap() == 255 &&
+        cursor.read_u16_le().unwrap() == 513 && cursor.read_u32_be().unwrap() == 67305985 &&
+        cursor.read_u64_le().unwrap() == 18446744073709551615 &&
+        fails(cursor.read_u16_be(), range) && cursor.position() == 16;
+    rejected && wrote && read
+}
+
+fn check_floats() -> bool {
+    $view = bytes::Bytes::from_hex("000000000000000000000000").unwrap();
+    $cursor = bytes::Cursor::new(view);
+    $wrote = cursor.write_f32_le(1.5).unwrap() && cursor.write_f64_be(-2.5).unwrap() &&
+        cursor.bytes().to_hex() == "0000c03fc004000000000000";
+    cursor.rewind();
+    $read = cursor.read_f32_le().unwrap() == 1.5 && cursor.read_f64_be().unwrap() == -2.5;
+    $nan = bytes::Bytes::from_hex("7fc01234").unwrap();
+    $zero = bytes::Bytes::from_hex("0000000000000080").unwrap();
+    $nan_round_trip = bytes::encode_f32_be(bytes::decode_f32_be(nan).unwrap()).unwrap();
+    $zero_round_trip = bytes::encode_f64_le(bytes::decode_f64_le(zero).unwrap()).unwrap();
+    $swapped = bytes::encode_f64_be(bytes::decode_f64_le(zero).unwrap()).unwrap();
+    wrote && read && nan_round_trip.compare(nan) == 0 &&
+        zero_round_trip.compare(zero) == 0 && swapped.to_hex() == "8000000000000000" &&
+        bytes::encode_u16_le(258).unwrap().to_hex() == "0201" &&
+        bytes::decode_i8(bytes::encode_i8(127).unwrap()).unwrap() == 127 &&
+        bytes::decode_i8(bytes::encode_i8(-128).unwrap()).unwrap() == -128 &&
+        fails(bytes::encode_i8(-129), "value does not fit in byte width") &&
+        fails(bytes::encode_i8(128), "value does not fit in byte width") &&
+        bytes::decode_u32_be(bytes::encode_u32_be(4294967295).unwrap()).unwrap() == 4294967295 &&
+        bytes::decode_u64_le(bytes::encode_u64_le(42).unwrap()).unwrap() == 42 &&
+        fails(bytes::decode_f64_be(nan), "byte range out of bounds")
+}
+
+print(check_cursor() && check_shared_receiver());
+print(check_words());
+print(check_floats());

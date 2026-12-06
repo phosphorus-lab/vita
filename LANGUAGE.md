@@ -425,6 +425,9 @@ An import starts with `#` and uses `::` between path segments. `#stdlib::io;` bi
 
 A brace group imports several names from the same path. `#network::{http, https};` has the same effect as `#network::http;` followed by `#network::https;`.
 
+A module can publish the public declarations of a sibling with `@#sibling;`. Importers can use those declarations through the publishing module. Private declarations stay local, and two different definitions exported under the same name in the same namespace produce a diagnostic.
+
+
 ## Automatic free at last use
 
 During normal execution, Vita frees a value once, when the last live reference to its cell ends. A reference remains live while a later operation can use it to read or update the value, pass access to a call, or form another reference. A call keeps the access it receives live through its return. In `b = c;`, the source reference is the current one held by `c`, and subsequent uses of `b` apply to its new cell.

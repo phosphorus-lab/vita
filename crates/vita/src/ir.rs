@@ -317,6 +317,31 @@ pub struct Function {
 }
 
 impl Function {
+    /// Packed Buffer methods contain no callbacks or destructors that can
+    /// observe the lifetime of the compiler's private receiver lease.
+    pub fn transfers_buffer_receiver(&self) -> bool {
+        if !self.receiver {
+            return false;
+        }
+        let Some((owner, method)) = self.name.rsplit_once(':') else {
+            return false;
+        };
+        owner.starts_with("#method:#m")
+            && owner.ends_with(".#packed.Buffer")
+            && matches!(
+                method,
+                "reserve"
+                    | "resize"
+                    | "push"
+                    | "append"
+                    | "insert"
+                    | "remove"
+                    | "fill"
+                    | "set"
+                    | "take_storage"
+            )
+    }
+
     /// These by-value helpers implement the private packed buffer. Their buffer argument
     /// can be transferred: they only inspect it or forward it to the checked write kernel.
     /// Keep ordinary call leases for user functions, methods and every other parameter.
@@ -339,7 +364,7 @@ impl Function {
         module.ends_with(".#packed")
             && module == owner
             && matches!(fields.as_slice(),
-                [(field, Type::Cell(Scalar::Octets))] if field == "raw")
+                [(field, Type::Cell(Scalar::Octets)), (_, Type::Cell(Scalar::Usize))] if field == "raw")
             && matches!(
                 function,
                 "write_buffer"
@@ -568,6 +593,12 @@ pub enum OctetOp {
     Slice,
     Concat,
     ToText,
+    I8ToBits,
+    I8FromBits,
+    F32ToBits,
+    F32FromBits,
+    F64ToBits,
+    F64FromBits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

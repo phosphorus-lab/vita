@@ -24,7 +24,7 @@ pub(super) fn evaluate(
     values: &mut [Value],
     span: Span,
 ) -> Result<Value, RuntimeError> {
-    use Value::{Boolean, Integer, Octets, Text};
+    use Value::{Boolean, F32, F64, Integer, Octets, Text};
     // Public wrappers report range errors before calling these kernels. At the ABI,
     // an invalid range returns zero (read) or an empty buffer (write/slice).
     let word_range = |offset: i128, width: i128, len: usize| {
@@ -121,6 +121,12 @@ pub(super) fn evaluate(
         (OctetOp::ToText, [Octets(bytes)]) => {
             Text(Rc::from(std::str::from_utf8(bytes).unwrap_or("")))
         }
+        (OctetOp::I8ToBits, [Integer(n)]) => Integer((*n as u8).into()),
+        (OctetOp::I8FromBits, [Integer(n)]) => Integer((*n as i8).into()),
+        (OctetOp::F32ToBits, [F32(n)]) => Integer(n.to_bits().into()),
+        (OctetOp::F32FromBits, [Integer(n)]) => F32(f32::from_bits(*n as u32)),
+        (OctetOp::F64ToBits, [F64(n)]) => Integer(n.to_bits().into()),
+        (OctetOp::F64FromBits, [Integer(n)]) => F64(f64::from_bits(*n as u64)),
         _ => unreachable!("checked octets signature"),
     })
 }

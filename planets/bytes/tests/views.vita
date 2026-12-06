@@ -1,0 +1,56 @@
+#stdlib::bytes;
+
+fn rejects<T>(result: Result<T, str>, reason: str) -> bool {
+    result => {
+        Result::Ok(_) => false,
+        Result::Err(actual) => actual == reason,
+    }
+}
+
+fn verify() -> bool {
+    $empty = bytes::Bytes::new();
+    $source = bytes::Bytes::from_hex("00C3a961626162FF").unwrap();
+    $view = source.slice(1, 7).unwrap();
+    $inner = view.slice(2, 6).unwrap();
+    $pair = view.split(2).unwrap();
+    $before = view.split(0).unwrap();
+    $after = view.split(view.len()).unwrap();
+    $prefix = bytes::Bytes::from_utf8("ab");
+    $suffix = bytes::Bytes::from_utf8("b");
+    $invalid = source.slice(2, 3).unwrap();
+    $empty_view = source.slice(8, 8).unwrap();
+    $basics = empty.is_empty() && empty.len() == 0 &&
+    source.len() == 8 && source.to_hex() == "00c3a961626162ff" &&
+    source.get(0).unwrap() == 0 && source.get(7).unwrap() == 255 &&
+    view.len() == 6 && view.get(0).unwrap() == 195 &&
+    inner.to_hex() == "61626162" && inner.to_utf8().unwrap() == "abab" &&
+    pair.left.to_utf8().unwrap() == "é" && pair.right.compare(inner) == 0 &&
+    pair.left.concat(pair.right).compare(view) == 0 &&
+    empty.concat(inner).compare(inner.concat(empty)) == 0 &&
+    before.left.is_empty() && before.right.compare(view) == 0 &&
+    after.right.is_empty() && after.left.compare(view) == 0 &&
+    empty_view.to_utf8().unwrap() == "" && empty_view.to_hex() == "";
+
+    $search = inner.starts_with(prefix) && inner.ends_with(suffix) &&
+    !inner.starts_with(view) && !inner.ends_with(view) &&
+    inner.find(prefix).unwrap() == 0 && inner.find(suffix).unwrap() == 1 &&
+    view.find(prefix).unwrap() == 2 && inner.find(empty).unwrap() == 0 &&
+    inner.contains(prefix) && !inner.contains(view) &&
+    rejects(empty.find(suffix), "byte sequence not found") &&
+    inner.starts_with(empty) && inner.ends_with(empty) &&
+    prefix.compare(inner) == -1 && inner.compare(prefix) == 1 &&
+    source.slice(7, 8).unwrap().compare(suffix) == 1;
+
+    $errors = rejects(invalid.to_utf8(), "invalid UTF-8") &&
+    rejects(source.get(18446744073709551615), "byte range out of bounds") &&
+    rejects(view.slice(0, 18446744073709551615), "byte range out of bounds") &&
+    rejects(view.slice(3, 2), "byte range out of bounds") &&
+    rejects(view.split(18446744073709551615), "byte range out of bounds") &&
+    rejects(bytes::Bytes::from_hex("F"), "invalid hex") &&
+    rejects(bytes::Bytes::from_hex("0X"), "invalid hex") &&
+    bytes::Bytes::from_hex("").unwrap().is_empty();
+
+    basics && search && errors
+}
+
+print(verify());

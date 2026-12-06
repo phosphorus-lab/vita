@@ -12,6 +12,20 @@ pub(super) fn emit_runtime(output: &mut String) {
 
 impl Emitter<'_, '_> {
     pub(super) fn octet_operation(&mut self, op: OctetOp, values: &[String], span: Span) -> String {
+        let value = &values[0];
+        // The scalar ABI already represents floats as their integer bit patterns.
+        match op {
+            OctetOp::I8ToBits => return self.value(format!("and i64 {value}, 255")),
+            OctetOp::I8FromBits => {
+                let byte = self.value(format!("trunc i64 {value} to i8"));
+                return self.value(format!("sext i8 {byte} to i64"));
+            }
+            OctetOp::F32ToBits => return self.value(format!("zext i32 {value} to i64")),
+            OctetOp::F32FromBits => return self.value(format!("trunc i64 {value} to i32")),
+            OctetOp::F64ToBits | OctetOp::F64FromBits => return value.clone(),
+            _ => {}
+        }
+
         self.globals.text_storage = true;
         self.globals.octet_runtime = true;
 
@@ -25,7 +39,13 @@ impl Emitter<'_, '_> {
         }
         let (address, length) = self.octet_address_and_length(&values[0]);
         let call = match op {
-            OctetOp::Zero => unreachable!(),
+            OctetOp::Zero
+            | OctetOp::I8ToBits
+            | OctetOp::I8FromBits
+            | OctetOp::F32ToBits
+            | OctetOp::F32FromBits
+            | OctetOp::F64ToBits
+            | OctetOp::F64FromBits => unreachable!(),
             OctetOp::FromText => {
                 format!("i128 @__vita_rt_octets_copy(i64 {address}, i64 {length})")
             }

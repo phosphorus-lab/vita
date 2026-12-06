@@ -165,9 +165,7 @@ impl Checker<'_, '_> {
                 .map(|&(callee, _)| self.compiler.instances[callee].call_depth + 1)
                 .max()
                 .unwrap_or(1);
-            if self.compiler.instances.len() >= 256 {
-                return Err(Diagnostic::new(span, "function instance limit exceeded"));
-            }
+            self.compiler.check_instance_budget(span)?;
             let id = self.compiler.instances.len();
             let result = return_abi(result, false);
             self.compiler.instances.push(Instance {

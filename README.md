@@ -349,9 +349,25 @@ io::writeln(empty(items));            // false
 io::writeln(items.first().unwrap()); // echo
 ```
 
+The following reads a two-byte packet header. `Buffer::new()` starts empty,
+`Buffer::new(n)` starts with `n` zero bytes, and `with_capacity(n)` reserves space for an empty buffer.
+A frozen view keeps its bytes when the buffer changes. Both `freeze()` and
+`Bytes.slice(from, to)` share packed storage. Cursor reads and writes check the
+remaining length and advance only on success.
+
+```vita
+#stdlib::bytes;
+
+$packet = bytes::Buffer::with_capacity(2);
+packet.push(1).unwrap();
+packet.push(2).unwrap();
+$reader = bytes::Cursor::new(packet.freeze());
+print(reader.read_u16_be().unwrap()); // 258
+```
+
 | Module | Operations |
 | --- | --- |
-| `bytes` | Construct a `bytes::Buffer` from UTF-8, hex, a byte value or a zero-filled length. Call methods such as `buf.read_u16_le(offset)` and `buf.to_hex()`. Slice and concatenate buffers. Read and replace unsigned 8-, 16-, 32- and 64-bit words with checked offsets and explicit endianness for multi-byte values. Writes return the updated buffer. The by-value functions such as `bytes::write_u8(buf, offset, value)` can reuse uniquely owned storage. When another owner still needs the original bytes, the write copies the payload. |
+| `bytes` | Use `Bytes` for packed binary data, `Buffer` to build it, and `Cursor` to read or overwrite words in sequence. See the [byte view](planets/bytes/src/bytes.vita), [growable buffer](planets/bytes/src/buffer.vita), and [cursor](planets/bytes/src/cursor.vita) APIs. Existing functions such as `bytes::new(length)` and `bytes::write_u8(data, offset, value)` keep their value-returning behavior. |
 | `collections` | `List`, `Stack`, `Queue`, `HashMap` and `Set` implement `Sized` with `len()` and `is_empty()`. Lists support `prepend`, `first`, `rest` and `reverse`. Stack and queue operations include push, pop, peek and length. Hash maps and sets support lookup, insertion, removal and length. |
 | `encoding` | Encode and decode UTF-8, hex and Base64. The Base64 codec uses the standard alphabet and checks padding and unused bits. Decoders return a `Result` for invalid input. |
 | `env` | Read with `get`, test with `has`, or modify the process environment with `set` and `unset`. `get` distinguishes a missing variable from an empty value. |

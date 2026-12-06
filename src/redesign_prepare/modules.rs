@@ -77,16 +77,29 @@ fn builtin(path: &[String], bundled: bool) -> Option<Exports> {
     })
 }
 
-fn imports(p: &mut Program) -> Vec<Vec<String>> {
-    let mut paths = Vec::new();
-    p.items.retain(|i| match i {
-        Item::Import { paths: p } => {
-            paths.extend_from_slice(p);
-            false
+fn imports(p: &Program) -> Vec<Vec<String>> {
+    let mut result = Vec::new();
+    for item in &p.items {
+        if let Item::Import { paths, .. } = item {
+            result.extend_from_slice(paths);
         }
-        _ => true,
-    });
-    paths
+    }
+    result
+}
+
+fn forward_symbols(
+    target: &mut BTreeMap<String, String>,
+    source: &BTreeMap<String, String>,
+) -> Result<(), Diagnostic> {
+    for (name, symbol) in source {
+        if target
+            .insert(name.clone(), symbol.clone())
+            .is_some_and(|old| old != *symbol)
+        {
+            return Err(problem(format!("conflicting public export `{name}`")));
+        }
+    }
+    Ok(())
 }
 
 fn bind_import(map: &mut Imports, path: &[String], exports: Exports) -> Result<(), Diagnostic> {
@@ -225,10 +238,25 @@ impl Namespace {
                         this.function(f)?;
                     }
                 }
-                Item::Import { .. } => unreachable!("imports removed before linking"),
+                Item::Import { .. } => {}
             }
             this.generics.clear();
         }
+        for item in &p.items {
+            if let Item::Import {
+                public: true,
+                paths,
+            } = item
+            {
+                for path in paths {
+                    let imported = &this.imports[path.last().expect("nonempty import path")];
+                    forward_symbols(&mut exports, &imported.functions)?;
+                    forward_symbols(&mut public_types, &imported.types)?;
+                    forward_symbols(&mut public_classes, &imported.classes)?;
+                }
+            }
+        }
+        p.items.retain(|item| !matches!(item, Item::Import { .. }));
         this.block(&mut p.body)?;
         Ok(Exports {
             functions: exports,
@@ -659,7 +687,7 @@ impl<'a> Loader<'a> {
     fn module_prefix(&self, standard: Option<&Path>) -> String {
         let module = self.modules.len();
         // Only the toolchain's packed byte routines may transfer buffer ownership at a call.
-        if standard == Some(Path::new("stdlib/bytes/src/lib.vita")) {
+        if standard == Some(Path::new("stdlib/bytes/src/buffer.vita")) {
             return format!("#m{module}.#packed.");
         }
         format!("#m{module}.")
@@ -1354,6 +1382,26 @@ mod tests {
             .map_err(|e| e.for_compiler(path))
             .unwrap();
         crate::redesign::lower_with_keys(program, &loader.source, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn public_imports_forward_definitions_and_reject_name_collisions() {
+        let scratch = Scratch::new();
+        let dir = scratch.planet("exports");
+        let entry = dir.join("main.vita");
+        fs::write(
+            dir.join("first.vita"),
+            "@fn value() { 3 } fn hidden() { 4 }",
+        )
+        .unwrap();
+        fs::write(dir.join("second.vita"), "@fn value() { 5 }").unwrap();
+        let facade = dir.join("facade.vita");
+        fs::write(&facade, "@#first;").unwrap();
+        compile_path(&entry, "#facade; facade::value()", None, false).unwrap();
+        assert!(compile_path(&entry, "#facade; facade::hidden()", None, false).is_err());
+        fs::write(&facade, "@#first; @#second;").unwrap();
+        let error = compile_path(&entry, "#facade; facade::value()", None, false).unwrap_err();
+        assert!(error.to_string().contains("conflicting public export"));
     }
 
     #[test]
