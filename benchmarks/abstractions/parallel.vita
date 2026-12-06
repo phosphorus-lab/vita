@@ -1,0 +1,19 @@
+// Expand the output template to 65536 literal zeros for frame-local storage.
+#stdlib::process;
+
+fn main() {
+    $passes = i32::parse(process::arg(1)).unwrap();
+    $out = [0 /* parallel output */];
+    $check: i32 = 0;
+    $pass: i32 = 0;
+    * pass < passes {
+        $index: usize = 1;
+        * index < 65535 {
+            out[index] = 7;
+            index += 1;
+        }
+        check = (check * 5 + out[0] + out[32768] * 10 + out[65535] * 100) % 1000003;
+        pass += 1;
+    }
+    print(check);
+}

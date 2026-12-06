@@ -1,0 +1,12 @@
+#stdlib::process;
+fn consume(values: f64[], n: usize) -> f64 {
+    $i: usize = 0;
+    $s: f64 = 0.0;
+    * i < n { s += values[i]; i += 1; }
+    s
+}
+fn main() {
+    $n = usize::parse(process::arg(1)).unwrap();
+    $a: f64[] = [1.25; n];
+    print(consume(a, n));
+}

@@ -1,0 +1,8 @@
+#stdlib::{iter, process};
+
+fn main() {
+    $count = usize::parse(process::arg(1)).unwrap();
+    $values = [3; count];
+    $mapped = iter::map(values, |item: i32| item * 2);
+    print(mapped.fold(0, |acc: i32, item: i32| (acc * 5 + item) % 1000003));
+}

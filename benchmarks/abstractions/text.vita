@@ -1,0 +1,21 @@
+#stdlib::{process, string};
+
+fn main() {
+    $mode = process::arg(1);
+    $limit = i32::parse(process::arg(2)).unwrap();
+    $checksum: usize = 0;
+    $i = 0;
+    * i < limit {
+        $text = str::format("é::payload::{i}::end::é::payload::{i}::end");
+        ? mode == "replace" {
+            $result = text.replace("::", " / ");
+            checksum = (checksum + result.byte_len()) % 1000003;
+        }! {
+            $from: usize = 4;
+            $to = text.byte_len() - 3;
+            checksum = (checksum + str::slice(text, from, to).byte_len() + str::slice(text, from, to).byte_at(0)) % 1000003;
+        }
+        i += 1;
+    }
+    print(checksum);
+}
