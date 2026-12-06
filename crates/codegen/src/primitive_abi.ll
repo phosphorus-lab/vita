@@ -107,3 +107,56 @@ done:
   %wide = zext i32 %size to i64
   ret i64 %wide
 }
+
+; The typed formatter sums the generic per-piece bounds in i128 before
+; narrowing. The managed allocation still goes through the bootstrap runtime.
+define internal i64 @__vita_format_allocate(i128 %capacity) {
+entry:
+  %valid = icmp ult i128 %capacity, 9223372036854775808
+  br i1 %valid, label %allocate, label %fail
+fail:
+  call void @__vita_raw_primitive_allocation_failure()
+  unreachable
+allocate:
+  %size = trunc i128 %capacity to i64
+  %output = call i64 @__vita_rt_primitives_new_text(i64 %size)
+  ret i64 %output
+}
+
+; At most 20 bytes are needed, including the sign for a signed input.
+; Working with the unsigned magnitude handles both i64::MIN and u64::MAX.
+define internal i64 @__vita_format_integer64(i64 %output, i64 %value, i1 %signed) {
+entry:
+  %buffer = alloca [20 x i8]
+  %below_zero = icmp slt i64 %value, 0
+  %negative = and i1 %signed, %below_zero
+  %flipped = sub i64 0, %value
+  %magnitude = select i1 %negative, i64 %flipped, i64 %value
+  br label %digit
+digit:
+  %position = phi i64 [20, %entry], [%next, %digit]
+  %rest = phi i64 [%magnitude, %entry], [%quotient, %digit]
+  %next = sub i64 %position, 1
+  %quotient = udiv i64 %rest, 10
+  %remainder = urem i64 %rest, 10
+  %narrow = trunc i64 %remainder to i8
+  %character = add i8 %narrow, 48
+  %slot = getelementptr inbounds [20 x i8], ptr %buffer, i64 0, i64 %next
+  store i8 %character, ptr %slot
+  %more = icmp ne i64 %quotient, 0
+  br i1 %more, label %digit, label %sign
+sign:
+  br i1 %negative, label %minus, label %copy
+minus:
+  %minus.position = sub i64 %next, 1
+  %minus.slot = getelementptr inbounds [20 x i8], ptr %buffer, i64 0, i64 %minus.position
+  store i8 45, ptr %minus.slot
+  br label %copy
+copy:
+  %start = phi i64 [%next, %sign], [%minus.position, %minus]
+  %first = getelementptr inbounds [20 x i8], ptr %buffer, i64 0, i64 %start
+  %length = sub i64 20, %start
+  %destination = inttoptr i64 %output to ptr
+  call void @llvm.memcpy.p0.p0.i64(ptr %destination, ptr %first, i64 %length, i1 false)
+  ret i64 %length
+}

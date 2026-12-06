@@ -281,14 +281,43 @@ pub(super) fn deferred_records(function: &Function, private: &Records) -> Record
         .collect()
 }
 
-pub(super) fn record_constructor(value: &Expression) -> Option<&Expression> {
-    let value = match &value.kind {
+/// A private record literal and the immediately following enum constructor may
+/// share an allocation when the constructor performs the record's last use.
+pub(super) fn local_enum_payload(value: &Expression, local: usize) -> Option<u64> {
+    let value = copy_operand(value);
+    let ExpressionKind::CellRecordNew(elements) = &value.kind else {
+        return None;
+    };
+    let [_, payload] = elements.as_slice() else {
+        return None;
+    };
+    let ExpressionKind::ReleaseCells {
+        value: payload,
+        locals,
+    } = &copy_operand(payload).kind
+    else {
+        return None;
+    };
+    if locals.as_slice() != [local]
+        || !matches!(payload.kind, ExpressionKind::Local(index) if index == local)
+    {
+        return None;
+    }
+    inline_enum_header(&value.ty, elements)
+}
+
+fn copy_operand(value: &Expression) -> &Expression {
+    match &value.kind {
         ExpressionKind::CellAccess {
             cell,
             shared: false,
-        } => cell.as_ref(),
+        } => cell,
         _ => value,
-    };
+    }
+}
+
+pub(super) fn record_constructor(value: &Expression) -> Option<&Expression> {
+    let value = copy_operand(value);
     let Type::CellRecord { fields, .. } = &value.ty else {
         return None;
     };

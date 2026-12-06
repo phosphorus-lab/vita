@@ -476,6 +476,7 @@ fn only_emitted_aggregate_representations_enable_runtime_checks() {
         "compact_aggregates",
         "inline_enum_headers",
         "inline_record_fields",
+        "coalesced_enum_payloads",
     ] {
         assert!(ir.contains(&format!("@.vita.{feature} = private constant i1 false")));
     }
@@ -503,7 +504,99 @@ fn only_emitted_aggregate_representations_enable_runtime_checks() {
     ] {
         assert!(ir.contains(&format!("@.vita.{feature} = private constant i1 true")));
     }
+    assert!(ir.contains("@.vita.coalesced_enum_payloads = private constant i1 false"));
     assert!(ir.contains("call ptr @__vita_index_at"));
     assert!(ir.contains("call ptr @__vita_project_owned_field"));
     assert_program(&mixed, "10\n9\n");
+}
+
+#[test]
+fn coalesced_enum_payload_keeps_its_map_and_leaf_lifetimes() {
+    let program = compile(
+        r#"
+        #stdlib::mem;
+        struct Item { value: i64, label: str }
+        enum Link { End, Next(Item) }
+
+        $item: Item = .{ value = -9223372036854775808, label = "live" };
+        $head = Link::Next(item);
+        $copy = mem::copy(head);
+        $cloned = mem::clone(head);
+        &head = Link::End;
+        $kept = copy => { Link::Next(value) => value, _ => .{ value = 0, label = "" } };
+        &copy = Link::End;
+        &kept.value = 19;
+        $record_copy = mem::copy(kept);
+        &kept = .{ value = 21, label = "replacement" };
+        print(record_copy.label);
+        print(record_copy.value);
+        print(kept.value);
+        $original = cloned => { Link::Next(value) => value, _ => .{ value = 0, label = "" } };
+        original.value
+        "#,
+    );
+    let pair_call = "call ptr @__vita_enum_record_new(";
+    assert!(llvm::emit(&program).contains(pair_call));
+    let keys: Vec<_> = (0..program.functions.len())
+        .map(|index| index.to_string())
+        .collect();
+    let owners = vec!["library".to_string(); program.functions.len()];
+    let (_, library) = llvm::emit_library_unit(&program, &owners, &keys);
+    assert!(!library.contains(pair_call));
+    assert_program(&program, "live\n19\n21\n-9223372036854775808\n");
+}
+
+#[test]
+fn live_enum_payload_alias_uses_the_existing_record_map() {
+    let program = compile(
+        r#"
+        struct Item { value: i64 }
+        enum Link { End, Next(Item) }
+        $item: Item = .{ value = 7 };
+        $head = Link::Next(item);
+        &item.value = 13;
+        head => { Link::Next(value) => value.value, _ => 0 }
+        "#,
+    );
+    assert!(!llvm::emit(&program).contains("call ptr @__vita_enum_record_new("));
+    assert_program(&program, "13\n");
+}
+
+#[test]
+fn fresh_enum_record_field_failure_keeps_its_diagnostic() {
+    let program = compile(
+        r#"
+        struct Item { label: str, value: i64 }
+        enum Link { End, Next(Item) }
+        fn label() -> str { print(1); "partly initialized" }
+        fn count(value: i64) -> i64 { value + 1 }
+        $head = Link::Next(.{ label = label(), value = count(9223372036854775807) });
+        head => { Link::Next(value) => value.value, _ => 0 }
+        "#,
+    );
+    assert!(llvm::emit(&program).contains("call ptr @__vita_enum_record_new("));
+    assert_native_failure(&program, FailureKind::Overflow);
+}
+
+#[test]
+fn scoped_workers_can_destroy_coalesced_enum_payloads() {
+    let program = compile(
+        r#"
+        #stdlib::thread;
+        struct Item { value: i64 }
+        enum Link { End, Next(Item) }
+
+        fn worker(input: i64) -> i64 {
+            $head = Link::Next(.{ value = input + 1 });
+            head => { Link::Next(value) => value.value, _ => 0 }
+        }
+        $results = thread::parallel(worker, 3, 9);
+        print(results[0]);
+        results[1]
+        "#,
+    );
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("@.vita.coalesced_enum_workers = private constant i1 true"));
+    assert!(ir.contains("call ptr @__vita_enum_record_new("));
+    assert_program(&program, "4\n10\n");
 }

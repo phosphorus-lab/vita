@@ -11,14 +11,71 @@ use vita_core::ir::Local;
 struct Scan {
     index: usize,
     bound: Bound,
-    arrays: BTreeSet<usize>,
+    arrays: BTreeMap<ArrayPath, Scalar>,
     write: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Bound {
     Local(usize),
     Literal(i128),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ArrayPath {
+    root: usize,
+    prefix: Vec<Bound>,
+}
+
+impl ArrayPath {
+    fn root(root: usize) -> Self {
+        Self {
+            root,
+            prefix: vec![],
+        }
+    }
+
+    fn derive(locals: &[Local], mut array: &Expression) -> Option<Self> {
+        let mut prefix = Vec::new();
+        while let Expr::CellArrayIndex {
+            array: parent,
+            index,
+        } = &array.kind
+        {
+            let Type::CellArray(element, _) = &parent.ty else {
+                return None;
+            };
+            if **element != array.ty || !matches!(array.ty, Type::CellArray(..)) {
+                return None;
+            }
+            prefix.push(operand(locals, index)?);
+            array = parent;
+        }
+        let Expr::Local(root) = array.kind else {
+            return None;
+        };
+        let info = locals.get(root)?;
+        if info.ty != array.ty || info.drop.is_some() {
+            return None;
+        }
+        prefix.reverse();
+        Some(Self { root, prefix })
+    }
+}
+
+fn operand(locals: &[Local], expression: &Expression) -> Option<Bound> {
+    if let Some(local) = word_local(expression)
+        && local_scalar(locals, local) == Some(Scalar::Usize)
+    {
+        Some(Bound::Local(local))
+    } else if let Expr::Integer(value) = expression.kind
+        && expression.ty == Type::Scalar(Scalar::Usize)
+        && Scalar::Usize.fits(value)
+    {
+        Some(Bound::Literal(value))
+    } else {
+        None
+    }
 }
 
 impl Scan {
@@ -38,21 +95,10 @@ impl Scan {
         if local_scalar(locals, index)? != Scalar::Usize {
             return None;
         }
-        let bound = match right.kind {
-            Expr::Local(local)
-                if local != index
-                    && word_local(right) == Some(local)
-                    && local_scalar(locals, local) == Some(Scalar::Usize) =>
-            {
-                Bound::Local(local)
-            }
-            Expr::Integer(value)
-                if right.ty == Type::Scalar(Scalar::Usize) && Scalar::Usize.fits(value) =>
-            {
-                Bound::Literal(value)
-            }
-            _ => return None,
-        };
+        let bound = operand(locals, right)?;
+        if bound == Bound::Local(index) {
+            return None;
+        }
         let (step, updates) = body.statements.split_last()?;
         if increment(step)? != index {
             return None;
@@ -61,12 +107,13 @@ impl Scan {
         let mut scan = Self {
             index,
             bound,
-            arrays: BTreeSet::new(),
+            arrays: BTreeMap::new(),
             write: None,
         };
         if let Some(writer) = Self::write_scan(locals, index, scan.bound, updates) {
             return Some(writer);
         }
+        let mut changed = BTreeSet::from([index]);
         for update in updates {
             let Statement::Assign { local, value } = update else {
                 return None;
@@ -77,7 +124,15 @@ impl Scan {
             {
                 return None;
             }
+            changed.insert(*local);
             scan.expression(locals, value)?;
+        }
+        if scan.arrays.keys().any(|path| {
+            path.prefix
+                .iter()
+                .any(|part| matches!(part, Bound::Local(local) if changed.contains(local)))
+        }) {
+            return None;
         }
         (!scan.arrays.is_empty()).then_some(scan)
     }
@@ -105,7 +160,7 @@ impl Scan {
         let mut scan = Self {
             index,
             bound,
-            arrays: BTreeSet::new(),
+            arrays: BTreeMap::new(),
             write: Some(target),
         };
         scan.expression(locals, value)?;
@@ -114,7 +169,8 @@ impl Scan {
         if !scan.arrays.is_empty() {
             return None;
         }
-        scan.arrays.insert(target);
+        scan.arrays
+            .insert(ArrayPath::root(target), value.ty.scalar()?);
         Some(scan)
     }
 
@@ -122,7 +178,7 @@ impl Scan {
         Self::derive(locals, condition, body).as_ref() == Some(self)
     }
 
-    // Only plain scalar expressions and direct indexed value reads are legal.
+    // Only plain scalar expressions and indexed value reads are legal.
     // Calls, reference escape, ownership cleanup, or mutation could invalidate
     // a leaf cursor or make a hoisted bounds decision observable.
     fn expression(&mut self, locals: &[Local], expression: &Expression) -> Option<()> {
@@ -141,26 +197,35 @@ impl Scan {
                 self.expression(locals, left)?;
                 self.expression(locals, right)
             }
+            Expr::IfValue {
+                condition,
+                then_block,
+                then_value,
+                else_block,
+                else_value,
+            } if [then_block, else_block].into_iter().all(|block| {
+                !block.returns && block.statements.is_empty() && block.locals.is_empty()
+            }) =>
+            {
+                self.expression(locals, condition)?;
+                self.expression(locals, then_value)?;
+                self.expression(locals, else_value)
+            }
             Expr::CellRead(cell) => {
                 let Expr::CellArrayIndex { array, index } = &cell.kind else {
                     return None;
                 };
-                let Expr::Local(local) = array.kind else {
+                let Type::CellArray(element, _) = &array.ty else {
                     return None;
                 };
-                let info = locals.get(local)?;
-                let Type::CellArray(element, _) = &info.ty else {
-                    return None;
-                };
-                if info.drop.is_some()
-                    || info.ty != array.ty
-                    || cell.ty != Type::Cell(scalar)
+                if cell.ty != Type::Cell(scalar)
                     || **element != cell.ty
                     || word_local(index) != Some(self.index)
                 {
                     return None;
                 }
-                self.arrays.insert(local);
+                self.arrays
+                    .insert(ArrayPath::derive(locals, array)?, scalar);
                 Some(())
             }
             _ => None,
@@ -203,6 +268,7 @@ fn local_scalar(locals: &[Local], local: usize) -> Option<Scalar> {
 }
 
 pub(super) struct Leaf {
+    index: usize,
     node: String,
     start: String,
     contiguous: Option<String>,
@@ -221,17 +287,14 @@ pub(super) fn emit(
     if !scan.verify(locals, condition, body)
         || scan
             .arrays
-            .iter()
-            .any(|local| emitter.dense_arrays.contains_key(local))
+            .keys()
+            .any(|path| emitter.dense_arrays.contains_key(&path.root))
     {
         return None;
     }
 
     let start = emitter.value(format!("load i64, ptr %slot.{}", scan.index));
-    let end = match scan.bound {
-        Bound::Local(local) => emitter.value(format!("load i64, ptr %slot.{local}")),
-        Bound::Literal(value) => value.to_string(),
-    };
+    let end = emit_operand(emitter, scan.bound);
     Some(emit_scan(
         emitter,
         scan,
@@ -239,6 +302,20 @@ pub(super) fn emit(
         &end,
         &body.statements[..body.statements.len() - 1],
     ))
+}
+
+fn emit_operand(emitter: &mut Emitter<'_, '_>, operand: Bound) -> String {
+    match operand {
+        Bound::Local(local) => emitter.value(format!("load i64, ptr %slot.{local}")),
+        Bound::Literal(value) => value.to_string(),
+    }
+}
+
+fn guard_map(emitter: &mut Emitter<'_, '_>, map: &str, fallback: &str) {
+    let exists = emitter.value(format!("icmp ne ptr {map}, null"));
+    let next = emitter.fresh_label();
+    emitter.conditional(&exists, &next, fallback);
+    emitter.label(&next);
 }
 
 fn emit_scan(
@@ -257,6 +334,8 @@ fn emit_scan(
 
     emitter.line(if scan.write.is_some() {
         "; array leaf write scan/v1"
+    } else if scan.arrays.keys().any(|path| !path.prefix.is_empty()) {
+        "; array nested leaf scan/v1"
     } else {
         "; array leaf scan/v1"
     });
@@ -264,33 +343,44 @@ fn emit_scan(
     emitter.conditional(&active, &guard, &joined);
     emitter.label(&guard);
     let mut maps = BTreeMap::new();
-    for array in scan.arrays {
-        let handle = emitter.value(format!("load {{ptr,i1}}, ptr %slot.{array}"));
-        if scan.write == Some(array) {
+    for (path, scalar) in scan.arrays {
+        let root = path.root;
+        let handle = emitter.value(format!("load {{ptr,i1}}, ptr %slot.{root}"));
+        if scan.write == Some(root) {
             let granted = emitter.value(format!("extractvalue {{ptr,i1}} {handle}, 1"));
             let ordinary = emitter.fresh_label();
             emitter.conditional(&granted, &checked, &ordinary);
             emitter.label(&ordinary);
         }
-        let map = emitter.cell_pointer(&handle);
-        let exists = emitter.value(format!("icmp ne ptr {map}, null"));
-        let check_length = emitter.fresh_label();
-        emitter.conditional(&exists, &check_length, &checked);
-        emitter.label(&check_length);
+        let mut map = emitter.cell_pointer(&handle);
+        guard_map(emitter, &map, &checked);
+        for axis in &path.prefix {
+            let index = emit_operand(emitter, *axis);
+            let length = emitter.value(format!("call i64 @__vita_array_length(ptr {map})"));
+            let contained = emitter.value(format!("icmp ult i64 {index}, {length}"));
+            let next = emitter.fresh_label();
+            emitter.conditional(&contained, &next, &checked);
+            emitter.label(&next);
+            // A nested array stores child map pointers. Reading a valid slot
+            // cannot materialize a packed scalar element or change sharing.
+            let slot = emitter.value(format!("call ptr @__vita_index_at(ptr {map}, i64 {index})"));
+            map = emitter.value(format!("load ptr, ptr {slot}"));
+            guard_map(emitter, &map, &checked);
+        }
         let length = emitter.value(format!("call i64 @__vita_array_length(ptr {map})"));
         let contained = emitter.value(format!("icmp ule i64 {end}, {length}"));
         let next = emitter.fresh_label();
         emitter.conditional(&contained, &next, &checked);
         emitter.label(&next);
-        maps.insert(array, map);
+        maps.insert(path, (map, scalar));
     }
     emitter.branch(&chunk);
     emitter.label(&chunk);
 
     let index = emitter.value(format!("load i64, ptr %slot.{}", scan.index));
     let mut limit = end.to_owned();
-    for (array, map) in maps {
-        let writing = scan.write == Some(array);
+    for (path, (map, scalar)) in maps {
+        let writing = scan.write == Some(path.root);
         let query = if writing {
             "find_unique_leaf"
         } else {
@@ -312,12 +402,7 @@ fn emit_scan(
         let stop = emitter.value(format!("add i64 {start}, {length}"));
         let shorter = emitter.value(format!("icmp ult i64 {stop}, {limit}"));
         limit = emitter.value(format!("select i1 {shorter}, i64 {stop}, i64 {limit}"));
-        let Type::CellArray(element, _) = &emitter.function.locals[array].ty else {
-            unreachable!("verified array scan")
-        };
-        let contiguous = if !writing
-            && matches!(**element, Type::Cell(scalar) if emitter.packed_read_width(scalar).is_some())
-        {
+        let contiguous = if !writing && emitter.packed_read_width(scalar).is_some() {
             Some(emitter.value(format!(
                 "call ptr @__vita_leaf_contiguous_slots(ptr {node})"
             )))
@@ -325,8 +410,9 @@ fn emit_scan(
             None
         };
         emitter.scan_leaves.insert(
-            array,
+            path,
             Leaf {
+                index: scan.index,
                 node,
                 start,
                 contiguous,
@@ -334,7 +420,7 @@ fn emit_scan(
         );
     }
     if let Some(target) = scan.write {
-        let node = emitter.scan_leaves[&target].node.clone();
+        let node = emitter.scan_leaves[&ArrayPath::root(target)].node.clone();
         let backing = emitter.value(format!("call ptr @__vita_node_right(ptr {node})"));
         emitter.branch(&values);
         emitter.label(&values);
@@ -387,7 +473,7 @@ fn emit_read_updates(emitter: &mut Emitter<'_, '_>, statements: &[Statement]) {
 
 fn emit_store(emitter: &mut Emitter<'_, '_>, target: usize, backing: &str, statement: &Statement) {
     let (_, at, payload) = plain_store(statement).expect("verified fresh store");
-    let Leaf { node, start, .. } = &emitter.scan_leaves[&target];
+    let Leaf { node, start, .. } = &emitter.scan_leaves[&ArrayPath::root(target)];
     let (node, start) = (node.clone(), start.clone());
     let index = emitter.expression(at).expect("verified induction local");
     let relative = emitter.value(format!("sub i64 {index}, {start}"));
@@ -425,14 +511,17 @@ impl Emitter<'_, '_> {
         let Expr::CellArrayIndex { array, index } = &cell.kind else {
             return None;
         };
-        let Expr::Local(local) = array.kind else {
+        let path = ArrayPath::derive(&self.function.locals, array)?;
+        let leaf = self.scan_leaves.get(&path)?;
+        if word_local(index) != Some(leaf.index) {
             return None;
-        };
+        }
         let Leaf {
             node,
             start,
             contiguous,
-        } = self.scan_leaves.get(&local)?;
+            ..
+        } = leaf;
         let (node, start, contiguous) = (node.clone(), start.clone(), contiguous.clone());
         let index = self.expression(index).expect("verified induction local");
         let relative = self.value(format!("sub i64 {index}, {start}"));
@@ -484,7 +573,15 @@ mod tests {
     fn replay_rejects_forged_sources_and_loop_effects() {
         let cell = Type::Cell(Scalar::Usize);
         let array = Type::CellArray(Box::new(cell.clone()), None);
-        let locals = [local(WORD), local(WORD), local(WORD), local(array.clone())];
+        let nested_array = Type::CellArray(Box::new(array.clone()), None);
+        let locals = [
+            local(WORD),
+            local(WORD),
+            local(WORD),
+            local(array.clone()),
+            local(WORD),
+            local(nested_array.clone()),
+        ];
         let index = || expression(WORD, Expr::Local(0));
         let condition = expression(
             Type::Scalar(Scalar::Bool),
@@ -503,7 +600,7 @@ mod tests {
                         Expr::CellRead(Box::new(expression(
                             cell,
                             Expr::CellArrayIndex {
-                                array: Box::new(expression(array, Expr::Local(3))),
+                                array: Box::new(expression(array.clone(), Expr::Local(3))),
                                 index: Box::new(index()),
                             },
                         ))),
@@ -532,7 +629,7 @@ mod tests {
         forged.write = None;
         forged.arrays.clear();
         assert!(!forged.verify(&locals, &condition, &body));
-        forged.arrays = proof.arrays.clone();
+        forged.arrays.insert(ArrayPath::root(3), Scalar::Usize);
         forged.bound = Bound::Literal(2);
         assert!(!forged.verify(&locals, &condition, &body));
         let mut rebound = body.clone();
@@ -543,6 +640,42 @@ mod tests {
         let mut releases = body.clone();
         releases.statements.insert(0, Statement::ReleaseCell(3));
         assert!(!proof.verify(&locals, &condition, &releases));
+        let mut nested = body.clone();
+        if let Statement::Assign { value, .. } = &mut nested.statements[0]
+            && let Expr::CellRead(cell) = &mut value.kind
+            && let Expr::CellArrayIndex { array: row, .. } = &mut cell.kind
+        {
+            **row = expression(
+                array,
+                Expr::CellArrayIndex {
+                    array: Box::new(expression(nested_array, Expr::Local(5))),
+                    index: Box::new(expression(WORD, Expr::Local(4))),
+                },
+            );
+        } else {
+            unreachable!();
+        }
+        let nested_proof = Scan::derive(&locals, &condition, &nested).unwrap();
+        assert!(nested_proof.verify(&locals, &condition, &nested));
+        assert!(!nested_proof.verify(&locals, &condition, &body));
+        let mut forged_path = Scan::derive(&locals, &condition, &nested).unwrap();
+        forged_path.arrays = BTreeMap::from([(
+            ArrayPath {
+                root: 5,
+                prefix: vec![Bound::Literal(0)],
+            },
+            Scalar::Usize,
+        )]);
+        assert!(!forged_path.verify(&locals, &condition, &nested));
+        nested.statements.insert(
+            0,
+            Statement::Assign {
+                local: 4,
+                value: expression(WORD, Expr::Integer(0)),
+            },
+        );
+        assert!(!nested_proof.verify(&locals, &condition, &nested));
+
         if let Statement::Assign { value, .. } = &mut body.statements[0]
             && let Expr::CellRead(cell) = &mut value.kind
             && let Expr::CellArrayIndex { index, .. } = &mut cell.kind

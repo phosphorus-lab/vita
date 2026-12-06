@@ -37,9 +37,9 @@ entry:
   ret ptr %node
 }
 
-define internal ptr @__vita_node_new(i64 %length, i1 %zeroed) {
+define internal ptr @__vita_node_new(i64 %length, i1 %zeroed, i64 %capacity) {
 entry:
-  %leaf = icmp ule i64 %length, 32
+  %leaf = icmp ule i64 %length, %capacity
   br i1 %leaf, label %dense, label %branch
 dense:
   %chunk = call ptr @__vita_node_leaf(i64 %length)
@@ -56,8 +56,8 @@ done:
 branch:
   %mid = lshr i64 %length, 1
   %rest = sub i64 %length, %mid
-  %left = call ptr @__vita_node_new(i64 %mid, i1 %zeroed)
-  %right = call ptr @__vita_node_new(i64 %rest, i1 %zeroed)
+  %left = call ptr @__vita_node_new(i64 %mid, i1 %zeroed, i64 %capacity)
+  %right = call ptr @__vita_node_new(i64 %rest, i1 %zeroed, i64 %capacity)
   %node = call ptr @__vita_node_create(i64 %length, ptr %left, ptr %right, i64 0)
   ret ptr %node
 }
@@ -80,20 +80,48 @@ entry:
   %payload = mul i64 %length, 16
   %bytes = add i64 %payload, 56
   %map = call ptr @__vita_map_alloc(i64 %bytes)
+  call void @__vita_aggregate_init(ptr %map, i64 %length, i64 4611686018427387905)
+  ret ptr %map
+}
+
+; A two-slot enum is 88 bytes. Its payload has the same map/leaf layout
+; and independent identities. Bits 61 and 60 identify the pair and payload.
+; The preceding word counts the four map/leaf components still alive.
+define internal ptr @__vita_enum_record_new(i64 %length) {
+entry:
+  %payload = mul i64 %length, 16
+  %bytes = add i64 %payload, 152
+  %storage = call ptr @__vita_map_alloc(i64 %bytes)
+  store i64 4, ptr %storage
+  %enum = getelementptr inbounds i8, ptr %storage, i64 8
+  %record = getelementptr inbounds i8, ptr %enum, i64 88
+  call void @__vita_aggregate_init(ptr %enum, i64 2, i64 6917529027641081857)
+  call void @__vita_aggregate_init(ptr %record, i64 %length, i64 8070450532247928833)
+  ret ptr %enum
+}
+
+define internal ptr @__vita_enum_record_payload(ptr %enum) {
+entry:
+  %payload = getelementptr inbounds i8, ptr %enum, i64 88
+  ret ptr %payload
+}
+
+define internal void @__vita_aggregate_init(ptr %map, i64 %length, i64 %refs) {
+entry:
   %root = getelementptr inbounds %vita.aggregate, ptr %map, i32 0, i32 1
   %map.length = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 1
   %map.root = getelementptr inbounds %vita.map, ptr %map, i32 0, i32 2
   %leaf.length = getelementptr inbounds %vita.node, ptr %root, i32 0, i32 1
   %leaf.left = getelementptr inbounds %vita.node, ptr %root, i32 0, i32 2
   %leaf.right = getelementptr inbounds %vita.node, ptr %root, i32 0, i32 3
-  store i64 4611686018427387905, ptr %map
+  store i64 %refs, ptr %map
   store i64 %length, ptr %map.length
   store ptr %root, ptr %map.root
-  store i64 4611686018427387905, ptr %root
+  store i64 %refs, ptr %root
   store i64 %length, ptr %leaf.length
   store ptr null, ptr %leaf.left
   store ptr null, ptr %leaf.right
-  ret ptr %map
+  ret void
 }
 
 define internal ptr @__vita_record_take_storage(ptr %cache) {
@@ -114,7 +142,9 @@ entry:
 define internal i1 @__vita_map_has_one_owner(i64 %references) {
 entry:
   %enabled = load i1, ptr @.vita.compact_aggregates
-  %mask = select i1 %enabled, i64 -4611686018427387905, i64 -1
+  %pairs = load i1, ptr @.vita.coalesced_enum_payloads
+  %compact.mask = select i1 %pairs, i64 -8070450532247928833, i64 -4611686018427387905
+  %mask = select i1 %enabled, i64 %compact.mask, i64 -1
   %count = and i64 %references, %mask
   %last = icmp eq i64 %count, 1
   ret i1 %last
@@ -128,7 +158,35 @@ test:
   %references = load i64, ptr %component
   %flag = and i64 %references, 4611686018427387904
   %embedded = icmp ne i64 %flag, 0
-  br i1 %embedded, label %shared, label %free
+  br i1 %embedded, label %kind, label %free
+kind:
+  %pair.flag = and i64 %references, 2305843009213693952
+  %has.flag = icmp ne i64 %pair.flag, 0
+  %pairs = load i1, ptr @.vita.coalesced_enum_payloads
+  %paired = and i1 %has.flag, %pairs
+  br i1 %paired, label %pair, label %shared
+pair:
+  %map = getelementptr inbounds i8, ptr %component, i64 %allocation.offset
+  %payload.flag = and i64 %references, 1152921504606846976
+  %payload = icmp ne i64 %payload.flag, 0
+  %pair.offset = select i1 %payload, i64 -96, i64 -8
+  %pair.base = getelementptr inbounds i8, ptr %map, i64 %pair.offset
+  ; Distinct components can be destroyed independently after extraction or
+  ; replacement. The last completed destruction owns the allocation.
+  %workers = load i1, ptr @.vita.coalesced_enum_workers
+  br i1 %workers, label %pair.atomic, label %pair.serial
+pair.atomic:
+  %atomic.live = atomicrmw sub ptr %pair.base, i64 1 acq_rel
+  br label %pair.test
+pair.serial:
+  %serial.live = load i64, ptr %pair.base
+  %remaining = sub i64 %serial.live, 1
+  store i64 %remaining, ptr %pair.base
+  br label %pair.test
+pair.test:
+  %live = phi i64 [ %atomic.live, %pair.atomic ], [ %serial.live, %pair.serial ]
+  %pair.dead = icmp eq i64 %live, 1
+  br i1 %pair.dead, label %free, label %done
 shared:
   ; A zero count records complete destruction. The other component may still
   ; have references or be queued for destruction.
@@ -141,7 +199,7 @@ shared:
 done:
   ret void
 free:
-  %base = phi ptr [ %component, %entry ], [ %component, %test ], [ %allocation, %shared ]
+  %base = phi ptr [ %component, %entry ], [ %component, %test ], [ %allocation, %shared ], [ %pair.base, %pair.test ]
   call void @free(ptr %base)
   ret void
 }
@@ -154,7 +212,16 @@ make.empty:
   %empty.map = call ptr @__vita_empty_array_new(i64 0)
   ret ptr %empty.map
 create:
-  %root = call ptr @__vita_node_new(i64 %length, i1 false)
+  %root = call ptr @__vita_node_new(i64 %length, i1 false, i64 32)
+  %map = call ptr @__vita_map_wrap(i64 %length, ptr %root)
+  ret ptr %map
+}
+
+; A numeric row filled through a containing map uses larger leaves. Cap the
+; size so detaching one shared row never copies more than 4 KiB of slots.
+define internal ptr @__vita_row_new(i64 %length, i1 %zeroed) {
+entry:
+  %root = call ptr @__vita_node_new(i64 %length, i1 %zeroed, i64 256)
   %map = call ptr @__vita_map_wrap(i64 %length, ptr %root)
   ret ptr %map
 }
@@ -163,7 +230,7 @@ create:
 ; for normal array destruction as soon as the map has been allocated.
 define internal ptr @__vita_array_zeroed(i64 %length) {
 entry:
-  %root = call ptr @__vita_node_new(i64 %length, i1 true)
+  %root = call ptr @__vita_node_new(i64 %length, i1 true, i64 32)
   %map = call ptr @__vita_map_wrap(i64 %length, ptr %root)
   ret ptr %map
 }

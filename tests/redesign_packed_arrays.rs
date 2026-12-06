@@ -226,7 +226,7 @@ fn isolated_entry_unit_uses_wide_backing_when_only_scalars_cross_units() {
 }
 
 #[test]
-fn nested_wide_writes_keep_only_the_mutated_scalar_type_in_ordinary_rows() {
+fn nested_wide_writes_prefer_ordinary_storage_only_for_connected_sites() {
     let source = r#"
         fn make() -> f64[] { [2.5; 65] }
         fn main() {
@@ -234,6 +234,8 @@ fn nested_wide_writes_keep_only_the_mutated_scalar_type_in_ordinary_rows() {
             matrix[1][1] = 4.5;
             print(matrix[1][1] == 4.5);
             print(matrix[0][1] == 2.5);
+            $independent: f64[65] = [7.25; 65];
+            print(independent[64] == 7.25);
             $steps: i64[65] = [4294967297; 65];
             print(steps[64]);
         }
@@ -242,5 +244,62 @@ fn nested_wide_writes_keep_only_the_mutated_scalar_type_in_ordinary_rows() {
     let ir = llvm::emit(&program);
     assert!(ir.contains("constant [32 x i64] [i64 4294967297,"));
     assert!(!ir.contains("constant [32 x i64] [i64 4612811918334230528,"));
-    assert_program(&program, "true\ntrue\n4294967297\n");
+    assert!(ir.contains("constant [32 x i64] [i64 4619848792751996928,"));
+    assert!(!ir.contains("call ptr @__vita_row_new(i64 65, i1 true)"));
+    assert_program(&program, "true\ntrue\ntrue\n4294967297\n");
+}
+
+#[test]
+fn sparse_written_rows_preserve_identity_across_partial_slices_and_detachment() {
+    let program = redesign::check(
+        r#"
+        fn make() -> i64[] { [4294967297; 513] }
+        fn edit(a: i64[][]) {
+            &a[0][255] += 1;
+            &a[0][256] += 2;
+        }
+        fn main() {
+            $a = [make()];
+            $view = a[0][245..265];
+            $same = a[0][255];
+            edit(a);
+            print(view[10]); print(view[11]); print(same);
+            $b = a;
+            b[0][255] = 12;
+            print(b[0][255]); print(view[10]);
+            &view[11] += 3;
+            print(a[0][256]); print(b[0][256]);
+        }
+    "#,
+    )
+    .unwrap();
+    let ir = llvm::emit(&program);
+    assert!(!ir.contains("call ptr @__vita_row_new(i64 513, i1 true)"));
+    assert_program(
+        &program,
+        "4294967298\n4294967299\n4294967298\n12\n4294967298\n4294967302\n4294967302\n",
+    );
+}
+
+#[test]
+fn sequential_fill_selects_long_leaves_and_preserves_shared_views() {
+    let program = redesign::check(
+        r#"
+        fn make() -> i64[] { [5; 513] }
+        fn main() {
+            $a = [make()];
+            $index: usize = 0;
+            * index < 513 { a[0][index] = 9; index += 1; }
+            $row = a[0];
+            $slice = row[250..270];
+            &slice[6] = 12;
+            print(row[256]); print(a[0][255]);
+        }
+    "#,
+    )
+    .unwrap();
+    // The CLI applies scalar-local promotion before native emission.
+    let (program, _) = vita::scalar_locals::optimize(&program);
+    assert!(llvm::emit(&program).contains("call ptr @__vita_row_new(i64 513, i1 true)"));
+    assert_program(&program, "12\n9\n");
 }

@@ -162,3 +162,104 @@ fn range_write_scan_respects_permission_and_replays_bounds_failures() {
     let source = source.replace("write(&base, 69);", "print(17); write(&base, 71);");
     assert_native_failure(&lowered(&source), FailureKind::Bounds);
 }
+
+const NESTED_SCAN: &str = r#"
+fn sum(a: i32[][][], plane: usize, row: usize, start: usize, end: usize) -> i32 {
+    $i = start;
+    $sum: i32 = 0;
+    * i < end {
+        sum += a[plane][row][i] + a[plane][1][i];
+        i += 1;
+    }
+    sum
+}
+"#;
+
+#[test]
+fn nested_scan_resolves_invariant_paths_across_leaves() {
+    let source = format!(
+        r#"
+        {NESTED_SCAN}
+        $a: i32[70] = [2; 70];
+        $b: i32[70] = [3; 70];
+        $matrix = [[a, b]];
+        &a[33] = 7;
+        print(sum(matrix, 0, 0, 2, 69));
+        print(sum(matrix, 7, 8, 2, 2));
+        "#
+    );
+    let program = lowered(&source);
+    let ir = llvm::emit(&program);
+    assert!(ir.contains("; array nested leaf scan/v1"));
+    let checked = llvm::emit_with_lowering_options(
+        &program,
+        llvm::LoweringOptions {
+            native_proofs: false,
+            ..llvm::LoweringOptions::default()
+        },
+    );
+    assert!(!checked.contains("; array nested leaf scan/v1"));
+    assert_program(&program, "340\n0\n");
+}
+
+#[test]
+fn nested_scan_preserves_short_circuit_and_fault_order_when_a_row_is_missing() {
+    let short_circuit = r#"
+        fn check(a: i32[][], row: usize, limit: usize, enabled: bool) -> bool {
+            $i: usize = 0;
+            $result = false;
+            * i < limit {
+                result = enabled && a[row][i] > 0;
+                i += 1;
+            }
+            result
+        }
+        print(check([[1]], 5, 2, false));
+        print(check([[1]], 0, 1, false));
+        check([[1]], 0, 1, true)
+    "#;
+    let program = lowered(short_circuit);
+    assert!(llvm::emit(&program).contains("; array nested leaf scan/v1"));
+    assert_program(&program, "false\nfalse\ntrue\n");
+
+    let overflow = r#"
+        fn calculate(a: i32[][], row: usize, n: i32) -> i32 {
+            $i: usize = 0;
+            $sum: i32 = 0;
+            * i < 1 {
+                sum = n + 1;
+                sum += a[row][i];
+                i += 1;
+            }
+            sum
+        }
+        print(17);
+        calculate([[1]], 5, 2147483647)
+    "#;
+    let program = lowered(overflow);
+    assert!(llvm::emit(&program).contains("; array nested leaf scan/v1"));
+    assert_native_failure(&program, FailureKind::Overflow);
+    let program = lowered(&overflow.replace("2147483647", "0"));
+    assert_native_failure(&program, FailureKind::Bounds);
+}
+
+#[test]
+fn nested_scan_rejects_a_prefix_assigned_in_the_loop() {
+    let source = r#"
+        fn sum(a: i32[][]) -> i32 {
+            $i: usize = 0;
+            $row: usize = 0;
+            $sum: i32 = 0;
+            * i < 2 {
+                sum += a[row][i];
+                row += 1;
+                i += 1;
+            }
+            sum
+        }
+        sum([[2, 9], [9, 3]])
+    "#;
+    let program = lowered(source);
+    assert!(!llvm::emit(&program).contains("; array nested leaf scan/v1"));
+    assert_program(&program, "5\n");
+}

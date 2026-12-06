@@ -56,7 +56,7 @@ impl Emitter<'_, '_> {
         expression: &Expression,
     ) -> Option<String> {
         if op == PrimitiveOp::ArrayRepeat {
-            return self.array_repeat(&args[0], &args[1], expression.span);
+            return self.array_repeat(&args[0], &args[1], expression);
         }
         let depth = self.temporaries.len();
         let mut values = Vec::with_capacity(args.len());
@@ -326,14 +326,17 @@ impl Emitter<'_, '_> {
         &mut self,
         count: &Expression,
         seed: &Expression,
-        span: Span,
+        expression: &Expression,
     ) -> Option<String> {
+        let span = expression.span;
+        let row = self.written_row(&expression.ty, span);
         let length = self.expression(count)?;
         self.globals.cell_arrays = true;
         let valid = self.value(format!("icmp ule i64 {length}, {}", i64::MAX / 16));
         self.guard(&valid, FailureKind::Allocation, span);
 
-        if let Some((scalar, bits)) = super::packed_literal(seed)
+        if row.is_none()
+            && let Some((scalar, bits)) = super::packed_literal(seed)
             && let Some(width) = self.packed_read_width(scalar)
         {
             // Each leaf owns distinct identities and reads the same literal bytes.
@@ -352,7 +355,11 @@ impl Emitter<'_, '_> {
         self.branch(&done);
 
         self.label(&create);
-        let array = self.value(format!("call ptr @__vita_array_zeroed(i64 {length})"));
+        let array = if row == Some(super::row_layout::Leaves::Long) {
+            self.value(format!("call ptr @__vita_row_new(i64 {length}, i1 true)"))
+        } else {
+            self.value(format!("call ptr @__vita_array_zeroed(i64 {length})"))
+        };
         let index_slot = self.primitive_slot("i64".to_owned());
         self.line(format!("store i64 0, ptr {index_slot}"));
         self.branch(&body);
@@ -479,6 +486,12 @@ impl Emitter<'_, '_> {
 
     fn primitive_format(&mut self, args: &[Expression], values: &[String]) -> String {
         self.use_primitive_runtime();
+        if args.iter().all(|arg| {
+            let scalar = arg.ty.scalar().unwrap();
+            scalar == Scalar::Str || scalar.integer() && (scalar.bits() <= 64 || scalar.signed())
+        }) {
+            return self.primitive_format_typed(args, values);
+        }
         let count = args.len();
         let layout = format!("[{count} x [3 x i64]]");
         let parts = self.primitive_slot(layout.clone());
@@ -506,6 +519,71 @@ impl Emitter<'_, '_> {
         let address = self.value(format!("ptrtoint ptr {parts} to i64"));
         self.value(format!(
             "call i128 @__vita_rt_primitives_format(i64 {address}, i64 {count})"
+        ))
+    }
+
+    fn primitive_format_typed(&mut self, args: &[Expression], values: &[String]) -> String {
+        enum Part<'a> {
+            Text { address: String, length: String },
+            Integer(Scalar, &'a str),
+        }
+
+        // Accumulate the same upper bound as the generic formatter. With fewer
+        // than 2^64 parts of fewer than 2^63 bytes, the sum fits in i128.
+        let mut fixed_capacity = 0u128;
+        let mut capacity = "0".to_owned();
+        let mut parts = Vec::with_capacity(args.len());
+        for (arg, value) in args.iter().zip(values) {
+            let scalar = arg.ty.scalar().unwrap();
+            if scalar != Scalar::Str {
+                fixed_capacity += 64;
+                parts.push(Part::Integer(scalar, value));
+                continue;
+            }
+            let address = self.value(format!("trunc i128 {value} to i64"));
+            let length = if let ExpressionKind::Text(text) = &arg.kind {
+                fixed_capacity += text.len() as u128;
+                text.len().to_string()
+            } else {
+                let high = self.value(format!("lshr i128 {value}, 64"));
+                let length = self.value(format!("and i128 {high}, {}", i64::MAX));
+                capacity = self.value(format!("add i128 {capacity}, {length}"));
+                self.value(format!("trunc i128 {length} to i64"))
+            };
+            parts.push(Part::Text { address, length });
+        }
+        let capacity = self.value(format!("add i128 {capacity}, {fixed_capacity}"));
+        let output = self.value(format!("call i64 @__vita_format_allocate(i128 {capacity})"));
+        let mut size = "0".to_owned();
+        for part in parts {
+            let cursor = self.value(format!("add i64 {output}, {size}"));
+            let length = match part {
+                Part::Text { address, length } => {
+                    self.line(format!(
+                        "call void @__vita_raw_primitive_copy_bytes(i64 {cursor}, i64 {address}, i64 {length})"
+                    ));
+                    length
+                }
+                Part::Integer(scalar, value) if scalar.bits() == 128 => self.value(format!(
+                    "call i64 @__vita_rt_primitives_render_integer(i64 {cursor}, i128 {value})"
+                )),
+                Part::Integer(scalar, value) => {
+                    let signed = scalar.signed();
+                    let value = if scalar.bits() == 64 {
+                        value.to_owned()
+                    } else {
+                        let extend = if signed { "sext" } else { "zext" };
+                        self.value(format!("{extend} i{} {value} to i64", scalar.bits()))
+                    };
+                    self.value(format!(
+                        "call i64 @__vita_format_integer64(i64 {cursor}, i64 {value}, i1 {signed})"
+                    ))
+                }
+            };
+            size = self.value(format!("add i64 {size}, {length}"));
+        }
+        self.value(format!(
+            "call i128 @__vita_raw_text_descriptor(i64 {output}, i64 {size})"
         ))
     }
 }

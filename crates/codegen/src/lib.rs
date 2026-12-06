@@ -24,6 +24,7 @@ pub mod network;
 pub use host_services::host_services_object_ir;
 mod octets;
 mod primitives;
+mod row_layout;
 mod scalars;
 mod sync;
 mod time;
@@ -324,19 +325,16 @@ fn emit_module(
     let isolated = unit.is_none()
         || has_entry
             && unit.is_some_and(|(_, owners)| compact_boundary::entry_is_isolated(program, owners));
-    let dense_nested_rows = program
-        .functions
-        .iter()
-        .fold(Vec::new(), |mut scalars, function| {
-            collect_nested_writes(&function.body, &mut scalars);
-            scalars
-        });
     let mut globals = Globals {
         freestanding,
         auto_parallel: auto_parallel && !freestanding,
         native_proofs,
         extended_packed: isolated,
-        dense_nested_rows,
+        written_rows: if isolated && native_proofs {
+            row_layout::written_rows(program)
+        } else {
+            BTreeMap::new()
+        },
         // Older split objects only understand separately allocated maps and
         // leaves. New representations are safe if managed values stay here.
         compact_aggregates: native_proofs && !freestanding && isolated,
@@ -454,6 +452,11 @@ fn emit_module(
         for (name, emitted) in [
             ("compact_aggregates", globals.emits_compact_maps),
             ("inline_enum_headers", globals.emits_inline_enum_headers),
+            (
+                "coalesced_enum_payloads",
+                globals.emits_coalesced_enum_payloads,
+            ),
+            ("coalesced_enum_workers", needs_workers),
             ("inline_record_fields", globals.emits_inline_record_fields),
         ] {
             writeln!(output, "@.vita.{name} = private constant i1 {emitted}").unwrap();
@@ -729,50 +732,6 @@ fn packed_width(scalar: Scalar) -> Option<u32> {
     }
 }
 
-// Nested indexed writes need to traverse and potentially detach their
-// enclosing maps. Keep these scalar rows in the ordinary cell layout
-// so a row that is filled this way avoids sparse table maintenance.
-fn collect_nested_writes(block: &Block, scalars: &mut Vec<Scalar>) {
-    for statement in &block.statements {
-        match statement {
-            Statement::CellPathRebind { path, value, .. }
-            | Statement::CellPathUpdate { path, value, .. }
-                if path
-                    .iter()
-                    .filter(|p| matches!(p, CellProjection::Index(_)))
-                    .count()
-                    >= 2 =>
-            {
-                if let Type::Cell(scalar) | Type::Scalar(scalar) = value.ty
-                    && scalar != PACKED_I32
-                    && packed_width(scalar).is_some()
-                    && !scalars.contains(&scalar)
-                {
-                    scalars.push(scalar);
-                }
-            }
-            Statement::While { body, .. }
-            | Statement::For { body, .. }
-            | Statement::Loop { body, .. }
-            | Statement::Block(body) => collect_nested_writes(body, scalars),
-            Statement::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                collect_nested_writes(then_block, scalars);
-                collect_nested_writes(else_block, scalars);
-            }
-            Statement::Match { arms, .. } => {
-                for arm in arms {
-                    collect_nested_writes(&arm.body, scalars);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn scalar_literal_bits(value: &Expression, scalar: Scalar) -> Option<i128> {
     match &value.kind {
         ExpressionKind::Integer(bits) => Some(*bits),
@@ -839,6 +798,7 @@ struct Globals {
     // only needs to recognize the representations that lowering emitted.
     emits_compact_maps: bool,
     emits_inline_enum_headers: bool,
+    emits_coalesced_enum_payloads: bool,
     emits_inline_record_fields: bool,
     count_workers: Vec<String>,
     parallel_journals: bool,
@@ -861,7 +821,7 @@ struct Globals {
     texts: Vec<String>,
     packed_arrays: Vec<(u32, Vec<i64>)>,
     extended_packed: bool,
-    dense_nested_rows: Vec<Scalar>,
+    written_rows: BTreeMap<(usize, Span), row_layout::Leaves>,
     dense_initializers: Vec<String>,
     buffer_symbols: Vec<String>,
     c_text_symbols: Vec<String>,
@@ -954,6 +914,7 @@ struct Emitter<'program, 'globals> {
     output: String,
     register: usize,
     next_label: usize,
+    function_index: usize,
     worker: Option<parallel_region::Worker>,
     current_label: String,
     terminated: bool,
@@ -961,7 +922,7 @@ struct Emitter<'program, 'globals> {
     temporaries: Vec<Temporary>,
     primitive_slots: Vec<String>,
     dense_arrays: BTreeMap<usize, dense_array::DenseArray>,
-    scan_leaves: BTreeMap<usize, leaf_scan::Leaf>,
+    scan_leaves: BTreeMap<leaf_scan::ArrayPath, leaf_scan::Leaf>,
     dominated_bound: Option<dominated_bounds::Bound>,
     records: aggregate::Records,
     deferred_records: aggregate::Records,
@@ -988,6 +949,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             output: String::new(),
             register: 0,
             next_label: 0,
+            function_index: 0,
             worker: None,
             current_label: "entry".to_string(),
             terminated: false,
@@ -1082,6 +1044,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     }
 
     fn function(mut self, index: usize, split: bool) -> String {
+        self.function_index = index;
         if self.globals.compact_aggregates {
             self.deferred_records = aggregate::deferred_records(self.function, &self.records);
             self.reusable_records = aggregate::reusable_records(self.function);
@@ -1867,9 +1830,20 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
 
     fn packed_read_width(&self, scalar: Scalar) -> Option<u32> {
         let width = packed_width(scalar)?;
-        (scalar == PACKED_I32
-            || self.globals.extended_packed && !self.globals.dense_nested_rows.contains(&scalar))
-        .then_some(width)
+        (scalar == PACKED_I32 || self.globals.extended_packed).then_some(width)
+    }
+
+    fn written_row(&self, ty: &Type, span: Span) -> Option<row_layout::Leaves> {
+        if matches!(ty, Type::CellArray(element, _) if matches!(element.as_ref(), Type::Cell(scalar) if
+            !scalar.managed_bytes() && *scalar != PACKED_I32))
+        {
+            self.globals
+                .written_rows
+                .get(&(self.function_index, span))
+                .copied()
+        } else {
+            None
+        }
     }
 
     fn packed_literal_array(&mut self, elements: &[Expression]) -> Option<String> {
@@ -2343,6 +2317,10 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             if self.terminated {
                 break;
             }
+            if self.coalesce_enum_statements(statements) {
+                statements = &statements[2..];
+                continue;
+            }
             let (count, joined) = match dense_loops::emit(self, statements) {
                 Some((count, joined)) => (count, Some(joined)),
                 None => (1, None),
@@ -2358,6 +2336,63 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 self.label(&joined);
             }
             statements = remaining;
+        }
+    }
+
+    fn coalesce_enum_statements(&mut self, statements: &[Statement]) -> bool {
+        let [
+            Statement::Initialize {
+                local: record,
+                value,
+            },
+            Statement::Initialize {
+                local: dest,
+                value: variant,
+            }
+            | Statement::Assign {
+                local: dest,
+                value: variant,
+            },
+            ..,
+        ] = statements
+        else {
+            return false;
+        };
+        if !self.globals.compact_aggregates
+            || self.function.locals[*record].drop.is_some()
+            || self.records.contains_key(record)
+            || self.deferred_records.contains_key(record)
+            || self.reusable_records.contains_key(record)
+        {
+            return false;
+        }
+        let Some(literal) = aggregate::record_constructor(value) else {
+            return false;
+        };
+        let Some(header) = aggregate::local_enum_payload(variant, *record) else {
+            return false;
+        };
+
+        let depth = self.temporaries.len();
+        let result = self.coalesced_enum(literal, header);
+        self.temporaries.truncate(depth);
+        if let Some(result) = result {
+            self.release_slot(*record);
+            self.store_local_result(*dest, variant, &result);
+        }
+        true
+    }
+
+    fn store_local_result(&mut self, local: usize, value: &Expression, result: &str) {
+        if owns_local(&value.ty) {
+            self.release_slot(local);
+        }
+        self.line(format!(
+            "store {} {result}, ptr %slot.{local}",
+            ty(&value.ty)
+        ));
+        if self.function.locals[local].drop.is_some() {
+            self.line(format!("store i1 true, ptr %flag.{local}"));
         }
     }
 
@@ -2394,16 +2429,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             }
             Statement::Initialize { local, value } | Statement::Assign { local, value } => {
                 let result = self.expression(value)?;
-                if owns_local(&value.ty) {
-                    self.release_slot(*local);
-                }
-                self.line(format!(
-                    "store {} {result}, ptr %slot.{local}",
-                    ty(&value.ty)
-                ));
-                if self.function.locals[*local].drop.is_some() {
-                    self.line(format!("store i1 true, ptr %flag.{local}"));
-                }
+                self.store_local_result(*local, value, &result);
             }
             Statement::CellUpdate {
                 local,
@@ -3229,6 +3255,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     ) -> Option<String> {
         self.globals.cell_arrays = true;
         if matches!(expression.kind, ExpressionKind::CellArrayNew(_))
+            && self.written_row(&expression.ty, expression.span).is_none()
             && let Some(array) = self.packed_literal_array(elements)
         {
             return Some(array);
@@ -3237,7 +3264,6 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             Type::CellArray(element, _) => element.dynamic_shape_depth(),
             _ => 0,
         };
-        let mut first: Option<String> = None;
         let compact = self.globals.compact_aggregates
             && matches!(expression.kind, ExpressionKind::CellRecordNew(_))
             && (1..=32).contains(&elements.len());
@@ -3246,17 +3272,110 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         } else {
             None
         };
+        if let (Some(header), [_, payload]) = (enum_header, elements)
+            && let Some(literal) = aggregate::record_constructor(payload)
+        {
+            return self.coalesced_enum(literal, header);
+        }
+        let (fields, has_inline_fields) = self.managed_fields(
+            elements,
+            compact && matches!(expression.ty, Type::CellRecord { .. }),
+            enum_header.is_some(),
+            depth,
+        )?;
+        let array = if let Some(local) = reuse {
+            self.release_slot(local);
+            let previous = self.value(format!(
+                "call ptr @__vita_record_take_storage(ptr %record.reusable.{local})"
+            ));
+            let incoming = self.current_label.clone();
+            let empty = self.value(format!("icmp eq ptr {previous}, null"));
+            let allocate = self.fresh_label();
+            let join = self.fresh_label();
+            self.conditional(&empty, &allocate, &join);
+            self.label(&allocate);
+            let fresh = self.new_compact_map(elements.len());
+            self.branch(&join);
+            self.label(&join);
+            self.value(format!(
+                "phi ptr [ {previous}, %{incoming} ], [ {fresh}, %{allocate} ]"
+            ))
+        } else if elements.is_empty()
+            && let Type::CellArray(element, _) = &expression.ty
+            && matches!(element.as_ref(), Type::CellArray(..))
+        {
+            self.empty_array(element)
+        } else if compact {
+            self.new_compact_map(elements.len())
+        } else if !elements.is_empty()
+            && self.written_row(&expression.ty, expression.span) == Some(row_layout::Leaves::Long)
+        {
+            self.value(format!(
+                "call ptr @__vita_row_new(i64 {}, i1 false)",
+                elements.len()
+            ))
+        } else {
+            self.value(format!(
+                "call ptr @__vita_array_new(i64 {})",
+                elements.len()
+            ))
+        };
+        self.initialize_aggregate(&array, fields, compact);
+        if has_inline_fields {
+            self.mark_inline_record_fields(&array);
+        }
+        if let Some(header) = enum_header {
+            self.set_enum_header(&array, header);
+        }
+        Some(self.wrap_cell(&array))
+    }
+
+    fn coalesced_enum(&mut self, record: &Expression, header: u64) -> Option<String> {
+        let ExpressionKind::CellRecordNew(elements) = &record.kind else {
+            unreachable!("verified fresh record constructor");
+        };
+        self.globals.cell_arrays = true;
+        let (fields, has_inline_fields) = self.managed_fields(elements, true, false, 0)?;
+        self.globals.emits_compact_maps = true;
+        self.globals.emits_coalesced_enum_payloads = true;
+        let variant = self.value(format!(
+            "call ptr @__vita_enum_record_new(i64 {})",
+            elements.len()
+        ));
+        let payload = self.value(format!(
+            "call ptr @__vita_enum_record_payload(ptr {variant})"
+        ));
+        self.initialize_aggregate(&payload, fields, true);
+        if has_inline_fields {
+            self.mark_inline_record_fields(&payload);
+        }
+        self.initialize_aggregate(
+            &variant,
+            vec![("null".into(), false), (payload, true)],
+            true,
+        );
+        self.set_enum_header(&variant, header);
+        Some(self.wrap_cell(&variant))
+    }
+
+    fn managed_fields(
+        &mut self,
+        elements: &[Expression],
+        inline_scalars: bool,
+        inline_tag: bool,
+        depth: usize,
+    ) -> Option<(Vec<(String, bool)>, bool)> {
+        let mut first: Option<String> = None;
         // Own each field individually until every field has been
         // evaluated. A return can then release the initialized subset.
         let mut fields = Vec::with_capacity(elements.len());
         let mut has_inline_fields = false;
         for (index, element) in elements.iter().enumerate() {
-            if index == 0 && enum_header.is_some() {
+            if index == 0 && inline_tag {
                 fields.push(("null".into(), false));
                 continue;
             }
-            if compact
-                && matches!(expression.ty, Type::CellRecord { .. })
+            if inline_scalars
                 && let ExpressionKind::CellNew(payload) = &element.kind
                 && let Some(scalar) = payload.ty.scalar()
                 && aggregate::can_inline_field(scalar)
@@ -3282,59 +3401,28 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             }
             fields.push((pointer, is_cell_map(&element.ty)));
         }
-        let array = if let Some(local) = reuse {
-            self.release_slot(local);
-            let previous = self.value(format!(
-                "call ptr @__vita_record_take_storage(ptr %record.reusable.{local})"
-            ));
-            let incoming = self.current_label.clone();
-            let empty = self.value(format!("icmp eq ptr {previous}, null"));
-            let allocate = self.fresh_label();
-            let join = self.fresh_label();
-            self.conditional(&empty, &allocate, &join);
-            self.label(&allocate);
-            let fresh = self.new_compact_map(elements.len());
-            self.branch(&join);
-            self.label(&join);
-            self.value(format!(
-                "phi ptr [ {previous}, %{incoming} ], [ {fresh}, %{allocate} ]"
-            ))
-        } else if elements.is_empty()
-            && let Type::CellArray(element, _) = &expression.ty
-            && matches!(element.as_ref(), Type::CellArray(..))
-        {
-            self.empty_array(element)
-        } else if compact {
-            self.new_compact_map(elements.len())
-        } else {
-            self.value(format!(
-                "call ptr @__vita_array_new(i64 {})",
-                elements.len()
-            ))
-        };
+        Some((fields, has_inline_fields))
+    }
+
+    fn initialize_aggregate(&mut self, map: &str, fields: Vec<(String, bool)>, compact: bool) {
         let slot_function = if compact {
             "__vita_aggregate_initial_slot"
         } else {
             "__vita_array_at"
         };
         for (index, (pointer, tag)) in fields.into_iter().enumerate() {
-            let slot = self.value(format!(
-                "call ptr @{slot_function}(ptr {array}, i64 {index})"
-            ));
+            let slot = self.value(format!("call ptr @{slot_function}(ptr {map}, i64 {index})"));
             let tagged = self.wrap_cell(&pointer);
             let entry = self.value(format!("insertvalue {{ ptr, i1 }} {tagged}, i1 {tag}, 1"));
             self.line(format!("store {{ ptr, i1 }} {entry}, ptr {slot}"));
         }
-        if has_inline_fields {
-            self.mark_inline_record_fields(&array);
-        }
-        if let Some(header) = enum_header {
-            self.globals.emits_inline_enum_headers = true;
-            self.line(format!(
-                "call void @__vita_map_set_header(ptr {array}, i64 {header})"
-            ));
-        }
-        Some(self.wrap_cell(&array))
+    }
+
+    fn set_enum_header(&mut self, map: &str, header: u64) {
+        self.globals.emits_inline_enum_headers = true;
+        self.line(format!(
+            "call void @__vita_map_set_header(ptr {map}, i64 {header})"
+        ));
     }
 
     fn expression(&mut self, expression: &Expression) -> Option<String> {

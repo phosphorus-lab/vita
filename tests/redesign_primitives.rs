@@ -119,6 +119,33 @@ fn formats_positional_expressions_once_in_placeholder_order() {
 }
 
 #[test]
+fn typed_format_preserves_extreme_values_and_owned_text() {
+    let source = r#"
+        fn render(s: str, narrow: i32, minimum: i64, maximum: u64, wide: i128, zero: usize) {
+            str::format("{{{}}}{}:{narrow}:{minimum}:{maximum}:{wide}:{zero}:{s}", s, "")
+        }
+        fn replace(s: str) { &s = "new"; 0 }
+        $original = str::format("old");
+        $rendered = str::format("{original}{}", replace(original));
+        print(original);
+        print(rendered);
+        print(str::format(""));
+        print(str::format("{original}"));
+        print(render("🌸\0", -2147483648, -9223372036854775808, 18446744073709551615,
+            -170141183460469231731687303715884105727 - 1, 0));
+        "#;
+    let program = vita::redesign::check(source).unwrap();
+    let ir = vita::llvm::emit(&program);
+    assert!(ir.contains("call i64 @__vita_format_integer64"));
+    assert!(ir.contains("call i64 @__vita_rt_primitives_render_integer"));
+    assert!(!ir.contains("call i128 @__vita_rt_primitives_format"));
+    redesign_support::assert_program(
+        &program,
+        "new\nold0\n\nnew\n{🌸\0}:-2147483648:-9223372036854775808:18446744073709551615:-170141183460469231731687303715884105728:0:🌸\0\n",
+    );
+}
+
+#[test]
 fn text_methods_use_unicode_scalars_and_preserve_embedded_nul() {
     assert_output(
         r#"
