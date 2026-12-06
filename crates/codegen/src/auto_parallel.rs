@@ -146,7 +146,9 @@ impl Guards<'_, '_, '_> {
 }
 
 fn worker(name: &str, captures: usize, comparison: &str) -> String {
-    let mut code = format!("define internal i64 {name}(ptr %ctx, i64 %chunk) {{\nentry:\n");
+    let mut code = format!(
+        "{name}.grain = internal global i64 0, align 8\ndefine internal i64 {name}(ptr %ctx, i64 %chunk) {{\nentry:\n"
+    );
     // Context layout: [up to nine chunk boundaries, read-only scalar captures...].
     code.push_str("  %lo.ptr = getelementptr i64, ptr %ctx, i64 %chunk\n  %hi.ptr = getelementptr i64, ptr %lo.ptr, i64 1\n  %lo = load i64, ptr %lo.ptr\n  %hi = load i64, ptr %hi.ptr\n");
     for i in 0..captures {
@@ -309,7 +311,7 @@ pub(super) fn emit(
         ir.line(format!("store i64 {v}, ptr {ptr}"));
     }
     let count = ir.value(format!(
-        "call i64 @__vita_auto_count_chunks(ptr {name}, ptr {ctx}, i64 {start}, i64 {end}, i64 {capacity})"
+        "call i64 @__vita_auto_count_chunks(ptr {name}.grain, ptr {name}, ptr {ctx}, i64 {start}, i64 {end}, i64 {capacity})"
     ));
     // A sentinel can coincide with a valid maximal count. Replaying the
     // original pure loop in that case also yields the correct result.

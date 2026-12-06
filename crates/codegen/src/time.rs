@@ -2,7 +2,7 @@ use super::*;
 use vita_core::ir::TimeOp;
 
 pub(super) fn emit_declarations(output: &mut String, globals: &Globals) {
-    if globals.clock_gettime {
+    if globals.clock_gettime || !globals.count_workers.is_empty() {
         output.push_str("declare i32 @clock_gettime(i32, ptr)\n");
     }
     if globals.clock_nanosleep {

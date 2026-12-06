@@ -113,7 +113,9 @@ fn dispatch(
         .copied()
         .collect();
     let worker = outline(ir, &name, index, statements, &effects, &shadows, &slots);
-    ir.globals.count_workers.push(worker);
+    ir.globals.count_workers.push(format!(
+        "{name}.grain = internal global i64 0, align 8\n{worker}"
+    ));
     let serial = ir.fresh_label();
     let allocate = ir.fresh_label();
     let setup = ir.fresh_label();
@@ -199,7 +201,7 @@ fn dispatch(
         ir.line(format!("store ptr {}, ptr {field}", j.rows));
     }
     let capacity = ir.value(format!("udiv i64 {trip}, {GRAIN}"));
-    let result = ir.value(format!("call i64 @__vita_auto_count_chunks(ptr {name}, ptr {ctx}, i64 {start}, i64 {end}, i64 {capacity})"));
+    let result = ir.value(format!("call i64 @__vita_auto_count_chunks(ptr {name}.grain, ptr {name}, ptr {ctx}, i64 {start}, i64 {end}, i64 {capacity})"));
     let success = ir.value(format!("icmp eq i64 {result}, 0"));
     ir.conditional(&success, &commit, &discard);
     ir.label(&discard);

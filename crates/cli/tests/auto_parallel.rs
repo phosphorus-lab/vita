@@ -560,3 +560,54 @@ fn shared_write_grants_stay_on_the_caller() {
         assert_eq!(actual.stderr, b"dispatch\njoined\n");
     }
 }
+
+#[test]
+fn repeated_dispatch_uses_site_timing_and_retains_the_affinity_limit() {
+    let dir = Scratch::new();
+    let source = r#"
+        fn count(end: usize) -> usize {
+            $i: usize = 0;
+            $n: usize = 0;
+            * i < end { ? i % 7 == 0 { n += 1; } i += 1; }
+            n
+        }
+        print(count(4194310)); print(count(4194310)); print(count(4194310));
+    "#;
+    fs::write(dir.0.join("repeat.vita"), source).unwrap();
+    let ir = success(
+        Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .current_dir(&dir.0)
+            .args(["emit-llvm", "repeat.vita", FLAG])
+            .output()
+            .unwrap(),
+    );
+    fs::write(dir.0.join("repeat.ll"), ir).unwrap();
+    // Fast first observation reduces the second dispatch to two chunks. A
+    // slow second observation restores the original eight on the third call.
+    let clock = r#"
+        #include <time.h>
+        int __wrap_clock_gettime(clockid_t id, struct timespec *out) {
+            static int calls;
+            static const long marks[] = {1, 10001, 10002, 9010002, 9010003, 9020003};
+            if (calls >= 6) abort();
+            out->tv_sec = 1; out->tv_nsec = marks[calls++]; return 0;
+        }
+    "#;
+    fs::write(dir.0.join("probe.c"), format!("{THREAD_PROBE}\n{clock}")).unwrap();
+    success(Command::new("clang").current_dir(&dir.0)
+        .args(["-O2","repeat.ll","probe.c","-Wl,--wrap=clock_gettime,--wrap=sched_getaffinity,--wrap=pthread_create,--wrap=pthread_join","-pthread","-lm","-o","repeat"])
+        .output().unwrap());
+    let result = Command::new(dir.0.join("repeat")).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"599188\n599188\n599188\n");
+    let dispatches = "dispatch\n".repeat(7)
+        + &"joined\n".repeat(7)
+        + "dispatch\njoined\n"
+        + &"dispatch\n".repeat(7)
+        + &"joined\n".repeat(7);
+    assert_eq!(String::from_utf8(result.stderr).unwrap(), dispatches);
+}
