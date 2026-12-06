@@ -1,0 +1,13 @@
+#stdlib::process;
+
+fn main() {
+    $limit = i32::parse(process::arg(1)).unwrap();
+    $checksum: usize = 0;
+    $i = 0;
+    * i < limit {
+        $text = str::format("é::payload::{i}::end::é::payload::{i}::end");
+        checksum = (checksum + text.byte_len()) % 1000003;
+        i += 1;
+    }
+    print(checksum);
+}
