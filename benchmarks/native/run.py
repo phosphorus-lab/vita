@@ -37,6 +37,10 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def c_flags(case):
+    return C_FLAGS + (["-ftrapv"] if case == "fib" else [])
+
+
 def compile_case(work, case, n, args):
     src = HERE / case
     work.mkdir()
@@ -58,7 +62,7 @@ def compile_case(work, case, n, args):
         vita_source = work / "main.vita"
         vita_source.write_text(materialize(case, n, (src / "main.vita").read_text(), odd_segment=args.odd_segment))
     binaries = {lang: work / lang for lang in ("c", "rust", "vita")}
-    commands = [[args.cc, *C_FLAGS, c_source, "-lm", "-o", binaries["c"]],
+    commands = [[args.cc, *c_flags(case), c_source, "-lm", "-o", binaries["c"]],
                 [args.rustc, *RUST_FLAGS, rust_source, "-o", binaries["rust"]],
                 [args.vitac, "-O2", vita_source, "-o", binaries["vita"]]]
     for command in commands:
@@ -222,7 +226,7 @@ def main():
             print(f"  checksum {checksum} agrees", flush=True)
             compiled[case] = binaries
             report["cases"][case] = {
-                "input": size, "checksum": checksum,
+                "input": size, "checksum": checksum, "c_flags": c_flags(case),
                 "sources_sha256": {p.name: digest(p) for p in sorted((HERE / case).glob("main.*"))},
                 "languages": {},
             }
