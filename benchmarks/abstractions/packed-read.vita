@@ -1,17 +1,17 @@
 #stdlib::process;
 
 fn scan(values: i32[], rounds: usize) -> i32 {
-    $hash = 0;
+    $total = 0;
     $round: usize = 0;
     * round < rounds {
         $i: usize = 0;
         * i < values.len() {
-            hash = (hash * 17 + values[i]) % 1000003;
+            total += values[i];
             i += 1;
         }
         round += 1;
     }
-    hash
+    total
 }
 
 fn main() {
