@@ -55,6 +55,24 @@ fn scan_reads_sliced_packed_and_shared_values_across_misaligned_leaves() {
 }
 
 #[test]
+fn array_length_bound_scans_slices_and_preserves_first_fault() {
+    let scan = SCAN.replace("i < end", "i < a.len()");
+    let source =
+        format!("{scan} $a = [1,2,3,4]; print(sum(a[1..3], a, 0, 0)); sum(a[0..0], a, 0, 0)");
+    let program = lowered(&source);
+    assert!(llvm::emit(&program).contains("; array leaf scan/v1"));
+    assert_program(&program, "8\n0\n");
+
+    for (first, expected) in [
+        ("2147483647", FailureKind::Overflow),
+        ("1", FailureKind::Bounds),
+    ] {
+        let source = format!("{scan} $a = [{first}, 3]; $b = [2]; print(11); sum(a,b,0,0)");
+        assert_native_failure(&lowered(&source), expected);
+    }
+}
+
+#[test]
 fn scan_preserves_float_product_and_accumulation_order() {
     let source = r#"
         fn dot(a: f64[], b: f64[]) -> f64 {

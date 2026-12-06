@@ -10,7 +10,7 @@ use vita_core::ir::Local;
 #[derive(Debug, PartialEq, Eq)]
 struct Scan {
     index: usize,
-    bound: Bound,
+    bound: LoopBound,
     arrays: BTreeMap<ArrayPath, Scalar>,
     write: Option<usize>,
 }
@@ -19,6 +19,33 @@ struct Scan {
 enum Bound {
     Local(usize),
     Literal(i128),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopBound {
+    Operand(Bound),
+    Length(usize),
+}
+
+impl LoopBound {
+    fn derive(locals: &[Local], right: &Expression) -> Option<Self> {
+        if let Expr::CellArrayLength(array) = &right.kind {
+            let Expr::Local(root) = array.kind else {
+                return None;
+            };
+            let local = locals.get(root)?;
+            return (right.ty == Type::Scalar(Scalar::Usize)
+                && matches!(array.ty, Type::CellArray(..))
+                && array.ty == local.ty
+                && local.drop.is_none())
+            .then_some(Self::Length(root));
+        }
+        operand(locals, right).map(Self::Operand)
+    }
+
+    fn uses_word(self, local: usize) -> bool {
+        self == Self::Operand(Bound::Local(local))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -95,8 +122,8 @@ impl Scan {
         if local_scalar(locals, index)? != Scalar::Usize {
             return None;
         }
-        let bound = operand(locals, right)?;
-        if bound == Bound::Local(index) {
+        let bound = LoopBound::derive(locals, right)?;
+        if bound.uses_word(index) {
             return None;
         }
         let (step, updates) = body.statements.split_last()?;
@@ -119,7 +146,7 @@ impl Scan {
                 return None;
             };
             if *local == index
-                || scan.bound == Bound::Local(*local)
+                || scan.bound.uses_word(*local)
                 || local_scalar(locals, *local)? != value.ty.scalar()?
             {
                 return None;
@@ -140,7 +167,7 @@ impl Scan {
     fn write_scan(
         locals: &[Local],
         index: usize,
-        bound: Bound,
+        bound: LoopBound,
         updates: &[Statement],
     ) -> Option<Self> {
         let [store] = updates else {
@@ -294,7 +321,12 @@ pub(super) fn emit(
     }
 
     let start = emitter.value(format!("load i64, ptr %slot.{}", scan.index));
-    let end = emit_operand(emitter, scan.bound);
+    let Expr::Compare { right, .. } = &condition.kind else {
+        unreachable!()
+    };
+    // Evaluate the initial limit just as the source condition does. The body
+    // proof excludes shape changes, including through grants and calls.
+    let end = emitter.expression(right)?;
     Some(emit_scan(
         emitter,
         scan,
@@ -367,11 +399,13 @@ fn emit_scan(
             map = emitter.value(format!("load ptr, ptr {slot}"));
             guard_map(emitter, &map, &checked);
         }
-        let length = emitter.value(format!("call i64 @__vita_array_length(ptr {map})"));
-        let contained = emitter.value(format!("icmp ule i64 {end}, {length}"));
-        let next = emitter.fresh_label();
-        emitter.conditional(&contained, &next, &checked);
-        emitter.label(&next);
+        if scan.bound != LoopBound::Length(root) || !path.prefix.is_empty() {
+            let length = emitter.value(format!("call i64 @__vita_array_length(ptr {map})"));
+            let contained = emitter.value(format!("icmp ule i64 {end}, {length}"));
+            let next = emitter.fresh_label();
+            emitter.conditional(&contained, &next, &checked);
+            emitter.label(&next);
+        }
         maps.insert(path, (map, scalar));
     }
     emitter.branch(&chunk);
@@ -630,8 +664,17 @@ mod tests {
         forged.arrays.clear();
         assert!(!forged.verify(&locals, &condition, &body));
         forged.arrays.insert(ArrayPath::root(3), Scalar::Usize);
-        forged.bound = Bound::Literal(2);
+        forged.bound = LoopBound::Operand(Bound::Literal(2));
         assert!(!forged.verify(&locals, &condition, &body));
+        let mut length_condition = condition.clone();
+        if let Expr::Compare { right, .. } = &mut length_condition.kind {
+            right.kind = Expr::CellArrayLength(Box::new(expression(array.clone(), Expr::Local(3))));
+        }
+        let mut length_proof = Scan::derive(&locals, &length_condition, &body).unwrap();
+        assert_eq!(length_proof.bound, LoopBound::Length(3));
+        assert!(length_proof.verify(&locals, &length_condition, &body));
+        length_proof.bound = LoopBound::Length(5);
+        assert!(!length_proof.verify(&locals, &length_condition, &body));
         let mut rebound = body.clone();
         if let Statement::Assign { local, .. } = &mut rebound.statements[0] {
             *local = 1;
