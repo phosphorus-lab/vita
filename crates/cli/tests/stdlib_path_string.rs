@@ -14,6 +14,10 @@ fn output(result: Output) -> Vec<u8> {
 }
 
 fn run_modes(source: &str) -> Vec<Output> {
+    run_modes_with_baseline(source, false)
+}
+
+fn run_modes_with_baseline(source: &str, compare_baseline: bool) -> Vec<Output> {
     let scratch = Scratch::new();
     std::fs::write(scratch.0.join("test.vita"), source).unwrap();
     let vitac = |args: &[&str]| {
@@ -33,11 +37,18 @@ fn run_modes(source: &str) -> Vec<Output> {
             .unwrap(),
     );
     for mode in ["-O0", "-O2"] {
-        output(vitac(&[mode, "test.vita", "-o", "test-program"]));
-        let run = Command::new(scratch.0.join("test-program"))
-            .output()
-            .unwrap();
-        results.push(run);
+        for flags in [None, compare_baseline.then_some("--no-proofs")] {
+            let args = [mode, "test.vita", "-o", "test-program"];
+            let args = args.into_iter().chain(flags).collect::<Vec<_>>();
+            output(vitac(&args));
+            let run = Command::new(scratch.0.join("test-program"))
+                .output()
+                .unwrap();
+            results.push(run);
+            if !compare_baseline {
+                break;
+            }
+        }
     }
     results
 }
@@ -161,6 +172,50 @@ fn temporary_string_slices_keep_the_source_alive_during_consumption() {
         "#,
         "5\n3\n228\ntrue\n3\ntrue\nchanged\né世\n",
     );
+}
+
+#[test]
+fn byte_slice_consumers_preserve_operand_order_and_failures() {
+    let source = r#"
+        fn source() -> str {
+            print("source");
+            $text = "aé世界z";
+            str::format("{text}")
+        }
+        fn next(label: str, value: usize) -> usize {
+            print(label);
+            value
+        }
+        print(source().slice(next("from", 1), next("to", 9))
+            .slice(next("nested from", 2), next("nested to", 5))
+            .byte_at(next("index", 1)));
+        "#;
+    for run in run_modes_with_baseline(source, true) {
+        assert_eq!(
+            output(run),
+            "source\nfrom\nto\nnested from\nnested to\nindex\n184\n".as_bytes()
+        );
+    }
+
+    for (source, expected_output, expected_error) in [
+        (
+            r#"print("é".slice(1, 2).byte_at({ print("index"); 9 }));"#,
+            "",
+            "invalid UTF-8 slice bounds",
+        ),
+        (
+            r#"print("éz".slice(0, 2).byte_at({ print("index"); 2 }));"#,
+            "index\n",
+            "index out of bounds",
+        ),
+    ] {
+        for run in run_modes_with_baseline(source, true) {
+            assert_eq!(run.stdout, expected_output.as_bytes());
+            assert!(!run.status.success());
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(stderr.contains(expected_error), "{stderr}");
+        }
+    }
 }
 
 #[test]

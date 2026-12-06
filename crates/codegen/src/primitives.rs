@@ -59,6 +59,20 @@ impl Emitter<'_, '_> {
             return self.array_repeat(&args[0], &args[1], expression);
         }
         let depth = self.temporaries.len();
+        if matches!(op, PrimitiveOp::ByteLen | PrimitiveOp::ByteAt)
+            && self.borrowable_text_slice(&args[0]).is_some()
+        {
+            let (data, size) = self.text_consumer_range(&args[0])?;
+            let result = if op == PrimitiveOp::ByteAt {
+                let index = self.expression(&args[1])?;
+                self.text_byte_at(&data, &size, &index, expression.span)
+            } else {
+                size
+            };
+            self.release_temporaries(depth);
+            self.temporaries.truncate(depth);
+            return Some(result);
+        }
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
             // These consumers cannot return the descriptor or invoke user code
@@ -68,8 +82,6 @@ impl Emitter<'_, '_> {
                 PrimitiveOp::TextSlice
                     | PrimitiveOp::TextCheckOffset
                     | PrimitiveOp::Contains
-                    | PrimitiveOp::ByteLen
-                    | PrimitiveOp::ByteAt
                     | PrimitiveOp::CharCount
             ) {
                 self.text_consumer_operand(arg)?
@@ -176,8 +188,14 @@ impl Emitter<'_, '_> {
                 self.value(format!("trunc i64 {value} to i32"))
             }
             PrimitiveOp::TextSlice => {
-                let (data, bytes, length) =
-                    self.checked_text_range(&values[0], &values[1], &values[2], expression.span);
+                let (base, length) = self.text_descriptor_parts(&values[0]);
+                let (data, bytes) = self.checked_text_range(
+                    &base,
+                    &length,
+                    &values[1],
+                    &values[2],
+                    expression.span,
+                );
                 self.value(format!(
                     "call i128 @__vita_text_slice_owned(i128 {}, ptr {data}, i64 {bytes}, i64 {length})",
                     values[0]
@@ -219,15 +237,8 @@ impl Emitter<'_, '_> {
                 ))
             }
             PrimitiveOp::ByteAt => {
-                let (address, high) = self.split_primitive(&values[0]);
-                let size = self.value(format!("and i64 {high}, {}", i64::MAX));
-                let index = &values[1];
-                let valid = self.value(format!("icmp ult i64 {index}, {size}"));
-                self.guard(&valid, FailureKind::Bounds, expression.span);
-                let base = self.value(format!("inttoptr i64 {address} to ptr"));
-                let ptr = self.value(format!("getelementptr i8, ptr {base}, i64 {index}"));
-                let byte = self.value(format!("load i8, ptr {ptr}"));
-                self.value(format!("zext i8 {byte} to i64"))
+                let (data, size) = self.text_descriptor_parts(&values[0]);
+                self.text_byte_at(&data, &size, &values[1], expression.span)
             }
             PrimitiveOp::NormalizeHex => {
                 self.use_primitive_runtime();
@@ -269,21 +280,34 @@ impl Emitter<'_, '_> {
         Some(result)
     }
 
+    fn text_descriptor_parts(&mut self, value: &str) -> (String, String) {
+        let (address, high) = self.split_primitive(value);
+        let data = self.value(format!("inttoptr i64 {address} to ptr"));
+        let length = self.value(format!("and i64 {high}, {}", i64::MAX));
+        (data, length)
+    }
+
+    fn text_byte_at(&mut self, data: &str, size: &str, index: &str, span: Span) -> String {
+        let valid = self.value(format!("icmp ult i64 {index}, {size}"));
+        self.guard(&valid, FailureKind::Bounds, span);
+        let ptr = self.value(format!("getelementptr i8, ptr {data}, i64 {index}"));
+        let byte = self.value(format!("load i8, ptr {ptr}"));
+        self.value(format!("zext i8 {byte} to i64"))
+    }
+
     fn checked_text_range(
         &mut self,
-        value: &str,
+        base: &str,
+        length: &str,
         from: &str,
         to: &str,
         span: Span,
-    ) -> (String, String, String) {
+    ) -> (String, String) {
         self.globals.text_storage = true;
-        let (address, high) = self.split_primitive(value);
-        let length = self.value(format!("and i64 {high}, {}", i64::MAX));
         let ordered = self.value(format!("icmp ule i64 {from}, {to}"));
         let bounded = self.value(format!("icmp ule i64 {to}, {length}"));
         let valid = self.value(format!("and i1 {ordered}, {bounded}"));
         self.guard(&valid, FailureKind::InvalidUtf8Slice, span);
-        let base = self.value(format!("inttoptr i64 {address} to ptr"));
         let start = self.value(format!(
             "call i1 @__vita_text_boundary(ptr {base}, i64 {length}, i64 {from})"
         ));
@@ -294,23 +318,43 @@ impl Emitter<'_, '_> {
         self.guard(&valid, FailureKind::InvalidUtf8Slice, span);
         let data = self.value(format!("getelementptr i8, ptr {base}, i64 {from}"));
         let bytes = self.value(format!("sub i64 {to}, {from}"));
-        (data, bytes, length)
+        (data, bytes)
     }
 
-    pub(super) fn text_consumer_operand(&mut self, operand: &Expression) -> Option<String> {
+    fn borrowable_text_slice<'a>(&self, operand: &'a Expression) -> Option<&'a [Expression]> {
         if self.globals.native_proofs
             && let ExpressionKind::Primitive {
                 op: PrimitiveOp::TextSlice,
                 args,
             } = &operand.kind
         {
-            let [text, from, to] = args.as_slice() else {
+            Some(args)
+        } else {
+            None
+        }
+    }
+
+    fn text_consumer_range(&mut self, operand: &Expression) -> Option<(String, String)> {
+        if let Some(args) = self.borrowable_text_slice(operand) {
+            let [text, from, to] = args else {
                 unreachable!("checked text slice operands")
             };
-            let value = self.text_consumer_operand(text)?;
+            // Hold the evaluated backing on the caller's cleanup stack. Each
+            // range is checked before evaluating the next range or byte index.
+            let (base, length) = self.text_consumer_range(text)?;
             let from = self.expression(from)?;
             let to = self.expression(to)?;
-            let (data, bytes, _) = self.checked_text_range(&value, &from, &to, operand.span);
+            Some(self.checked_text_range(&base, &length, &from, &to, operand.span))
+        } else {
+            let value = self.expression(operand)?;
+            self.track_value(&value, &operand.ty);
+            Some(self.text_descriptor_parts(&value))
+        }
+    }
+
+    pub(super) fn text_consumer_operand(&mut self, operand: &Expression) -> Option<String> {
+        if self.borrowable_text_slice(operand).is_some() {
+            let (data, bytes) = self.text_consumer_range(operand)?;
             let address = self.value(format!("ptrtoint ptr {data} to i128"));
             let bytes = self.value(format!("zext i64 {bytes} to i128"));
             let high = self.value(format!("shl i128 {bytes}, 64"));

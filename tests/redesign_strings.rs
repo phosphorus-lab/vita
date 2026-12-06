@@ -78,3 +78,45 @@ fn direct_slice_consumers_borrow_the_checked_source_range() {
     );
     assert_program(&program, "true\né\n");
 }
+
+#[test]
+fn byte_consumers_keep_checked_slice_ranges_unboxed() {
+    let program = vita::redesign::check(
+        r#"
+        fn consume(text: str, from: usize, to: usize, index: usize) -> usize {
+            text.slice(from, to).slice(0, 2).byte_at(index)
+        }
+        fn length(text: str, from: usize, to: usize) -> usize {
+            text.slice(from, to).byte_len()
+        }
+        fn main() {
+            print(consume("aéz", 1, 3, 1));
+            length("aéz", 1, 3)
+        }
+        "#,
+    )
+    .unwrap();
+    let optimized = vita::llvm::emit(&program);
+    let baseline = vita::llvm::emit_with_lowering_options(
+        &program,
+        vita::llvm::LoweringOptions {
+            native_proofs: false,
+            ..Default::default()
+        },
+    );
+    let functions = |llvm: &str, instruction: &str| {
+        llvm.lines()
+            .filter(|line| line.contains(instruction))
+            .count()
+    };
+    let slice = "call i128 @__vita_text_slice_owned(";
+    assert_eq!(
+        functions(&baseline, slice) - functions(&optimized, slice),
+        3
+    );
+    assert_eq!(
+        functions(&optimized, "ptrtoint ptr") - functions(&baseline, "ptrtoint ptr"),
+        0
+    );
+    assert_program(&program, "169\n2\n");
+}
