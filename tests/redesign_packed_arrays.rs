@@ -607,3 +607,25 @@ fn compound_array_checks_match_interpreter_failure_order() {
     assert!(llvm::emit(&program).contains("; array leaf write scan/v1"));
     assert_native_failure(&program, FailureKind::Overflow);
 }
+
+#[test]
+fn floating_compound_updates_keep_lane_width_and_detach_aliases() {
+    let program = redesign::check(
+        r#"
+        $a = [-1.5f32; 103];
+        $b = [1.25f64; 103];
+        $snapshot = a[32];
+        &snapshot = 6.0f32;
+        b[65] = -3.0f64;
+        $i: usize = 0;
+        * i < 103 { a[i] *= 2.0f32; i += 1; }
+        i = 0;
+        * i < 103 { b[i] -= 0.25f64; i += 1; }
+        print(a[0] == -3.0f32); print(a[32] == 12.0f32); print(snapshot == 6.0f32);
+        print(b[102] == 1.0f64); print(b[65] == -3.25f64);
+        "#,
+    )
+    .unwrap();
+    let (optimized, _) = vita::scalar_locals::optimize(&program);
+    assert_program(&optimized, "true\ntrue\ntrue\ntrue\ntrue\n");
+}
