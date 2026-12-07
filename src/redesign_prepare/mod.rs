@@ -32,7 +32,7 @@ pub(crate) const WRITE_BUFFER: &str = "stdlib::c::write_buffer";
 pub(crate) mod visit;
 
 fn problem(message: impl Into<String>) -> Diagnostic {
-    Diagnostic::new(Span { line: 1, column: 1 }, message)
+    Diagnostic::new(Span::new(1, 1), message)
 }
 
 pub(crate) fn prepare(mut program: Program) -> Result<Program, Diagnostic> {

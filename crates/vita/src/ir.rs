@@ -295,9 +295,19 @@ impl Binary {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
+    pub source_files: Vec<std::path::PathBuf>,
     pub structs: Vec<StructDefinition>,
     pub functions: Vec<Function>,
     pub entry: usize,
+}
+
+impl Program {
+    pub fn source_file(&self, span: Span) -> Option<&std::path::Path> {
+        span.source
+            .checked_sub(1)
+            .and_then(|i| self.source_files.get(i))
+            .map(|path| path.as_path())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

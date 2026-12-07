@@ -220,6 +220,7 @@ fn lower_inner(
         })
         .collect();
     Ok(ir::Program {
+        source_files: Vec::new(),
         structs: Vec::new(),
         functions,
         entry,
@@ -1099,12 +1100,20 @@ impl<'a, 'b> Checker<'a, 'b> {
                 {
                     self.contextualize_empty(&mut value, bounds, path.len());
                 }
+                // Rebinding a field replaces its array value. Rebinding a row
+                // or mutating shared array contents must preserve the shape.
+                let dynamic_shape_depth =
+                    if !shared && matches!(path.last(), Some(ir::CellProjection::Field(_))) {
+                        0
+                    } else {
+                        ty.dynamic_shape_depth()
+                    };
                 return Ok(Statement::CellPathRebind {
                     local,
                     path,
                     value,
                     shared,
-                    dynamic_shape_depth: ty.dynamic_shape_depth(),
+                    dynamic_shape_depth,
                     span,
                 });
             }
@@ -2112,7 +2121,13 @@ impl<'a, 'b> Checker<'a, 'b> {
         span: Span,
     ) -> Result<Expression, Diagnostic> {
         let Type::CellRecord { name: record, .. } = &receiver.ty else {
-            return Err(Diagnostic::new(span, "a method receiver must be a record"));
+            return Err(Diagnostic::new(
+                span,
+                format!(
+                    "type `{}` has no method `{name}`",
+                    source_type(&receiver.ty)
+                ),
+            ));
         };
         let inherent = records::method_key(record, name);
         let candidates = self.compiler.classes.candidates(record, name);
@@ -2602,7 +2617,7 @@ fn annotation(ty: &ast::Type, span: Span) -> Result<Type, Diagnostic> {
 }
 
 fn origin() -> Span {
-    Span { line: 1, column: 1 }
+    Span::new(1, 1)
 }
 
 struct SourceLocations {
@@ -2634,6 +2649,7 @@ impl SourceLocations {
         Span {
             line,
             column: offset - self.line_starts[line - 1] + 1,
+            source: 0,
         }
     }
 }

@@ -63,7 +63,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         pgo: Pgo::Off,
     };
     let mut stage = None;
-    let mut fuel = 1_000_000;
+    let mut fuel = u64::MAX;
     let mut proofs = true;
     let mut auto_parallel = false;
     let mut c_library_path = None;
@@ -329,9 +329,13 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     if command == "check"
         && let Some(module) = crate::llvm::bootstrap::modules::for_path(Path::new(source_path))
     {
-        module
-            .check(&source, &|_, _, _| {})
-            .map_err(|e| problem(format!("{source_path}:{e}")))?;
+        module.check(&source, &|_, _, _| {}).map_err(|e| {
+            problem(if e.path.is_some() {
+                e.to_string()
+            } else {
+                format!("{source_path}:{e}")
+            })
+        })?;
         return Ok(());
     }
     let program = crate::redesign_prepare::compile_path_with_imports(
@@ -341,7 +345,13 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         library,
         imports.unwrap_or_default(),
     )
-    .map_err(|error| problem(format!("{source_path}:{error}")))?;
+    .map_err(|error| {
+        problem(if error.path.is_some() {
+            error.to_string()
+        } else {
+            format!("{source_path}:{error}")
+        })
+    })?;
     let want_proofs = command == "proofs" || proofs && matches!(command, "build" | "emit-llvm");
     let optimized = want_proofs.then(|| {
         crate::NativeLowering::optimize(crate::scalar_abi::optimize(&program), Vec::new(), false)
@@ -381,45 +391,57 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 lowered.guarded_ranges.len()
             );
         }
-        "run" => {
-            let mut input = std::io::stdin().lock();
-            let mut output = std::io::stdout().lock();
-            let mut write = |text: &str| {
-                let _ = output
-                    .write_all(text.as_bytes())
-                    .and_then(|()| output.flush());
-            };
-            let library = c_library
-                .as_deref()
-                .map(|path| {
-                    // The user explicitly selected a trusted Vita C adapter library.
-                    unsafe { interpreter::CBufferLibrary::open(path) }.map_err(problem)
+        "run" => std::thread::scope(|scope| {
+            // The interpreter uses Rust frames for guest calls. Reserve enough
+            // stack for useful recursion even in unoptimized builds.
+            std::thread::Builder::new()
+                .name("vita-interpreter".into())
+                .stack_size(128 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let mut input = std::io::stdin().lock();
+                    let mut output = std::io::stdout().lock();
+                    let mut write = |text: &str| {
+                        let _ = output
+                            .write_all(text.as_bytes())
+                            .and_then(|()| output.flush());
+                    };
+                    let library = c_library
+                        .as_deref()
+                        .map(|path| {
+                            // The user explicitly selected a trusted Vita C adapter library.
+                            unsafe { interpreter::CBufferLibrary::open(path) }.map_err(problem)
+                        })
+                        .transpose()?;
+                    let host =
+                        interpreter::CliHost::new(source_path, guest_args).map_err(problem)?;
+                    let result = interpreter::execute_with_callbacks(
+                        &program,
+                        fuel,
+                        &mut input,
+                        &mut write,
+                        library.as_ref(),
+                        Some(&host),
+                    );
+                    match result {
+                        Ok(interpreter::Value::Unit) => {}
+                        Ok(value) => println!("{value}"),
+                        Err(error) => {
+                            return Err((
+                                if matches!(error, RuntimeError::Failure { .. }) {
+                                    70
+                                } else {
+                                    2
+                                },
+                                error.located(&program).to_string(),
+                            ));
+                        }
+                    }
+                    Ok(())
                 })
-                .transpose()?;
-            let host = interpreter::CliHost::new(source_path, guest_args).map_err(problem)?;
-            let result = interpreter::execute_with_callbacks(
-                &program,
-                fuel,
-                &mut input,
-                &mut write,
-                library.as_ref(),
-                Some(&host),
-            );
-            match result {
-                Ok(interpreter::Value::Unit) => {}
-                Ok(value) => println!("{value}"),
-                Err(error) => {
-                    return Err((
-                        if matches!(error, RuntimeError::Failure { .. }) {
-                            70
-                        } else {
-                            2
-                        },
-                        error.to_string(),
-                    ));
-                }
-            }
-        }
+                .map_err(|error| problem(format!("cannot start interpreter: {error}")))?
+                .join()
+                .map_err(|_| problem("interpreter thread panicked"))?
+        })?,
         "emit-llvm" => {
             let llvm = crate::llvm::emit_with_lowering_options(native, lowering_options);
             if let Some(output) = output {

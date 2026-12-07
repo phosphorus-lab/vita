@@ -46,7 +46,7 @@ pub(super) fn freestanding_scalars() -> vita::Program {
     program(vec![function("main", vec![], i64, vec![], body)])
 }
 
-const SPAN: Span = Span { line: 1, column: 1 };
+const SPAN: Span = Span::new(1, 1);
 const I8: Scalar = Scalar::Integer {
     bits: 8,
     signed: true,
@@ -130,6 +130,7 @@ fn function(
 
 fn program(functions: Vec<Function>) -> vita::Program {
     vita::Program {
+        source_files: Vec::new(),
         structs: Vec::new(),
         entry: functions.len() - 1,
         functions,

@@ -64,7 +64,7 @@ impl NativeLowering {
 pub fn compile_redesign_file(path: &std::path::Path) -> Result<Program, Diagnostic> {
     let source = std::fs::read_to_string(path).map_err(|error| {
         Diagnostic::new(
-            diagnostic::Span { line: 1, column: 1 },
+            diagnostic::Span::new(1, 1),
             format!("{}: {error}", path.display()),
         )
     })?;

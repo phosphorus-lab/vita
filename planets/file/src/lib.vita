@@ -21,6 +21,15 @@ fn pair(path: str, value: str) -> str {
 
 @fn create(path: str, data: str) { host::text("create", pair(path, data)); }
 @fn write(path: str, data: str) { host::text("replace", pair(path, data)); }
+// Return an error to the caller and leave an existing destination intact.
+@fn try_write(path: str, data: str) -> Result<bool, str> {
+    ? path == "" { return Err("empty path"); }
+    ? path.contains("\0") { return Err("unexpected NUL in path"); }
+    $status = host::text("try_replace", pair(path, data));
+    ? status == "" { return Ok(true); }
+    Err(str::format("cannot write '{}' (errno {})", path, status))
+}
+
 @fn move_file(from: str, to: str) { host::text("move_file", pair(from, to)); }
 @fn publish_dir(from: str, to: str) -> bool {
     host::text("publish_dir", pair(from, to)) == "1"

@@ -4,12 +4,32 @@ use std::fmt;
 pub struct Span {
     pub line: usize,
     pub column: usize,
+    /// 1-based source file index in Checked IR, zero for a fileless span.
+    pub source: usize,
+}
+
+impl Span {
+    pub const fn new(line: usize, column: usize) -> Self {
+        Self {
+            line,
+            column,
+            source: 0,
+        }
+    }
+
+    pub fn location(self, path: Option<&std::path::Path>) -> String {
+        match path {
+            Some(path) => format!("{}:{}:{}", path.display(), self.line, self.column),
+            None => format!("{}:{}", self.line, self.column),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub span: Span,
     pub message: String,
+    pub path: Option<std::path::PathBuf>,
 }
 
 impl Diagnostic {
@@ -17,12 +37,16 @@ impl Diagnostic {
         Self {
             span,
             message: message.into(),
+            path: None,
         }
     }
 }
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(path) = &self.path {
+            write!(formatter, "{}:", path.display())?;
+        }
         write!(
             formatter,
             "{}:{}: {}",
@@ -76,11 +100,10 @@ impl FailureKind {
     }
 
     pub fn diagnostic(self, span: Span) -> String {
-        format!(
-            "vita: {} at {}:{}\n",
-            self.message(),
-            span.line,
-            span.column
-        )
+        self.diagnostic_at(span, None)
+    }
+
+    pub fn diagnostic_at(self, span: Span, path: Option<&std::path::Path>) -> String {
+        format!("vita: {} at {}\n", self.message(), span.location(path))
     }
 }

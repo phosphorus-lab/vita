@@ -61,6 +61,7 @@ define internal zeroext i1 @__vita_host_utf8(ptr %bytes, i64 %length) {
 
 declare i32 @lstat(ptr, ptr)
 declare i32 @fchmod(i32, i32)
+declare i32 @chmod(ptr, i32)
 declare i32 @unlink(ptr)
 declare i32 @rename(ptr, ptr)
 
@@ -104,28 +105,6 @@ define internal i32 @__vita_raw_rename_file(i64 %source, i64 %target) {
   ret i32 %status
 }
 
-define internal i32 @__vita_host_prepare_replacement(i32 %descriptor, ptr %temporary, ptr %target) {
-  %from = ptrtoint ptr %temporary to i64
-  %to = ptrtoint ptr %target to i64
-  %status = call i32 @__vita_rt_host_services_prepare_replacement(i32 %descriptor, i64 %from, i64 %to)
-  ret i32 %status
-}
-
-define internal i32 @__vita_host_write_staged(i32 %descriptor, ptr %bytes, i64 %length, ptr %temporary) {
-  %address = ptrtoint ptr %bytes to i64
-  %path = ptrtoint ptr %temporary to i64
-  %status = call i32 @__vita_rt_host_services_write_staged(i32 %descriptor, i64 %address, i64 %length, i64 %path)
-  ret i32 %status
-}
-
-define internal i32 @__vita_host_commit_replacement(ptr %temporary, ptr %target) {
-  %from = ptrtoint ptr %temporary to i64
-  %to = ptrtoint ptr %target to i64
-  %status = call i32 @__vita_rt_host_services_commit_replacement(i64 %from, i64 %to)
-  ret i32 %status
-}
-
-
 declare ptr @realloc(ptr, i64)
 declare i64 @strlen(ptr)
 declare ptr @getcwd(ptr, i64)
@@ -133,7 +112,6 @@ declare ptr @realpath(ptr, ptr)
 declare i32 @mkdir(ptr, i32)
 declare i32 @open(ptr, i32, ...)
 declare i64 @read(i32, ptr, i64)
-declare i32 @mkstemp(ptr)
 declare ptr @mkdtemp(ptr)
 declare i32 @rmdir(ptr)
 declare i32 @flock(i32, i32)
@@ -185,17 +163,17 @@ define internal i64 @__vita_raw_read_bytes(i32 %a0, i64 %a1, i64 %a2) {
   ret i64 %value
 }
 
-define internal i32 @__vita_raw_tempfile(i64 %a0) {
-  %b0 = inttoptr i64 %a0 to ptr
-  %value = call i32 @mkstemp(ptr %b0)
-  ret i32 %value
-}
-
 define internal i64 @__vita_raw_tempdir(i64 %a0) {
   %b0 = inttoptr i64 %a0 to ptr
   %value = call ptr @mkdtemp(ptr %b0)
   %converted = ptrtoint ptr %value to i64
   ret i64 %converted
+}
+
+define internal i32 @__vita_raw_private_directory(i64 %address) {
+  %path = inttoptr i64 %address to ptr
+  %status = call i32 @chmod(ptr %path, i32 448)
+  ret i32 %status
 }
 
 define internal i32 @__vita_raw_rmdir_os(i64 %a0) {
@@ -339,7 +317,14 @@ define internal i64 @__vita_raw_format_int(i64 %address, i64 %value) {
   ret i64 %wide
 }
 
+define internal i64 @__vita_raw_format_errno(i64 %address, i32 %error) {
+  %wide = sext i32 %error to i64
+  %length = call i64 @__vita_raw_format_int(i64 %address, i64 %wide)
+  ret i64 %length
+}
+
 define internal void @__vita_raw_host_report(i64 %message, i64 %target, i32 %error) {
+  call i32 @fflush(ptr null)
   %operation = inttoptr i64 %message to ptr
   %path = inttoptr i64 %target to ptr
   %reason = call ptr @strerror(i32 %error)
@@ -354,6 +339,7 @@ define internal void @__vita_raw_host_error(i64 %message, i64 %target, i32 %erro
 }
 
 define internal void @__vita_raw_host_fail(i64 %message) {
+  call i32 @fflush(ptr null)
   %text = inttoptr i64 %message to ptr
   call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.vita.host_fail_format, ptr %text)
   call void @exit(i32 1)

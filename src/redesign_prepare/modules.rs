@@ -455,8 +455,7 @@ impl LocatedDiagnostic {
 
     fn for_compiler(mut self, root: &Path) -> Diagnostic {
         if self.path != root {
-            self.diagnostic.message =
-                format!("{}: {}", self.path.display(), self.diagnostic.message);
+            self.diagnostic.path = Some(self.path);
         }
         self.diagnostic
     }
@@ -481,7 +480,14 @@ fn parse(path: &Path, source: &str) -> Result<Program, LocatedDiagnostic> {
         LocatedDiagnostic {
             path: path.to_path_buf(),
             span: error.span.start..error.span.end,
-            diagnostic: Diagnostic::new(Span { line, column }, error.message),
+            diagnostic: Diagnostic::new(
+                Span {
+                    line,
+                    column,
+                    source: 0,
+                },
+                error.message,
+            ),
         }
     })
 }
@@ -974,17 +980,21 @@ impl<'a> Loader<'a> {
     }
 
     fn remap_checked_spans(&self, program: &mut crate::Program) {
-        if self.locations.len() == 1 {
-            return;
-        }
-        // The checker uses combined line numbers to recover file names for
-        // diagnostics. Executable checks use coordinates in the defining file.
+        program.source_files = self
+            .locations
+            .iter()
+            .map(|location| location.path.clone())
+            .collect();
+        // Preserve the defining file when converting a combined line number.
         let remap = |span: &mut Span| {
             let index = self
                 .locations
                 .partition_point(|location| location.line <= span.line);
             if let Some(location) = index.checked_sub(1).and_then(|i| self.locations.get(i)) {
                 span.line -= location.line - 1;
+                if location.path != Path::new("<memory>") {
+                    span.source = index;
+                }
             }
         };
         for function in &mut program.functions {
@@ -1779,7 +1789,7 @@ mod tests {
             };
             assert_eq!(kind, FailureKind::DivisionByZero);
             assert_eq!(span.line, 2);
-            kind.diagnostic(span)
+            kind.diagnostic_at(span, program.source_file(span))
         };
         let expected = check(&program);
         assert_eq!(check(&cached), expected);

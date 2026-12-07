@@ -28,7 +28,13 @@ pub(super) fn float(
     };
     validate_separators(number, span)?;
     let number = number.replace('_', "");
-    let invalid = || Diagnostic::new(span, format!("invalid {scalar} literal"));
+    let invalid = || {
+        let mut message = format!("invalid {scalar} literal");
+        if explicit.is_none() && context.filter(|scalar| scalar.floating()).is_none() {
+            message.push_str("; unsuffixed floats default to f32. Use an f64 suffix or type annotation for a wider range");
+        }
+        Diagnostic::new(span, message)
+    };
     let bits = match scalar {
         Scalar::Float(32) => {
             let value = number.parse::<f32>().map_err(|_| invalid())?;

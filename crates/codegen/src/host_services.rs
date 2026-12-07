@@ -16,6 +16,7 @@ pub(super) fn native_bridge() -> &'static str {
             "read",
             "create",
             "replace",
+            "try_replace",
             "temp_dir",
             "move_file",
             "remove_file",
@@ -95,7 +96,7 @@ pub fn host_services_object_ir() -> String {
         .replace("@__vita_host_argc = internal", "@__vita_host_argc = hidden")
         .replace("@__vita_host_argv = internal", "@__vita_host_argv = hidden");
     crate::bootstrap::host_object_ir(&format!(
-        "{body}{}{}",
+        "declare i32 @fflush(ptr)\n{body}{}{}",
         hex_kernel(),
         include_str!("hex_interpreter.ll"),
     ))

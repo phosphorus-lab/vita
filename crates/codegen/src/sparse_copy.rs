@@ -383,7 +383,7 @@ mod tests {
     use super::*;
     use vita_core::diagnostic::Span;
 
-    const SPAN: Span = Span { line: 1, column: 1 };
+    const SPAN: Span = Span::new(1, 1);
     const WORD: Type = Type::Scalar(Scalar::Usize);
     const CELL: Type = Type::Cell(Scalar::Usize);
 

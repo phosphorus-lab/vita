@@ -80,6 +80,20 @@ pub fn stack_object_ir() -> String {
     )
 }
 
+pub(super) fn native_stack_guard() -> String {
+    // Native modules can already define the generic raw memory bridge.
+    format!(
+        "{}\n{}\n{}",
+        include_str!("stack_abi.ll").replace(
+            "define hidden i64 @vita_stack_base",
+            "define internal i64 @vita_stack_base"
+        ),
+        modules::STACK.lower(),
+        include_str!("native_stack.ll")
+    )
+    .replace("@__vita_raw_load_word(", "@__vita_raw_stack_load_word(")
+}
+
 /// Hosted interpreter binary128 bridge. The pointer ABI keeps unstable
 /// target floating types out of the Rust caller.
 pub fn quad_object_ir() -> String {

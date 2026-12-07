@@ -802,7 +802,7 @@ mod tests {
         Expression {
             ty,
             kind,
-            span: Span { line: 1, column: 1 },
+            span: Span::new(1, 1),
         }
     }
 

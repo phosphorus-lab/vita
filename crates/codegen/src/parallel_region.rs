@@ -459,7 +459,7 @@ mod tests {
         let integer = Type::Scalar(PACKED_I32);
         let cell = Type::Cell(PACKED_I32);
         let array = Type::CellArray(Box::new(cell.clone()), Some(2));
-        let span = Span { line: 1, column: 1 };
+        let span = Span::new(1, 1);
         let expr = |ty, kind| Expression { ty, kind, span };
         let element = || {
             expr(
@@ -485,6 +485,7 @@ mod tests {
             drop: None,
         };
         let program = Program {
+            source_files: Vec::new(),
             structs: Vec::new(),
             entry: 0,
             functions: vec![Function {

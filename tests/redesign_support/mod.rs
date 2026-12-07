@@ -116,7 +116,7 @@ pub fn assert_native_failure(program: &vita::Program, expected: vita::diagnostic
         assert_eq!(String::from_utf8(run.stdout).unwrap(), stdout);
         assert_eq!(
             String::from_utf8(run.stderr).unwrap(),
-            kind.diagnostic(span)
+            kind.diagnostic_at(span, program.source_file(span))
         );
     }
 }

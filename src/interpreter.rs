@@ -208,38 +208,55 @@ pub enum RuntimeError {
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        self.format_at(formatter, |_| None)
+    }
+}
+
+impl RuntimeError {
+    pub(crate) fn located<'a>(&'a self, program: &'a Program) -> impl fmt::Display + 'a {
+        struct Located<'a>(&'a RuntimeError, &'a Program);
+        impl fmt::Display for Located<'_> {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.format_at(formatter, |span| self.1.source_file(span))
+            }
+        }
+        Located(self, program)
+    }
+
+    fn format_at<'a>(
+        &self,
+        formatter: &mut fmt::Formatter<'_>,
+        source: impl Fn(Span) -> Option<&'a std::path::Path>,
+    ) -> fmt::Result {
+        let location = |span: &Span| span.location(source(*span));
         match self {
             Self::Failure { kind, span } => {
-                write!(formatter, "{}", kind.diagnostic(*span).trim_end())
+                write!(
+                    formatter,
+                    "{}",
+                    kind.diagnostic_at(*span, source(*span)).trim_end()
+                )
             }
             Self::FuelExhausted(span) => write!(
                 formatter,
-                "vita: interpreter fuel exhausted at {}:{} (execution limit, not a language failure)",
-                span.line, span.column
+                "vita: interpreter fuel exhausted at {} (execution limit, not a language failure)",
+                location(span)
             ),
             Self::StackExhausted(span) => write!(
                 formatter,
-                "vita: interpreter stack limit reached at {}:{}",
-                span.line, span.column
+                "vita: interpreter stack limit reached at {}",
+                location(span)
             ),
             Self::ClockUnavailable(span) => write!(
                 formatter,
-                "vita: clock read requires the hosted standard library at {}:{}",
-                span.line, span.column
+                "vita: clock read requires the hosted standard library at {}",
+                location(span)
             ),
             Self::CBuffer { message, span } => {
-                write!(
-                    formatter,
-                    "vita: C buffer at {}:{}: {message}",
-                    span.line, span.column
-                )
+                write!(formatter, "vita: C buffer at {}: {message}", location(span))
             }
             Self::CText { message, span } => {
-                write!(
-                    formatter,
-                    "vita: C text at {}:{}: {message}",
-                    span.line, span.column
-                )
+                write!(formatter, "vita: C text at {}: {message}", location(span))
             }
             Self::Propagate(_) => write!(formatter, "vita: internal error propagation"),
         }
@@ -308,7 +325,7 @@ pub(crate) fn execute_with_callbacks(
         cli_host,
         current: program.entry,
         stack: StackBudget::current(),
-        last_span: Span { line: 1, column: 1 },
+        last_span: Span::new(1, 1),
     };
     interpreter.call(program.entry, Vec::new())
 }
@@ -355,7 +372,7 @@ pub fn observe(program: &Program, fuel: u64) -> (Result<Value, RuntimeError>, St
         cli_host: None,
         current: program.entry,
         stack: StackBudget::current(),
-        last_span: Span { line: 1, column: 1 },
+        last_span: Span::new(1, 1),
     };
     let result = interpreter.call(program.entry, Vec::new());
     let trace = interpreter.observations.unwrap_or_default();

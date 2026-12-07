@@ -151,7 +151,7 @@ mod tests {
         let expr = |ty, kind| Expression {
             ty,
             kind,
-            span: Span { line: 1, column: 1 },
+            span: Span::new(1, 1),
         };
         let slot = expr(
             Type::CellArray(Box::new(Type::Cell(Scalar::Bool)), None),

@@ -251,7 +251,15 @@ impl Checker<'_, '_> {
             _ => {
                 return Err(Diagnostic::new(
                     span,
-                    format!("type `{scalar}` has no method `{name}`"),
+                    if scalar == Scalar::Str
+                        && matches!(name, "split" | "before" | "after" | "starts" | "ends")
+                    {
+                        format!(
+                            "type `str` has no method `{name}` in scope; import `#stdlib::string;`"
+                        )
+                    } else {
+                        format!("type `{scalar}` has no method `{name}`")
+                    },
                 ));
             }
         };

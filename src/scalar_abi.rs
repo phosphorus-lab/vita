@@ -5,7 +5,7 @@
 //! and can return a value directly to a scalar consumer, or provide the value
 //! for a fresh cell when every original return is known to allocate one.
 mod calls;
-pub(crate) mod components;
+pub(crate) use vita_core::call_components as components;
 mod recurrence;
 
 use crate::ir::{ExpressionKind, Function, Program};

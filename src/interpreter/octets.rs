@@ -189,7 +189,7 @@ mod tests {
             cli_host: None,
             current: program.entry,
             stack: StackBudget::current(),
-            last_span: Span { line: 1, column: 1 },
+            last_span: Span::new(1, 1),
         };
         let integer = |value| Value::Cell(Rc::new(RefCell::new(Value::Integer(value))), false);
         let make = |interpreter: &mut Interpreter<'_, '_>| {

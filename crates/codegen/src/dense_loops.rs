@@ -644,7 +644,7 @@ mod tests {
         ir::{Function, Local, Program},
     };
 
-    const SPAN: Span = Span { line: 1, column: 1 };
+    const SPAN: Span = Span::new(1, 1);
 
     fn expression(ty: Type, kind: E) -> Expression {
         Expression {
@@ -704,6 +704,7 @@ mod tests {
             fill(2),
         ];
         let program = Program {
+            source_files: Vec::new(),
             functions: vec![Function {
                 name: "main".into(),
                 parameters: vec![],

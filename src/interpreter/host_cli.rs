@@ -206,6 +206,7 @@ mod platform {
         __vita_std_remove_dir,
         __vita_std_remove_file,
         __vita_std_replace,
+        __vita_std_try_replace,
         __vita_std_temp_dir,
         __vita_std_which,
         __vita_std_env_lookup,

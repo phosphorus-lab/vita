@@ -1,6 +1,6 @@
 //! Direct-call components in callee-first order. Keeping DFS frames on the
 //! heap avoids using the compiler's own call stack for long call chains.
-pub(crate) fn callee_first(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub fn callee_first(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut incoming = vec![Vec::new(); graph.len()];
     for (caller, callees) in graph.iter().enumerate() {
         for &callee in callees {

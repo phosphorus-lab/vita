@@ -71,33 +71,24 @@ fn valid_utf8(address: usize, length: usize) -> bool {
     true
 }
 
-// A missing target keeps mkstemp's default mode. An existing regular file
-// transfers its permission bits. Any other failure discards the staging path.
-fn prepare_replacement(descriptor: i32, temporary: usize, target: usize) -> i32 {
+// Probe without truncation so replacement respects the target's write
+// permissions in addition to the parent directory's permissions.
+fn writable_mode(target: usize) -> i32 {
     $mode = replacement_mode(target);
-    $failure: i32 = 0;
-    ? mode >= 0 {
-        ? set_mode(descriptor, mode) < 0 { failure = last_error(); }
-    } ! {
-        ? mode != -2 { failure = 0 - mode; }
-    }
-    ? failure != 0 {
-        close_file(descriptor);
-        discard_file(temporary);
-    }
-    failure
+    ? mode < 0 { return mode; }
+    // O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC.
+    $fd = open_file(target, 657409, 0);
+    ? fd < 0 { return 0 - last_error(); }
+    $opened_mode = fstat_mode(fd);
+    close_file(fd);
+    ? opened_mode < 0 { return opened_mode; }
+    ? opened_mode / 4096 % 16 != 8 { return -22; }
+    opened_mode % 512
 }
 
 fn write_staged(descriptor: i32, address: usize, length: usize, temporary: usize) -> i32 {
     $failure = write_file(descriptor, address, length);
     ? failure != 0 { discard_file(temporary); }
-    failure
-}
-
-fn commit_replacement(temporary: usize, target: usize) -> i32 {
-    ? rename_file(temporary, target) == 0 { return 0; }
-    $failure = last_error();
-    discard_file(temporary);
     failure
 }
 
@@ -266,25 +257,82 @@ fn create(input: usize, length: usize, out: usize) -> usize {
     blank(out)
 }
 
-fn replace(input: usize, length: usize, out: usize) -> usize {
+fn replace_error(path: usize, operation: usize, error: i32, out: usize, recover: bool) -> usize {
+    ? !recover { host_error(operation, path, error); }
+    deallocate(path);
+    $text = host_allocate(32);
+    $length = format_errno(text, error);
+    keep(text, length, out)
+}
+
+fn replace_impl(input: usize, length: usize, out: usize, recover: bool) -> usize {
     $offset = separator(input, length);
     $path = copied_cstr(input, offset);
+    $mode = writable_mode(path);
+    ? mode < 0 && mode != -2 {
+        return replace_error(path, cstr("cannot prepare replacement for"), 0 - mode, out, recover);
+    }
     $prefix = offset;
     * prefix > 0 && read_byte(path + prefix - 1) != 47 { prefix = prefix - 1; }
-    $temporary = host_allocate(prefix + 13);
-    copy_bytes(temporary, path, prefix);
-    copy_bytes(temporary + prefix, cstr(".vita-XXXXXX"), 13);
-    $fd = tempfile(temporary);
-    ? fd < 0 { host_error(cstr("cannot create a temporary file for"), path, last_error()); }
-    $error = prepare_replacement(fd, temporary, path);
-    ? error != 0 { host_error(cstr("cannot prepare replacement for"), path, error); }
-    error = write_staged(fd, input + offset + 1, length - offset - 1, temporary);
-    ? error != 0 { host_error(cstr("cannot write"), path, error); }
-    error = commit_replacement(temporary, path);
-    ? error != 0 { host_error(cstr("cannot replace"), path, error); }
+    $directory = host_allocate(prefix + 13);
+    copy_bytes(directory, path, prefix);
+    copy_bytes(directory + prefix, cstr(".vita-XXXXXX"), 13);
+    ? tempdir(directory) == 0 {
+        $error = last_error();
+        deallocate(directory);
+        return replace_error(path, cstr("cannot create a temporary file for"), error, out, recover);
+    }
+    // A restrictive caller umask can also mask off our staging directory's
+    // owner bits. Give only its owner access before creating the file.
+    ? private_directory(directory) != 0 {
+        $error = last_error();
+        rmdir_os(directory);
+        deallocate(directory);
+        return replace_error(path, cstr("cannot open staging directory for"), error, out, recover);
+    }
+    // Keep the staged file private inside its own directory while writing.
+    // Creating it with 0666 lets open apply umask and inherited default ACLs.
+    $temporary = host_allocate(prefix + 18);
+    copy_bytes(temporary, directory, prefix + 12);
+    copy_bytes(temporary + prefix + 12, cstr("/data"), 6);
+    $fd = open_file(temporary, 524481, 438);
+    $error: i32 = 0;
+    $operation = cstr("cannot write");
+    ? fd < 0 {
+        error = last_error();
+    } ! {
+        ? mode >= 0 && set_mode(fd, mode) < 0 {
+            error = last_error();
+            close_file(fd);
+        } ! {
+            error = write_file(fd, input + offset + 1, length - offset - 1);
+        }
+        ? error == 0 {
+            operation = cstr("cannot replace");
+            // A target that appeared since the probe must not be overwritten
+            // without checking its permissions.
+            ? mode == -2 {
+                ? rename_noreplace(temporary, path) != 0 { error = last_error(); }
+            } ! {
+                ? rename_file(temporary, path) != 0 { error = last_error(); }
+            }
+        }
+        ? error != 0 { discard_file(temporary); }
+    }
+    rmdir_os(directory);
     deallocate(temporary);
+    deallocate(directory);
+    ? error != 0 { return replace_error(path, operation, error, out, recover); }
     deallocate(path);
     blank(out)
+}
+
+fn replace(input: usize, length: usize, out: usize) -> usize {
+    replace_impl(input, length, out, false)
+}
+
+fn try_replace(input: usize, length: usize, out: usize) -> usize {
+    replace_impl(input, length, out, true)
 }
 
 fn temp_dir(input: usize, length: usize, out: usize) -> usize {

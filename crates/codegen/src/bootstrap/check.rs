@@ -6,7 +6,7 @@ use vita_core::{
 };
 use vita_parser::ast::{self as ast, ExprKind, Literal, Stmt, UnaryOp};
 
-const START: Span = Span { line: 1, column: 1 };
+const START: Span = Span::new(1, 1);
 const BOOL: Type = Type::Scalar(Scalar::Bool);
 const WORD: Type = Type::Scalar(Scalar::Usize);
 
@@ -22,6 +22,7 @@ impl SourceLines {
         Span {
             line,
             column: span.start - self.0[line - 1] + 1,
+            source: 0,
         }
     }
 }
@@ -215,6 +216,7 @@ pub(super) fn compile(
     }
     Ok((
         ir::Program {
+            source_files: Vec::new(),
             structs: vec![],
             functions,
             entry,

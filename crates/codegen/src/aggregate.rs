@@ -480,7 +480,7 @@ mod tests {
             name: "Sample".into(),
             fields: vec![("field".into(), Type::Cell(scalar))],
         };
-        let span = Span { line: 1, column: 1 };
+        let span = Span::new(1, 1);
         let local = Expression {
             kind: ExpressionKind::Local(0),
             ty: layout.clone(),
@@ -532,7 +532,7 @@ mod tests {
                 ("Present".into(), Some(Type::Cell(Scalar::Usize))),
             ],
         };
-        let span = Span { line: 1, column: 1 };
+        let span = Span::new(1, 1);
         let cell = |number| Expression {
             kind: ExpressionKind::CellNew(Box::new(Expression {
                 kind: ExpressionKind::Integer(number),
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn capture_plan_rejects_wrong_sources_types_and_intervening_releases() {
         let scalar = Scalar::Usize;
-        let span = Span { line: 1, column: 1 };
+        let span = Span::new(1, 1);
         let capture = Statement::Initialize {
             local: 1,
             value: Expression {

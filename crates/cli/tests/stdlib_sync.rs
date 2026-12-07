@@ -385,7 +385,9 @@ fn worker_faults_keep_source_locations_and_obey_interpreter_fuel() {
     let compiler = env!("CARGO_BIN_EXE_vitac");
     let interpreted = run(compiler, &["run", "fault.vita"]);
     assert!(!interpreted.status.success());
-    assert!(String::from_utf8_lossy(&interpreted.stderr).contains("division by zero at 2:"));
+    assert!(
+        String::from_utf8_lossy(&interpreted.stderr).contains("division by zero at fault.vita:2:")
+    );
     for mode in ["-O0", "-O2"] {
         success(run(compiler, &["fault.vita", mode, "-o", "fault"]));
         let native = run("./fault", &[]);

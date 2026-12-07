@@ -2,6 +2,7 @@
 name = "vita"
 version = "0.0.2"
 edition = "2024"
+rust-version = "1.95"
 description = "An experimental Checked IR interpreter and LLVM compiler for Vita"
 publish = false
 

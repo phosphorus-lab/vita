@@ -2,6 +2,7 @@
 name = "vitac"
 version = "0.0.2"
 edition = "2024"
+rust-version = "1.95"
 description = "vitac for vita language"
 publish = false
 

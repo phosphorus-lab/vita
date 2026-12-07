@@ -331,6 +331,11 @@ fn emit_module(
         freestanding,
         auto_parallel: auto_parallel && !freestanding,
         native_proofs,
+        recursive: if freestanding {
+            Vec::new()
+        } else {
+            compact_boundary::recursive_functions(program)
+        },
         extended_packed: isolated,
         written_rows: if isolated && native_proofs {
             row_layout::written_rows(program)
@@ -437,7 +442,10 @@ fn emit_module(
     }
     declare_checked_arithmetic(&mut output);
     if !freestanding {
-        output.push_str("\ndefine internal void @__vita_fail(ptr %message, i64 %length) noreturn {\nentry:\n  %written = call i64 @write(i32 2, ptr %message, i64 %length)\n  call void @exit(i32 70)\n  unreachable\n}\n\n");
+        output.push_str("\ndefine internal void @__vita_fail(ptr %message, i64 %length) noreturn {\nentry:\n  call i32 @fflush(ptr null)\n  %written = call i64 @write(i32 2, ptr %message, i64 %length)\n  call void @exit(i32 70)\n  unreachable\n}\n\n");
+    }
+    if globals.stack_guard {
+        output.push_str(&bootstrap::native_stack_guard());
     }
     // The scoped thread runtime also uses the raw allocation and word primitives.
     let needs_workers = globals.threads || !globals.count_workers.is_empty();
@@ -798,6 +806,8 @@ fn ty(ty: &Type) -> String {
 
 #[derive(Default)]
 struct Globals {
+    recursive: Vec<bool>,
+    stack_guard: bool,
     auto_parallel: bool,
     native_proofs: bool,
     compact_aggregates: bool,
@@ -1031,7 +1041,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let failure = self.fresh_label();
         self.conditional(condition, &success, &failure);
         self.label(&failure);
-        let message = kind.diagnostic(span);
+        let message = kind.diagnostic_at(span, self.program.source_file(span));
         let global = self.globals.text(&message);
         self.line(format!(
             "call void @__vita_fail(ptr {global}, i64 {})",
@@ -1087,6 +1097,26 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         .unwrap();
         self.label("entry");
         let text_entry = self.output.len();
+        if self.globals.recursive.get(index) == Some(&true) {
+            self.globals.stack_guard = true;
+            let name = self
+                .function
+                .name
+                .rsplit('.')
+                .next()
+                .unwrap_or(&self.function.name);
+            let name = name
+                .trim_start_matches('#')
+                .split('#')
+                .next()
+                .unwrap_or(name);
+            let message = format!("vita: native stack limit reached in {name}\n");
+            let text = self.globals.text(&message);
+            self.line(format!(
+                "call void @__vita_check_stack(ptr {text}, i64 {})",
+                message.len()
+            ));
+        }
         for (local, info) in self.function.locals.iter().enumerate() {
             if let Some(fields) = self.records.get(&local) {
                 self.line(format!(

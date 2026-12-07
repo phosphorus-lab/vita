@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn replay_rejects_forged_ordinal_external_target_and_escaping_result() {
-        let span = Span { line: 1, column: 1 };
+        let span = Span::new(1, 1);
         let layout = Type::CellArray(Box::new(Type::Cell(Scalar::Bool)), None);
         let array = Expression {
             kind: ExpressionKind::Local(0),
@@ -188,6 +188,7 @@ mod tests {
             span,
         };
         let mut program = Program {
+            source_files: Vec::new(),
             structs: vec![],
             entry: 0,
             functions: vec![Function {

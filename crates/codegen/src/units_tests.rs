@@ -1,7 +1,7 @@
 use super::*;
 
 fn program() -> Program {
-    let span = Span { line: 1, column: 1 };
+    let span = Span::new(1, 1);
     let function = |name: &str, kind| Function {
         name: name.to_owned(),
         parameters: Vec::new(),
@@ -19,6 +19,7 @@ fn program() -> Program {
         },
     };
     Program {
+        source_files: Vec::new(),
         structs: Vec::new(),
         functions: vec![
             function(

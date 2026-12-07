@@ -34,6 +34,39 @@ pub(super) fn entry_is_isolated(program: &Program, owners: &[String]) -> bool {
         })
 }
 
+pub(super) fn recursive_functions(program: &Program) -> Vec<bool> {
+    let graph: Vec<_> = program
+        .functions
+        .iter()
+        .map(|function| {
+            let targets = std::cell::RefCell::new(
+                function
+                    .locals
+                    .iter()
+                    .filter_map(|local| local.drop)
+                    .collect::<Vec<_>>(),
+            );
+            block(&function.body, &|callee| {
+                targets.borrow_mut().push(callee);
+                true
+            });
+            let mut targets = targets.into_inner();
+            targets.sort_unstable();
+            targets.dedup();
+            targets
+        })
+        .collect();
+    let mut recursive = vec![false; graph.len()];
+    for component in vita_core::call_components::callee_first(&graph) {
+        if component.len() > 1 || graph[component[0]].contains(&component[0]) {
+            for member in component {
+                recursive[member] = true;
+            }
+        }
+    }
+    recursive
+}
+
 fn signature_is_safe(function: &Function) -> bool {
     // Receiver methods also return the receiver's potentially replaced value.
     // Its type is covered by the first parameter's check.
@@ -218,7 +251,7 @@ mod tests {
         Expression {
             ty,
             kind,
-            span: Span { line: 1, column: 1 },
+            span: Span::new(1, 1),
         }
     }
 
@@ -237,6 +270,7 @@ mod tests {
         };
         (
             Program {
+                source_files: Vec::new(),
                 structs: Vec::new(),
                 functions: ["main", "local", "foreign"].map(function).into(),
                 entry: 0,

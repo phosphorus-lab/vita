@@ -157,6 +157,11 @@ impl Parser<'_> {
                 let name = parser.name()?;
                 let payload = if parser.eat("(") {
                     let payload = parser.ty()?;
+                    if parser.is(",") {
+                        return Err(parser.error(
+                            "an enum variant takes one payload; put multiple fields in a struct",
+                        ));
+                    }
                     parser.expect(")")?;
                     Some(payload)
                 } else {
@@ -507,10 +512,14 @@ impl Parser<'_> {
                 let name_span = self.span();
                 let name = self.name()?;
                 self.expect(":")?;
+                let iterable = self.header_expr()?;
+                if self.is("..") || self.is("..=") {
+                    return Err(self.error("range iteration is unsupported; use a conditional loop or iterate an array"));
+                }
                 LoopHeader::Each {
                     name,
                     name_span,
-                    iterable: self.header_expr()?,
+                    iterable,
                 }
             } else {
                 LoopHeader::While(self.header_expr()?)
@@ -594,6 +603,14 @@ impl Parser<'_> {
                     right: Box::new(right),
                 },
             );
+        }
+        if self.is_word("as")
+            && matches!(
+                self.tokens.get(self.cursor + 1),
+                Some((Token::Identifier(_), _))
+            )
+        {
+            return Err(self.error("Vita does not support `as` casts"));
         }
         if min_precedence == 0 {
             loop {
