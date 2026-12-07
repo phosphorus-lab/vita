@@ -1,6 +1,6 @@
 [package]
 name = "vita"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "An experimental Checked IR interpreter and LLVM compiler for Vita"
 publish = false

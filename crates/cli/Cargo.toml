@@ -1,6 +1,6 @@
 [package]
 name = "vitac"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "vitac for vita language"
 publish = false
