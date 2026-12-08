@@ -24,7 +24,31 @@ pub(crate) use host_cli::Host as CliHost;
 type Cell = Rc<RefCell<Value>>;
 // The outer allocation identifies a map. Its immutable entries can be saved across evaluation.
 type CellMap = Rc<RefCell<Rc<CellMapStorage>>>;
-type PathSnapshot = Vec<(usize, Rc<CellMapStorage>)>;
+type SavedProjection = (usize, Rc<CellMapStorage>);
+
+#[derive(Default)]
+struct PathSnapshot {
+    first: [Option<SavedProjection>; 2],
+    remaining: Vec<SavedProjection>,
+}
+
+impl PathSnapshot {
+    fn push(&mut self, depth: usize, projection: SavedProjection) {
+        if let Some(slot) = self.first.get_mut(depth) {
+            *slot = Some(projection);
+        } else {
+            self.remaining.push(projection);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first[0].is_none()
+    }
+
+    fn projections(self) -> impl Iterator<Item = SavedProjection> {
+        self.first.into_iter().flatten().chain(self.remaining)
+    }
+}
 
 fn i64_array<const N: usize>(fields: [i64; N]) -> Value {
     let cells = fields
@@ -633,7 +657,7 @@ impl Interpreter<'_, '_> {
                     } else {
                         locals[*local] = None;
                         drop(selected);
-                        *mutable_leaf(&mut root, snapshot) = replacement;
+                        *mutable_leaf(&mut root, snapshot.projections()) = replacement;
                         locals[*local] = Some(Value::CellMap(root, false));
                     }
                 }
@@ -671,7 +695,7 @@ impl Interpreter<'_, '_> {
                     } else {
                         locals[*local] = None;
                         drop(cell);
-                        detach_path(&mut map, snapshot, result);
+                        detach_path(&mut map, snapshot.projections(), result);
                         locals[*local] = Some(Value::CellMap(map, false));
                     }
                 }
@@ -847,12 +871,8 @@ impl Interpreter<'_, '_> {
         save_path: bool,
     ) -> Result<(Value, PathSnapshot), EvalExit> {
         let mut selected = Value::CellMap(root.clone(), false);
-        let mut snapshot = if save_path {
-            Vec::with_capacity(path.len())
-        } else {
-            Vec::new()
-        };
-        for part in path {
+        let mut snapshot = PathSnapshot::default();
+        for (depth, part) in path.iter().enumerate() {
             let Value::CellMap(map, _) = selected else {
                 unreachable!("checked intermediate projection")
             };
@@ -864,7 +884,7 @@ impl Interpreter<'_, '_> {
                 }
             };
             if save_path {
-                snapshot.push((index, map.borrow().clone()));
+                snapshot.push(depth, (index, map.borrow().clone()));
             }
             selected = child;
         }
@@ -1039,6 +1059,15 @@ impl Interpreter<'_, '_> {
                 Rc::new(RefCell::new(self.expression(value, locals)?)),
                 false,
             ),
+            ExpressionKind::CellRead(cell) if let ExpressionKind::Local(local) = cell.kind => {
+                // Consume the same steps as evaluating Local, without taking an
+                // owning reference to a cell that is only read.
+                self.tick(cell.span)?;
+                let Some(Value::Cell(cell, _)) = &locals[local] else {
+                    unreachable!("checked cell read operand")
+                };
+                cell.borrow().clone()
+            }
             ExpressionKind::CellRead(cell) => {
                 let Value::Cell(cell, _) = self.expression(cell, locals)? else {
                     unreachable!("checked cell read operand")
@@ -1075,6 +1104,15 @@ impl Interpreter<'_, '_> {
                     CellMapStorage::Entries(cells)
                 };
                 Value::CellMap(cell_map(storage), false)
+            }
+            ExpressionKind::CellRecordField { receiver, field }
+                if let ExpressionKind::Local(local) = receiver.kind =>
+            {
+                self.tick(receiver.span)?;
+                let Some(Value::CellMap(record, _)) = &locals[local] else {
+                    unreachable!("checked field receiver")
+                };
+                record.borrow()[*field].clone()
             }
             ExpressionKind::CellRecordField { receiver, field } => {
                 let Value::CellMap(record, _) = self.expression(receiver, locals)? else {
@@ -1350,7 +1388,10 @@ impl Interpreter<'_, '_> {
                             unreachable!("checked place receiver")
                         };
                         let (snapshot, selected) = if path.is_empty() {
-                            (Vec::new(), Value::CellMap(root.clone(), granted))
+                            (
+                                PathSnapshot::default(),
+                                Value::CellMap(root.clone(), granted),
+                            )
                         } else {
                             let (selected, snapshot) =
                                 self.project_path(&root, path, locals, true)?;
@@ -1413,7 +1454,8 @@ impl Interpreter<'_, '_> {
                     if snapshot.is_empty() {
                         locals[local] = Some(Value::CellMap(updated, granted));
                     } else {
-                        *mutable_leaf(&mut root, snapshot) = Value::CellMap(updated, false);
+                        *mutable_leaf(&mut root, snapshot.projections()) =
+                            Value::CellMap(updated, false);
                         locals[local] = Some(Value::CellMap(root, granted));
                     }
                 }
