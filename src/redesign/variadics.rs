@@ -143,9 +143,7 @@ fn block_may_rebind_fixed(block: &ast::Block, fixed: &[&str]) -> bool {
                 .any(|(condition, body)| nested(condition) || branch(body))
                 || fallback.as_ref().is_some_and(branch)
         }
-        Stmt::Loop { header, body } => {
-            returns::loop_input(header).is_some_and(nested) || branch(body)
-        }
+        Stmt::Loop { header, body } => returns::loop_inputs(header).any(nested) || branch(body),
         Stmt::Return(value) => value.as_ref().is_some_and(nested),
         Stmt::Break | Stmt::Continue => false,
     }) || block.tail.as_deref().is_some_and(nested)

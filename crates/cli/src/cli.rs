@@ -30,7 +30,7 @@ Options:
 The default output is an executable named after the source in the current directory.
 
 Additional commands:
-  vitac run <file> [--fuel <steps>] [--c-lib <path>] [-- <args>...]
+  vitac run <file> [--fuel <steps>] [--stack-mib <size>] [--c-lib <path>] [-- <args>...]
                                      Interpret a program, optionally loading a trusted C library.
   vitac check <file> [--lib]         Type-check a program or library.
   vitac lex '<source>'               Print tokens.

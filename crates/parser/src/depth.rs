@@ -40,7 +40,7 @@ pub(super) fn validate(program: &Program) -> Result<(), ParseError> {
                 pending.extend(
                     variants
                         .iter()
-                        .filter_map(|variant| variant.payload.as_ref())
+                        .flat_map(|variant| &variant.payloads)
                         .map(|ty| (Node::Type(ty), 1)),
                 );
             }
@@ -94,12 +94,19 @@ pub(super) fn validate(program: &Program) -> Result<(), ParseError> {
                     }
                 }
                 Stmt::Loop { header, body } => {
-                    if let LoopHeader::While(value)
-                    | LoopHeader::Each {
-                        iterable: value, ..
-                    } = header
-                    {
-                        push(Node::Expression(value));
+                    match header {
+                        LoopHeader::While(value) => push(Node::Expression(value)),
+                        LoopHeader::Each {
+                            iterable,
+                            range_end,
+                            ..
+                        } => {
+                            if let Some((end, _)) = range_end {
+                                push(Node::Expression(end));
+                            }
+                            push(Node::Expression(iterable));
+                        }
+                        LoopHeader::Always => {}
                     }
                     push(Node::Block(body));
                 }

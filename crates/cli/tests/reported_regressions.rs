@@ -98,24 +98,16 @@ fn bad_syntax_and_missing_methods_give_actionable_diagnostics() {
     fs::write(work.0.join("leaf.vita"), "@fn broken() {\n  [1][0 +]\n}").unwrap();
     for (source, expected) in [
         (
-            "enum E { Multi(i32, i32) }",
-            "an enum variant takes one payload",
-        ),
-        (
             "fn main() { $n = 1; $x = n as i64; }",
             "does not support `as` casts",
-        ),
-        (
-            "fn main() { * i:0..=2 {} }",
-            "range iteration is unsupported",
         ),
         (
             "fn main() { \"a,b\".split(\",\"); }",
             "import `#stdlib::string;`",
         ),
         (
-            "fn main() { $r: Result<i32, str> = Ok(1); r.is_ok(); }",
-            "has no method `is_ok`",
+            "fn main() { $r: Result<i32, str> = Ok(1); r.unknown(); }",
+            "has no method `unknown`",
         ),
         (
             "fn main() { $wide = 1.0e300; }",
@@ -259,5 +251,108 @@ fn deep_mutual_recursion_reports_stack_exhaustion_without_losing_stdout() {
             output.starts_with(&format!("before\nvita: {engine} stack limit reached")),
             "{mode}: {output}"
         );
+    }
+}
+
+#[test]
+fn result_methods_integer_conversions_and_ranges_agree_across_engines() {
+    let work = redesign_support::Scratch::new();
+    fs::write(
+        work.0.join("features.vita"),
+        r#"
+        #stdlib::io;
+        struct Item { value: i32 }
+        fn fallback() -> i32 { io::writeln("eager"); 99 }
+        fn main() {
+            $ok: Result<i32, str> = Ok(3);
+            $err: Result<i32, str> = Err("x");
+            io::writeln(ok.is_ok());
+            io::writeln(err.is_err());
+            io::writeln(ok.unwrap_or(fallback()));
+            io::writeln(err.unwrap_or(7));
+            $obj: Result<Item, str> = Err("missing");
+            io::writeln(obj.unwrap_or(Item {value = 5}).value);
+            $n: i64 = i64::from(5usize);
+            io::writeln(u32::from(n));
+            * i: -2..0 { io::writeln(i); }
+            * j: 0..n {
+                ? j == 0 { continue; }
+                ? j == 2 { break; }
+                io::writeln(j);
+            }
+            * k: 18446744073709551615u64..=18446744073709551615u64 { io::writeln(k); }
+            * empty: 2..1 { io::writeln(empty); }
+            io::writeln(u32::from(-1));
+        }
+    "#,
+    )
+    .unwrap();
+    for mode in ["run", "-O0", "-O2"] {
+        let out = launch(&work.0, "features.vita", mode, "");
+        let output = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(70), "{mode}: {output}");
+        assert!(output.starts_with("true\ntrue\neager\n3\n7\n5\n5\n-2\n-1\n1\n18446744073709551615\nvita: integer overflow"), "{mode}: {output}");
+    }
+}
+
+#[test]
+fn interpreter_stack_size_is_configurable_in_mib() {
+    let work = redesign_support::Scratch::new();
+    fs::write(work.0.join("stack.vita"), "fn main() -> i32 { 42 }").unwrap();
+    let command = |size| {
+        Command::new(VITAC)
+            .current_dir(&work.0)
+            .args(["run", "stack.vita", "--stack-mib", size])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(command("32").stdout, b"42\n");
+    let out = command("0");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("positive number of MiB")
+    );
+}
+
+#[test]
+fn multiple_enum_payloads_support_generic_and_recursive_variants() {
+    let work = redesign_support::Scratch::new();
+    fs::write(
+        work.0.join("variants.vita"),
+        r#"
+        #stdlib::io;
+        enum Pair<T> { Left(T, str), Right(T, str), Empty }
+        enum List { Empty, Next(i32, List) }
+        fn sum(list: List) -> i32 {
+            list => { List::Empty => 0, List::Next(head, tail) => head + sum(tail) }
+        }
+        fn main() {
+            $pair: Pair<i32> = Pair::Left(7, "seven");
+            pair => {
+                Pair::Left(n, text) | Pair::Right(n, text) => {
+                    io::writeln(n);
+                    io::writeln(text);
+                },
+                Pair::Empty => {},
+            };
+            (pair, true) => {
+                Pair::Left(_, text), true => io::writeln(text),
+                _, _ => {},
+            };
+            io::writeln(sum(List::Next(2, List::Next(3, List::Empty))));
+        }
+    "#,
+    )
+    .unwrap();
+    for mode in ["run", "-O0", "-O2"] {
+        let out = launch(&work.0, "variants.vita", mode, "");
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(out.stdout, b"7\nseven\nseven\n5\n");
     }
 }

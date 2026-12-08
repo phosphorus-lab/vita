@@ -915,11 +915,149 @@ impl<'a, 'b> Checker<'a, 'b> {
                 name,
                 name_span,
                 iterable,
-            } => self.each(name, *name_span, iterable, body)?,
+                range_end,
+            } => match range_end {
+                Some((end, inclusive)) => {
+                    self.each_range(name, *name_span, iterable, end, *inclusive, body)?
+                }
+                None => self.each(name, *name_span, iterable, body)?,
+            },
         };
         let breaks = self.loops.pop().unwrap();
         let ends = effect_terminates(&statement) || matches!(header, LoopHeader::Always) && !breaks;
         Ok((statement, ends))
+    }
+
+    fn each_range(
+        &mut self,
+        name: &str,
+        name_span: ast::Span,
+        start: &Expr,
+        end: &Expr,
+        inclusive: bool,
+        body: &ast::Block,
+    ) -> Result<Statement, Diagnostic> {
+        let span = self.span(start);
+        let (start, end) = if unconstrained(start) && !unconstrained(end) {
+            let end = self.scalar(end, None)?;
+            let start = self.scalar(start, end.ty.scalar())?;
+            (start, end)
+        } else {
+            let start = self.scalar(start, None)?;
+            let end = self.scalar(end, start.ty.scalar())?;
+            (start, end)
+        };
+        let scalar = start
+            .ty
+            .scalar()
+            .filter(|ty| ty.integer())
+            .ok_or_else(|| Diagnostic::new(span, "range endpoints must be integers"))?;
+        if expression_terminates(&start) {
+            return Ok(Statement::Evaluate(start));
+        }
+        let current = self.temporary(start.ty.clone(), true, "<range index>");
+        let mut setup = vec![Statement::Initialize {
+            local: current,
+            value: start,
+        }];
+        if expression_terminates(&end) {
+            setup.push(Statement::Evaluate(end));
+            return Ok(Statement::Block(ir::Block {
+                statements: setup,
+                locals: vec![current],
+                returns: true,
+            }));
+        }
+        let limit = self.temporary(end.ty.clone(), false, "<range end>");
+        setup.push(Statement::Initialize {
+            local: limit,
+            value: end,
+        });
+        let boolean = |value| expression(Type::Scalar(Scalar::Bool), IrExpr::Boolean(value), span);
+        let first = self.temporary(Type::Scalar(Scalar::Bool), true, "<first range iteration>");
+        setup.push(Statement::Initialize {
+            local: first,
+            value: boolean(true),
+        });
+        let compare = |operation| {
+            expression(
+                Type::Scalar(Scalar::Bool),
+                IrExpr::Compare {
+                    operation,
+                    left: Box::new(self.local(current, span)),
+                    right: Box::new(self.local(limit, span)),
+                },
+                span,
+            )
+        };
+        let exit = Statement::If {
+            condition: compare(if inclusive {
+                Binary::Greater
+            } else {
+                Binary::GreaterEqual
+            }),
+            then_block: ir::Block {
+                statements: vec![Statement::Break],
+                locals: vec![],
+                returns: false,
+            },
+            else_block: empty_block(),
+        };
+        let advance = Statement::If {
+            condition: self.local(first, span),
+            then_block: ir::Block {
+                statements: vec![Statement::Assign {
+                    local: first,
+                    value: boolean(false),
+                }],
+                locals: vec![],
+                returns: false,
+            },
+            else_block: ir::Block {
+                statements: vec![
+                    Statement::If {
+                        condition: compare(Binary::GreaterEqual),
+                        then_block: ir::Block {
+                            statements: vec![Statement::Break],
+                            locals: vec![],
+                            returns: false,
+                        },
+                        else_block: empty_block(),
+                    },
+                    Statement::Assign {
+                        local: current,
+                        value: binary(
+                            Binary::Add,
+                            self.local(current, span),
+                            integer(1, scalar, span),
+                            scalar,
+                            span,
+                        ),
+                    },
+                ],
+                locals: vec![],
+                returns: false,
+            },
+        };
+        let (_, mut body) = self.iteration_body(
+            name,
+            name_span,
+            Type::Cell(scalar),
+            self.local(current, span),
+            body,
+            span,
+        )?;
+        body.statements.splice(0..0, [advance, exit]);
+        setup.push(Statement::Loop {
+            body,
+            breaks: true,
+            span,
+        });
+        Ok(Statement::Block(ir::Block {
+            statements: setup,
+            locals: vec![current, limit, first],
+            returns: false,
+        }))
     }
 
     fn each(
@@ -1961,46 +2099,14 @@ impl<'a, 'b> Checker<'a, 'b> {
             }
             Self::method_receiver(value, shared)
         };
-        if name == "unwrap"
-            && let Type::CellEnum {
-                name: enum_name,
-                variants,
-            } = &resolved.ty
-            && enum_name.starts_with("Result<")
+        if matches!(name.as_str(), "unwrap" | "is_ok" | "is_err" | "unwrap_or")
+            && matches!(&resolved.ty, Type::CellEnum { name, .. } if name.starts_with("Result<"))
         {
             let span = self
                 .compiler
                 .locations
                 .span(callee.span.end.saturating_sub(name.len()));
-            if shared || !arguments.is_empty() {
-                return Err(Diagnostic::new(
-                    span,
-                    "Result.unwrap() takes no arguments and needs no shared access",
-                ));
-            }
-            let [(ok, Some(payload)), (err, Some(_))] = variants.as_slice() else {
-                return Err(Diagnostic::new(
-                    span,
-                    "unwrap requires Result with Ok(T) and Err(E) variants",
-                ));
-            };
-            if ok != "Ok" || err != "Err" {
-                return Err(Diagnostic::new(
-                    span,
-                    "unwrap requires Result with Ok(T) followed by Err(E)",
-                ));
-            }
-            let payload = self
-                .compiler
-                .records
-                .expand_edge(payload)
-                .unwrap_or_else(|| payload.clone());
-            let result = self.read_receiver(resolved, span);
-            return Ok(expression(
-                return_abi(payload, false),
-                IrExpr::UnwrapResult(Box::new(result)),
-                span,
-            ));
+            return self.result_method(resolved, name, arguments, span);
         }
         if let Type::Scalar(scalar) | Type::Cell(scalar) = resolved.ty {
             if scalar == Scalar::Str

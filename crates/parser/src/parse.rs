@@ -155,19 +155,12 @@ impl Parser<'_> {
             self.expect("{")?;
             let variants = self.list("}", |parser| {
                 let name = parser.name()?;
-                let payload = if parser.eat("(") {
-                    let payload = parser.ty()?;
-                    if parser.is(",") {
-                        return Err(parser.error(
-                            "an enum variant takes one payload; put multiple fields in a struct",
-                        ));
-                    }
-                    parser.expect(")")?;
-                    Some(payload)
+                let payloads = if parser.eat("(") {
+                    parser.list(")", |parser| parser.ty())?
                 } else {
-                    None
+                    Vec::new()
                 };
-                Ok(Variant { name, payload })
+                Ok(Variant { name, payloads })
             })?;
             return Ok(Item::Enum {
                 public,
@@ -513,13 +506,17 @@ impl Parser<'_> {
                 let name = self.name()?;
                 self.expect(":")?;
                 let iterable = self.header_expr()?;
-                if self.is("..") || self.is("..=") {
-                    return Err(self.error("range iteration is unsupported; use a conditional loop or iterate an array"));
-                }
+                let inclusive = self.eat("..=");
+                let range_end = if inclusive || self.eat("..") {
+                    Some((self.header_expr()?, inclusive))
+                } else {
+                    None
+                };
                 LoopHeader::Each {
                     name,
                     name_span,
                     iterable,
+                    range_end,
                 }
             } else {
                 LoopHeader::While(self.header_expr()?)
@@ -610,7 +607,7 @@ impl Parser<'_> {
                 Some((Token::Identifier(_), _))
             )
         {
-            return Err(self.error("Vita does not support `as` casts"));
+            return Err(self.error("Vita does not support `as` casts. Use `T::from(value)` for checked integer conversion"));
         }
         if min_precedence == 0 {
             loop {
@@ -980,22 +977,18 @@ impl Parser<'_> {
             }
             path.insert(0, "Result".into());
         }
-        let (payload, payload_span) = if self.eat("(") {
-            if self.is("$") {
-                return Err(self.error("write the payload name directly in a variant pattern, as in `Result::Ok(value)`"));
-            }
-            let span = self.span();
-            let name = self.name()?;
-            self.expect(")")?;
-            (Some(name), Some(span))
+        let bindings = if self.eat("(") {
+            self.list(")", |parser| {
+                if parser.is("$") {
+                    return Err(parser.error("write the payload name directly in a variant pattern, as in `Result::Ok(value)`"));
+                }
+                let span = parser.span();
+                Ok((parser.name()?, span))
+            })?
         } else {
-            (None, None)
+            Vec::new()
         };
-        Ok(Pattern::Variant {
-            path,
-            payload,
-            payload_span,
-        })
+        Ok(Pattern::Variant { path, bindings })
     }
 
     fn literal(&mut self) -> Option<Literal> {

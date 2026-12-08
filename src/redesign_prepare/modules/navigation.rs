@@ -446,10 +446,14 @@ impl Visit for Index<'_> {
                             iterable,
                             name,
                             name_span,
+                            range_end,
                         },
                     body,
                 } => {
                     self.expr(iterable)?;
+                    if let Some((end, _)) = range_end {
+                        self.expr(end)?;
+                    }
                     self.scopes.push(HashMap::new());
                     self.bind(name, *name_span, "$", None);
                     self.block(body)?;
@@ -500,13 +504,12 @@ impl Visit for Index<'_> {
                 for case in cases {
                     self.scopes.push(HashMap::new());
                     for column in &case.patterns {
-                        if let Pattern::Variant {
-                            payload: Some(name),
-                            payload_span: Some(span),
-                            ..
-                        } = &column[0]
-                        {
-                            self.bind(name, *span, "$", None);
+                        if let Pattern::Variant { bindings, .. } = &column[0] {
+                            for (name, span) in bindings {
+                                if name != "_" {
+                                    self.bind(name, *span, "$", None);
+                                }
+                            }
                         }
                     }
                     self.expr(&mut case.body)?;

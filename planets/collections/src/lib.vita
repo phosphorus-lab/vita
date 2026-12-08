@@ -31,11 +31,6 @@ fn chain_first<T>(items: Chain<T>) -> Result<T, str> {
     items => { Chain::Empty => Result::Err("empty list"), Chain::Link(node) => Result::Ok(node.item) }
 }
 
-// Rebuild only the outer enum cell before linking it into a shared update.
-fn chain_snapshot<T>(items: Chain<T>) -> Chain<T> {
-    items => { Chain::Empty => Chain::Empty, Chain::Link(node) => Chain::Link(node) }
-}
-
 fn chain_rest<T>(items: Chain<T>) -> Chain<T> {
     items => { Chain::Empty => items, Chain::Link(node) => node.tail }
 }
@@ -94,14 +89,14 @@ impl Stack<T> {
     @fn new(items: T[]) -> Stack<T> { .{ items = chain_reverse(chain(items)) } }
 
     @fn push(item: T) {
-        &.items = chain_prepend(chain_snapshot(.items), item);
+        .items = chain_prepend(mem::copy(.items), item);
     }
 
     @fn peek() -> Result<T, str> { chain_first(.items) }
 
     @fn pop() -> Result<T, str> {
         $item = chain_first(.items);
-        &.items = chain_rest(.items);
+        .items = chain_rest(.items);
         item
     }
 }
@@ -114,11 +109,11 @@ impl Stack<T>: Sized {
 
 @fn stack_len<T>(stack: Stack<T>) -> usize { stack.len() }
 
-@fn stack_push<T>(stack: Stack<T>, item: T) { stack.push(item); }
+@fn stack_push<T>(stack: Stack<T>, item: T) { (&stack).push(item); }
 
 @fn stack_peek<T>(stack: Stack<T>) -> Result<T, str> { stack.peek() }
 
-@fn stack_pop<T>(stack: Stack<T>) -> Result<T, str> { stack.pop() }
+@fn stack_pop<T>(stack: Stack<T>) -> Result<T, str> { (&stack).pop() }
 
 @struct Queue<T> { front: Chain<T>, back: Chain<T> }
 
@@ -126,13 +121,13 @@ impl Queue<T> {
     @fn new(items: T[]) -> Queue<T> { .{ front = chain(items), back = Chain::Empty } }
 
     @fn push(item: T) {
-        &.back = chain_prepend(chain_snapshot(.back), item);
+        .back = chain_prepend(mem::copy(.back), item);
     }
 
     fn refill() {
         ? chain_len(.front) == 0 && chain_len(.back) > 0 {
-            &.front = chain_reverse(.back);
-            &.back = Chain::Empty;
+            .front = chain_reverse(.back);
+            .back = Chain::Empty;
         }
     }
 
@@ -144,7 +139,7 @@ impl Queue<T> {
     @fn pop() -> Result<T, str> {
         .refill();
         $item = chain_first(.front);
-        &.front = chain_rest(.front);
+        .front = chain_rest(.front);
         item
     }
 }
@@ -157,11 +152,11 @@ impl Queue<T>: Sized {
 
 @fn queue_len<T>(queue: Queue<T>) -> usize { queue.len() }
 
-@fn queue_push<T>(queue: Queue<T>, item: T) { queue.push(item); }
+@fn queue_push<T>(queue: Queue<T>, item: T) { (&queue).push(item); }
 
-@fn queue_peek<T>(queue: Queue<T>) -> Result<T, str> { queue.peek() }
+@fn queue_peek<T>(queue: Queue<T>) -> Result<T, str> { (&queue).peek() }
 
-@fn queue_pop<T>(queue: Queue<T>) -> Result<T, str> { queue.pop() }
+@fn queue_pop<T>(queue: Queue<T>) -> Result<T, str> { (&queue).pop() }
 
 struct Entry<K, V> { key: K, value: V, hash: usize }
 enum Bucket<K, V> { Leaf(Chain<Entry<K, V>>), Branch(BucketDirectory<K, V>) }
@@ -421,6 +416,64 @@ fn remove_bucket_entry<K, V>(bucket: Bucket<K, V>, hash: usize, key: K) -> bool 
     true
 }
 
+// Fork only the branch path that a mutator can reach. Siblings and the
+// existing collision-chain tails stay shared with snapshots.
+fn fork_bucket_path<K, V>(bucket: Bucket<K, V>, hash: usize) -> Bucket<K, V> {
+    $path: Chain<BucketPathStep<K, V>> = Chain::Empty;
+    * {
+        bucket => {
+            Bucket::Leaf(_) => { break; },
+            Bucket::Branch(directory) => {
+                $bit = slot_bit(hash % 16);
+                $bitmap = directory.bitmap + 0;
+                ? (bitmap / bit) % 2 == 0 { break; }
+                $rank = bitmap_rank(bitmap % bit);
+                $step: BucketPathStep<K, V> = .{ bucket = bucket, bit = bit, rank = rank };
+                path = chain_prepend(path, step);
+                bucket = directory.children[rank];
+                hash /= 16;
+            },
+        };
+    }
+    $copy = mem::copy(bucket);
+    * {
+        path => {
+            Chain::Empty => { return copy; },
+            Chain::Link(node) => {
+                node.item.bucket => {
+                    Bucket::Leaf(_) => {},
+                    Bucket::Branch(directory) => {
+                        $children = directory.children;
+                        children[node.item.rank] = copy;
+                        copy = Bucket::Branch(.{ bitmap = directory.bitmap, children = children });
+                    },
+                };
+                path = node.tail;
+            },
+        };
+    }
+}
+
+fn put_bucket_entry<K, V>(root: Bucket<K, V>, hash: usize, key: K, value: V) -> bool {
+    $position = hash_bucket(root, hash, true) => {
+        Result::Ok(found) => found,
+        Result::Err(_) => { return false; },
+    };
+    $bucket = position.bucket;
+    $replaced = remove_entry(bucket, key);
+    $entry: Entry<K, V> = .{ key = mem::clone(key), value = value, hash = hash };
+    $previous = bucket_entries(bucket);
+    $entries = chain_prepend(previous, entry);
+    &bucket = Bucket::Leaf(entries);
+    ? !replaced && position.depth < 16 && chain_len(previous) >= 8 && hashes_differ(previous, hash) {
+        $depth = position.depth + 0;
+        $divisor = 1usize;
+        * depth > 0 { divisor *= 16; depth -= 1; }
+        split_bucket(bucket, divisor, position.depth);
+    }
+    replaced == false
+}
+
 impl HashMap<K, V, H> {
     // The arrays supply the key and value types. The map starts empty.
     // Equal keys must always produce the same hash.
@@ -437,52 +490,53 @@ impl HashMap<K, V, H> {
             Result::Err(_) => { return Result::Err("missing key"); },
         };
         $entries = bucket_entries(position.bucket);
-        * chain_len(entries) > 0 {
+        * {
             entries => {
-                Chain::Empty => {},
+                Chain::Empty => { return Result::Err("missing key"); },
                 Chain::Link(node) => {
                     ? entry_matches(node.item, key) { return Result::Ok(node.item.value); }
                     entries = node.tail;
                 },
             };
         }
-        Result::Err("missing key")
     }
 
     // Returns true when the key was absent and false when its value was replaced.
     @fn put(key: K, value: V) -> bool {
         $hash_key = .hash;
         $hash: usize = hash_key(key) + 0;
-        $position = hash_bucket(.root, hash, true) => {
-            Result::Ok(found) => found,
-            Result::Err(_) => { return false; },
-        };
-        $bucket = position.bucket;
-        $replaced = remove_entry(bucket, key);
-        $entry: Entry<K, V> = .{ key = mem::clone(key), value = value, hash = hash };
-        $previous = bucket_entries(bucket);
-        $entries = chain_prepend(previous, entry);
-        ? !replaced && position.depth < 16 && chain_len(previous) >= 8 && hashes_differ(previous, hash) {
-            $depth = position.depth + 0;
-            $divisor = 1usize;
-            * depth > 0 { divisor *= 16; depth -= 1; }
-            &bucket = Bucket::Leaf(entries);
-            split_bucket(bucket, divisor, position.depth);
-        } ! {
-            &bucket = Bucket::Leaf(entries);
-        }
-        ? !replaced { &.len += 1; }
-        replaced == false
+        $root = fork_bucket_path(.root, hash);
+        $inserted = put_bucket_entry(root, hash, key, value);
+        .root = root;
+        ? inserted { .len += 1; }
+        inserted
     }
 
     @fn remove(key: K) -> bool {
         $hash_key = .hash;
         $hash: usize = hash_key(key);
-        ? remove_bucket_entry(.root, hash, key) {
-            &.len -= 1;
-            return true;
-        }
-        false
+        $root = fork_bucket_path(.root, hash);
+        ? !remove_bucket_entry(root, hash, key) { return false; }
+        .root = root;
+        .len -= 1;
+        true
+    }
+
+    // The original module-level functions explicitly mutate the shared trie.
+    fn put_shared(key: K, value: V) -> bool {
+        $hash_key = .hash;
+        $hash: usize = hash_key(key) + 0;
+        $inserted = put_bucket_entry(.root, hash, key, value);
+        ? inserted { &.len += 1; }
+        inserted
+    }
+
+    fn remove_shared(key: K) -> bool {
+        $hash_key = .hash;
+        $hash: usize = hash_key(key);
+        ? !remove_bucket_entry(.root, hash, key) { return false; }
+        &.len -= 1;
+        true
     }
 }
 
@@ -498,9 +552,9 @@ impl HashMap<K, V, H>: Sized {
 
 @fn hash_map_get<K, V, H>(table: HashMap<K, V, H>, key: K) -> Result<V, str> { table.get(key) }
 
-@fn hash_map_put<K, V, H>(table: HashMap<K, V, H>, key: K, value: V) -> bool { table.put(key, value) }
+@fn hash_map_put<K, V, H>(table: HashMap<K, V, H>, key: K, value: V) -> bool { table.put_shared(key, value) }
 
-@fn hash_map_remove<K, V, H>(table: HashMap<K, V, H>, key: K) -> bool { table.remove(key) }
+@fn hash_map_remove<K, V, H>(table: HashMap<K, V, H>, key: K) -> bool { table.remove_shared(key) }
 
 @struct Set<K, H> { table: HashMap<K, bool, H> }
 
@@ -509,7 +563,7 @@ impl Set<K, H> {
     @fn new(items: K[], hash: H) -> Set<K, H> {
         $entries: Chain<Entry<K, bool>> = Chain::Empty;
         $table = empty_map(entries, hash);
-        * item:items { table.put(item, true); }
+        * item:items { (&table).put(item, true); }
         .{ table = table }
     }
 
@@ -532,6 +586,6 @@ impl Set<K, H>: Sized {
 
 @fn set_contains<K, H>(set: Set<K, H>, item: K) -> bool { set.contains(item) }
 
-@fn set_insert<K, H>(set: Set<K, H>, item: K) -> bool { set.insert(item) }
+@fn set_insert<K, H>(set: Set<K, H>, item: K) -> bool { (&set).insert(item) }
 
-@fn set_remove<K, H>(set: Set<K, H>, item: K) -> bool { set.remove(item) }
+@fn set_remove<K, H>(set: Set<K, H>, item: K) -> bool { (&set).remove(item) }

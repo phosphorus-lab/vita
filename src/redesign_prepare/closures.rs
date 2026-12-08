@@ -49,11 +49,20 @@ impl Visit for Lift {
         let outer = self.locals.clone();
         for s in &mut block.statements {
             if let Stmt::Loop {
-                header: LoopHeader::Each { name, iterable, .. },
+                header:
+                    LoopHeader::Each {
+                        name,
+                        iterable,
+                        range_end,
+                        ..
+                    },
                 body,
             } = s
             {
                 self.expr(iterable)?;
+                if let Some((end, _)) = range_end {
+                    self.expr(end)?;
+                }
                 let scope = self.locals.clone();
                 self.locals.insert(name.clone());
                 self.block(body)?;
@@ -147,12 +156,13 @@ impl Visit for Lift {
                 for case in cases {
                     let outer = self.locals.clone();
                     for column in &case.patterns {
-                        if let Pattern::Variant {
-                            payload: Some(name),
-                            ..
-                        } = &column[0]
-                        {
-                            self.locals.insert(name.clone());
+                        if let Pattern::Variant { bindings, .. } = &column[0] {
+                            self.locals.extend(
+                                bindings
+                                    .iter()
+                                    .filter(|(name, _)| name != "_")
+                                    .map(|(name, _)| name.clone()),
+                            );
                         }
                     }
                     self.expr(&mut case.body)?;
@@ -178,11 +188,20 @@ impl Visit for Capture<'_> {
         let outer = self.local.clone();
         for s in &mut b.statements {
             if let Stmt::Loop {
-                header: LoopHeader::Each { name, iterable, .. },
+                header:
+                    LoopHeader::Each {
+                        name,
+                        iterable,
+                        range_end,
+                        ..
+                    },
                 body,
             } = s
             {
                 self.expr(iterable)?;
+                if let Some((end, _)) = range_end {
+                    self.expr(end)?;
+                }
                 let scope = self.local.clone();
                 self.local.insert(name.clone());
                 self.block(body)?;
@@ -218,12 +237,13 @@ impl Visit for Capture<'_> {
                 for case in cases {
                     let scope = self.local.clone();
                     for column in &case.patterns {
-                        if let Pattern::Variant {
-                            payload: Some(name),
-                            ..
-                        } = &column[0]
-                        {
-                            self.local.insert(name.clone());
+                        if let Pattern::Variant { bindings, .. } = &column[0] {
+                            self.local.extend(
+                                bindings
+                                    .iter()
+                                    .filter(|(name, _)| name != "_")
+                                    .map(|(name, _)| name.clone()),
+                            );
                         }
                     }
                     self.expr(&mut case.body)?;

@@ -64,6 +64,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     };
     let mut stage = None;
     let mut fuel = u64::MAX;
+    let mut stack_size = 128 * 1024 * 1024;
     let mut proofs = true;
     let mut auto_parallel = false;
     let mut c_library_path = None;
@@ -105,6 +106,19 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                     .ok_or_else(|| problem("missing fuel budget"))?
                     .parse::<u64>()
                     .map_err(|_| problem("fuel must be an unsigned integer"))?;
+            }
+            "--stack-mib" if command == "run" => {
+                index += 1;
+                stack_size = arguments
+                    .get(index)
+                    .ok_or_else(|| problem("missing interpreter stack size in MiB"))?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|size| *size > 0)
+                    .and_then(|size| size.checked_mul(1024 * 1024))
+                    .ok_or_else(|| {
+                        problem("interpreter stack size must be a positive number of MiB")
+                    })?;
             }
             "-S" | "-c" if command == "build" => {
                 let option = arguments[index].as_str();
@@ -396,7 +410,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             // stack for useful recursion even in unoptimized builds.
             std::thread::Builder::new()
                 .name("vita-interpreter".into())
-                .stack_size(128 * 1024 * 1024)
+                .stack_size(stack_size)
                 .spawn_scoped(scope, || {
                     let mut input = std::io::stdin().lock();
                     let mut output = std::io::stdout().lock();

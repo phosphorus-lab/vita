@@ -264,8 +264,50 @@ fn exported_collection_methods_and_size_capability_work_across_modules() {
         print(mapped.fold(0, |acc: i32, item: i32| acc * 10 + item));
         "#,
         concat!(
-            "2\n3\ntrue\n2\n4\n3\n3\n1\ntrue\ntrue\none\n",
+            "2\n3\ntrue\n2\n3\n4\n3\n1\ntrue\ntrue\none\n",
             "true\ntrue\ntrue\ntrue\ntrue\n1\n2\n6\n46\n",
         ),
+    );
+}
+
+#[test]
+fn collection_methods_take_snapshots_and_can_publish_shared_updates() {
+    assert_output(
+        r#"
+        #stdlib::collections;
+        $map = collections::HashMap::new([0usize], [0usize], |key: usize| key + 0);
+        $i = 0usize;
+        * i < 30 { map.put(i, i + 10); i += 1; }
+        $snap = map;
+        map.remove(4usize);
+        map.put(5usize, 500usize);
+        map.put(66usize, 600usize);
+        print(snap.len());
+        print(snap.get(4usize).unwrap());
+        print(snap.get(5usize).unwrap());
+        print(snap.get(66usize).is_err());
+        print(map.get(5usize).unwrap());
+        $shared = map;
+        (&map).put(5usize, 501usize);
+        print(shared.get(5usize).unwrap());
+
+        $set = collections::Set::new([1usize, 2usize], |item: usize| item + 0);
+        $set_snap = set;
+        set.remove(1usize);
+        print(set_snap.contains(1usize));
+        print(set.contains(1usize));
+        $queue = collections::Queue::new([1]);
+        $queue_snap = queue;
+        queue.push(2);
+        print(queue.pop().unwrap());
+        print(queue.pop().unwrap());
+        print(queue_snap.peek().unwrap());
+        $stack = collections::Stack::new([3]);
+        $stack_snap = stack;
+        stack.push(4);
+        print(stack.pop().unwrap());
+        print(stack_snap.peek().unwrap());
+        "#,
+        "30\n14\n15\ntrue\n500\n501\ntrue\nfalse\n1\n2\n1\n4\n3\n",
     );
 }

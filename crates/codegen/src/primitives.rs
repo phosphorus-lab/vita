@@ -49,6 +49,36 @@ pub(super) fn emit_runtime(output: &mut String) {
 }
 
 impl Emitter<'_, '_> {
+    fn integer_conversion(
+        &mut self,
+        input: &str,
+        source: Scalar,
+        target: Scalar,
+        span: Span,
+    ) -> String {
+        let from = source.bits();
+        let to = target.bits();
+        let (source_min, source_max) = source.bounds();
+        let (target_min, target_max) = target.bounds();
+        if source_min < target_min {
+            let valid = self.value(format!("icmp sge i{from} {input}, {target_min}"));
+            self.guard(&valid, FailureKind::Overflow, span);
+        }
+        if source_max > target_max {
+            let cmp = if source.signed() { "sle" } else { "ule" };
+            let valid = self.value(format!("icmp {cmp} i{from} {input}, {target_max}"));
+            self.guard(&valid, FailureKind::Overflow, span);
+        }
+        match to.cmp(&from) {
+            std::cmp::Ordering::Equal => input.to_owned(),
+            std::cmp::Ordering::Less => self.value(format!("trunc i{from} {input} to i{to}")),
+            std::cmp::Ordering::Greater => {
+                let op = if source.signed() { "sext" } else { "zext" };
+                self.value(format!("{op} i{from} {input} to i{to}"))
+            }
+        }
+    }
+
     pub(super) fn primitive(
         &mut self,
         op: PrimitiveOp,
@@ -107,6 +137,11 @@ impl Emitter<'_, '_> {
             PrimitiveOp::Octets(op) => self.octet_operation(op, &values, expression.span),
             PrimitiveOp::Format => self.primitive_format(args, &values),
             PrimitiveOp::Parse(scalar) => self.primitive_parse(&values[0], scalar),
+            PrimitiveOp::IntegerConvert(target) => {
+                let source = args[0].ty.scalar().unwrap();
+                self.integer_conversion(&values[0], source, target, expression.span)
+            }
+
             PrimitiveOp::ArrayRepeat => unreachable!("array repeat operands are not eager"),
             PrimitiveOp::ArrayExtent(axis) => {
                 let map = self.cell_pointer(&values[0]);

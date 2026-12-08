@@ -215,7 +215,7 @@ impl Namespace {
                     }
                     this.generics.clone_from(generics);
                     this.binding(name);
-                    for ty in variants.iter_mut().filter_map(|v| v.payload.as_mut()) {
+                    for ty in variants.iter_mut().flat_map(|v| &mut v.payloads) {
                         this.ty(ty)?;
                     }
                 }
@@ -372,20 +372,15 @@ impl Visit for Namespace {
         visit::walk_expr(self, e)
     }
     fn pattern(&mut self, pat: &mut Pattern) -> Result<(), Diagnostic> {
-        if let Pattern::Variant {
-            path,
-            payload,
-            payload_span,
-        } = pat
-        {
-            if let Some(span) = payload_span {
-                self.source_span(span);
-            }
+        if let Pattern::Variant { path, bindings } = pat {
             if !self.import_type(path)? && path.first().is_some_and(|n| self.types.contains(n)) {
                 self.binding_name(&mut path[0]);
             }
-            if let Some(n) = payload {
-                self.binding_name(n);
+            for (name, span) in bindings {
+                self.source_span(span);
+                if name != "_" {
+                    self.binding_name(name);
+                }
             }
         }
         Ok(())

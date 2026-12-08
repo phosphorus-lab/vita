@@ -554,6 +554,7 @@ pub struct Expression {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimitiveOp {
     Parse(Scalar),
+    IntegerConvert(Scalar),
     Abs,
     Min,
     Max,

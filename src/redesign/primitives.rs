@@ -181,6 +181,32 @@ impl Checker<'_, '_> {
         else {
             return Ok(None);
         };
+        if name == "from" && target_type.integer() {
+            let [argument] = arguments else {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("`{target}::from` expects one integer"),
+                ));
+            };
+            let value = self.scalar(argument, None)?;
+            if expression_terminates(&value) {
+                return Ok(Some(value));
+            }
+            if !value.ty.scalar().is_some_and(Scalar::integer) {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("`{target}::from` expects an integer"),
+                ));
+            }
+            return Ok(Some(expression(
+                Type::Scalar(target_type),
+                IrExpr::Primitive {
+                    op: PrimitiveOp::IntegerConvert(target_type),
+                    args: vec![value],
+                },
+                span,
+            )));
+        }
         if name != "parse" {
             return Ok(None);
         }

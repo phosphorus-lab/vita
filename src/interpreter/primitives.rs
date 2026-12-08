@@ -12,6 +12,9 @@ pub(super) fn evaluate(
     span: Span,
 ) -> Result<Value, RuntimeError> {
     use PrimitiveOp::*;
+    if let IntegerConvert(scalar) = op {
+        return super::checked(Some(values[0].integer()), scalar, span).map(Value::Integer);
+    }
     if let Octets(op) = op {
         return super::octets::evaluate(op, values, span);
     }

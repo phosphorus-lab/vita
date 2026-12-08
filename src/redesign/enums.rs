@@ -1,7 +1,7 @@
 use super::{
-    Checker, Tail, annotation, array_type, block_value, cell, effect_terminates, empty_block,
-    expression, expression_terminates, integer, number, origin, read, require_type, return_abi,
-    source_type, unconstrained, unit,
+    Checker, MethodReceiver, Tail, annotation, array_type, block_value, cell, effect_terminates,
+    empty_block, expression, expression_terminates, integer, number, origin, read, require_type,
+    return_abi, source_type, unconstrained, unit,
 };
 use super::{
     records::{Records, check_layout_growth, validation_arguments},
@@ -77,10 +77,10 @@ impl EnumDefinitions {
                     .into_iter()
                     .map(|(name, parameter)| ast::Variant {
                         name: name.into(),
-                        payload: Some(ast::Type::Named {
+                        payloads: vec![ast::Type::Named {
                             path: vec![parameter.into()],
                             args: Vec::new(),
-                        }),
+                        }],
                     })
                     .collect(),
             });
@@ -189,20 +189,34 @@ impl EnumDefinitions {
             .variants
             .iter()
             .map(|variant| {
-                let payload = variant
-                    .payload
-                    .as_ref()
-                    .map(|ty| self.resolve(records, ty, &parameters, active, span))
-                    .transpose()?;
-                if payload == Some(Type::Unit) {
-                    return Err(Diagnostic::new(
-                        span,
-                        format!(
-                            "use a payload-free variant instead of () in {base}::{}",
-                            variant.name
-                        ),
-                    ));
+                let mut payloads = Vec::new();
+                for ty in &variant.payloads {
+                    let ty = self.resolve(records, ty, &parameters, active, span)?;
+                    if ty == Type::Unit {
+                        return Err(Diagnostic::new(
+                            span,
+                            format!(
+                                "use a payload-free variant instead of () in {base}::{}",
+                                variant.name
+                            ),
+                        ));
+                    }
+                    payloads.push(ty);
                 }
+                // Checked IR keeps its existing enum tag and payload cell ABI.
+                // Multiple positions share a private record inside that payload cell.
+                let payload = match payloads.len() {
+                    0 => None,
+                    1 => payloads.pop(),
+                    _ => Some(Type::CellRecord {
+                        name: "#enum-payload".into(),
+                        fields: payloads
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, ty)| (i.to_string(), return_abi(ty, false)))
+                            .collect(),
+                    }),
+                };
                 Ok((variant.name.clone(), payload))
             })
             .collect::<Result<Vec<_>, _>>();
@@ -248,7 +262,22 @@ enum CaseKey {
 
 type MatchResult = Option<(Type, Option<usize>)>;
 
-type CheckedPattern<'case> = (CaseKey, Option<Expression>, Option<(&'case str, Type)>);
+#[derive(Clone, PartialEq, Eq)]
+struct PayloadBinding<'a> {
+    name: &'a str,
+    ty: Type,
+    position: usize,
+    packed: Option<Type>,
+}
+
+fn payload_fields(ty: &Type) -> Option<&[(String, Type)]> {
+    match ty {
+        Type::CellRecord { name, fields } if name == "#enum-payload" => Some(fields),
+        _ => None,
+    }
+}
+
+type CheckedPattern<'case> = (CaseKey, Option<Expression>, Vec<PayloadBinding<'case>>);
 
 fn match_domain_size(source: &Type) -> Option<usize> {
     match source {
@@ -520,6 +549,105 @@ impl MatchBuilder {
 }
 
 impl Checker<'_, '_> {
+    pub(super) fn result_method(
+        &mut self,
+        receiver: MethodReceiver,
+        name: &str,
+        arguments: &[Expr],
+        span: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let arity = usize::from(name == "unwrap_or");
+        if receiver.shared || arguments.len() != arity {
+            return Err(Diagnostic::new(
+                span,
+                format!("Result.{name}() takes {arity} arguments and needs no shared access"),
+            ));
+        }
+        let Type::CellEnum { variants, .. } = &receiver.ty else {
+            unreachable!()
+        };
+        let [(ok, Some(payload)), (err, Some(_))] = variants.as_slice() else {
+            return Err(Diagnostic::new(
+                span,
+                format!("Result.{name} requires Ok(T) and Err(E) variants"),
+            ));
+        };
+        if ok != "Ok" || err != "Err" {
+            return Err(Diagnostic::new(
+                span,
+                format!("Result.{name} requires Ok(T) followed by Err(E)"),
+            ));
+        }
+        let payload = self
+            .compiler
+            .records
+            .expand_edge(payload)
+            .unwrap_or_else(|| payload.clone());
+        let source = self.read_receiver(receiver, span);
+        if name == "unwrap" {
+            return Ok(expression(
+                return_abi(payload, false),
+                IrExpr::UnwrapResult(Box::new(source)),
+                span,
+            ));
+        }
+        let tag = |source| {
+            expression(
+                Type::Cell(Scalar::Usize),
+                IrExpr::CellRecordField {
+                    receiver: Box::new(source),
+                    field: 0,
+                },
+                span,
+            )
+        };
+        let is_tag = |source, ordinal| {
+            match_equal(
+                read(tag(source)),
+                integer(ordinal, Scalar::Usize, span),
+                span,
+            )
+        };
+        let [fallback] = arguments else {
+            return Ok(is_tag(source, i128::from(name == "is_err")));
+        };
+
+        // Arguments are evaluated before invoking the method, including on Ok.
+        let fallback = self.expr(fallback, Some(&source_type(&payload)))?;
+        let result = self.temporary(source.ty.clone(), false, "<result receiver>");
+        let mut block = empty_block();
+        block.locals.push(result);
+        block.statements.push(Statement::Initialize {
+            local: result,
+            value: source,
+        });
+        if expression_terminates(&fallback) {
+            block.returns = true;
+            block.statements.push(Statement::Evaluate(fallback));
+            return Ok(block_value(block, unit(span), span));
+        }
+        let fallback = cell(fallback, false);
+        let payload = return_abi(payload, false);
+        let alternative = self.temporary(fallback.ty.clone(), false, "<result fallback>");
+        block.locals.push(alternative);
+        block.statements.push(Statement::Initialize {
+            local: alternative,
+            value: fallback,
+        });
+        let selected = expression(
+            payload.clone(),
+            IrExpr::IfValue {
+                condition: Box::new(is_tag(self.local(result, span), 0)),
+                then_block: empty_block(),
+                then_value: Box::new(self.match_field(result, 1, payload, span)),
+                else_block: empty_block(),
+                else_value: Box::new(self.local(alternative, span)),
+            },
+            span,
+        );
+        Ok(block_value(block, selected, span))
+    }
+
     pub(super) fn enum_variant(
         &mut self,
         path: &[String],
@@ -566,7 +694,8 @@ impl Checker<'_, '_> {
                 format!("unknown enum variant {base}::{variant_name}"),
             ));
         };
-        let arity = usize::from(fields.is_some());
+        let packed = fields.as_ref().and_then(payload_fields);
+        let arity = packed.map_or(usize::from(fields.is_some()), <[_]>::len);
         if arity != args.len() {
             return Err(Diagnostic::new(
                 span,
@@ -574,7 +703,21 @@ impl Checker<'_, '_> {
             ));
         }
         let mut entries = vec![cell(integer(variant as i128, Scalar::Usize, span), false)];
-        if let (Some(payload), [argument]) = (fields, args) {
+        if let Some(packed) = packed {
+            let values = args
+                .iter()
+                .zip(packed)
+                .map(|(argument, (_, ty))| {
+                    self.expr(argument, Some(&source_type(ty)))
+                        .map(|value| cell(value, false))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            entries.push(expression(
+                fields.clone().unwrap(),
+                IrExpr::CellRecordNew(values),
+                span,
+            ));
+        } else if let (Some(payload), [argument]) = (fields, args) {
             entries.push(cell(self.expr(argument, Some(payload))?, false));
         }
         Ok(Some(expression(ty, IrExpr::CellRecordNew(entries), span)))
@@ -629,7 +772,10 @@ impl Checker<'_, '_> {
             }
         }
         if let [subject] = subjects
-            && cases.iter().all(|case| case.patterns[0].len() == 1)
+            && cases.iter().all(|case| matches!(
+                case.patterns[0].as_slice(),
+                [pattern] if !matches!(pattern, Pattern::Variant { bindings, .. } if bindings.len() > 1)
+            ))
         {
             let source = read(self.expr(subject, None)?);
             if expression_terminates(&source) {
@@ -738,8 +884,7 @@ impl Checker<'_, '_> {
     ) -> Result<(HashSet<CaseKey>, Option<Expression>), Diagnostic> {
         let mut keys = HashSet::new();
         let mut tests = Vec::new();
-        let mut payload = None;
-        let mut payload_spans = Vec::new();
+        let mut payload = Vec::new();
         for (index, pattern) in column.iter().enumerate() {
             let (key, literal, binding) = self.match_pattern(pattern, ty, span)?;
             if index == 0 {
@@ -749,13 +894,6 @@ impl Checker<'_, '_> {
                     span,
                     "OR pattern alternatives must bind the same name and payload type",
                 ));
-            }
-            if let Pattern::Variant {
-                payload_span: Some(span),
-                ..
-            } = pattern
-            {
-                payload_spans.push(*span);
             }
             if keys.insert(key.clone()) {
                 let operands = match key {
@@ -771,15 +909,27 @@ impl Checker<'_, '_> {
                 }
             }
         }
-        if let Some((name, ty)) = payload {
-            let local = self.bind_payload(name, ty, span)?;
-            for payload_span in payload_spans {
-                self.hover_local(payload_span, local);
+        for binding in payload {
+            let local = self.bind_payload(binding.name, binding.ty, span)?;
+            for alternative in column {
+                if let Pattern::Variant { bindings, .. } = alternative {
+                    self.hover_local(bindings[binding.position].1, local);
+                }
             }
-            arm.statements.push(Statement::Initialize {
-                local,
-                value: self.match_field(subject, 1, self.locals[local].ty.clone(), span),
-            });
+            let ty = self.locals[local].ty.clone();
+            let value = if let Some(packed) = binding.packed {
+                expression(
+                    ty,
+                    IrExpr::CellRecordField {
+                        receiver: Box::new(self.match_field(subject, 1, packed, span)),
+                        field: binding.position,
+                    },
+                    span,
+                )
+            } else {
+                self.match_field(subject, 1, ty, span)
+            };
+            arm.statements.push(Statement::Initialize { local, value });
         }
         let test = if keys.contains(&CaseKey::Wildcard) {
             None
@@ -837,7 +987,10 @@ impl Checker<'_, '_> {
                 .variants
                 .iter()
                 .find(|candidate| candidate.name == variant)
-                .and_then(|variant| variant.payload.as_ref())
+                .and_then(|variant| match variant.payloads.as_slice() {
+                    [payload] => Some(payload),
+                    _ => None,
+                })
             else {
                 return Ok(None);
             };
@@ -867,8 +1020,8 @@ impl Checker<'_, '_> {
             self.scopes.push(HashMap::new());
             for (column, source) in case.patterns.iter().zip(sources) {
                 let (_, _, binding) = self.match_pattern(&column[0], source, case_span)?;
-                if let Some((name, ty)) = binding {
-                    self.bind_payload(name, ty, case_span)?;
+                for binding in binding {
+                    self.bind_payload(binding.name, binding.ty, case_span)?;
                 }
             }
             let argument = self.expr(argument, None)?;
@@ -907,7 +1060,7 @@ impl Checker<'_, '_> {
         if self.compiler.names.contains_key(variant)
             || self.scopes.iter().any(|scope| scope.contains_key(variant))
             || case.patterns.iter().flatten().any(|pattern| {
-                matches!(pattern, Pattern::Variant { payload: Some(name), .. } if name == variant)
+                matches!(pattern, Pattern::Variant { bindings, .. } if bindings.iter().any(|(name, _)| name == variant))
             })
         {
             return None;
@@ -916,8 +1069,10 @@ impl Checker<'_, '_> {
     }
 
     pub(super) fn probe_pattern(&mut self, pattern: &Pattern, source: &Type) {
-        if let Ok((_, _, Some((name, ty)))) = self.match_pattern(pattern, source, origin()) {
-            let _ = self.bind_payload(name, ty, origin());
+        if let Ok((_, _, bindings)) = self.match_pattern(pattern, source, origin()) {
+            for binding in bindings {
+                let _ = self.bind_payload(binding.name, binding.ty, origin());
+            }
         }
     }
 
@@ -961,14 +1116,10 @@ impl Checker<'_, '_> {
             let (key, test, binding) =
                 self.match_pattern(&case.patterns[0][0], &source.ty, case_span)?;
             let mut block = empty_block();
-            let bindings = if let Some((name, payload)) = binding {
-                let local = self.bind_payload(name, payload, case_span)?;
-                if let Pattern::Variant {
-                    payload_span: Some(span),
-                    ..
-                } = &case.patterns[0][0]
-                {
-                    self.hover_local(*span, local);
+            let bindings = if let [binding] = binding.as_slice() {
+                let local = self.bind_payload(binding.name, binding.ty.clone(), case_span)?;
+                if let Pattern::Variant { bindings, .. } = &case.patterns[0][0] {
+                    self.hover_local(bindings[binding.position].1, local);
                 }
                 vec![Some(local)]
             } else {
@@ -1098,7 +1249,7 @@ impl Checker<'_, '_> {
         span: Span,
     ) -> Result<CheckedPattern<'case>, Diagnostic> {
         match pattern {
-            Pattern::Wildcard => Ok((CaseKey::Wildcard, None, None)),
+            Pattern::Wildcard => Ok((CaseKey::Wildcard, None, Vec::new())),
             Pattern::Literal(literal) => {
                 let scalar = source.scalar().ok_or_else(|| {
                     Diagnostic::new(span, "a literal case requires a scalar match value")
@@ -1146,9 +1297,9 @@ impl Checker<'_, '_> {
                         ));
                     }
                 };
-                Ok((key, Some(test), None))
+                Ok((key, Some(test), Vec::new()))
             }
-            Pattern::Variant { path, payload, .. } => {
+            Pattern::Variant { path, bindings } => {
                 let Type::CellEnum { name, variants } = source else {
                     return Err(Diagnostic::new(
                         span,
@@ -1172,17 +1323,29 @@ impl Checker<'_, '_> {
                         format!("unknown enum variant {}", path.join("::")),
                     ));
                 };
-                let binding = match (payload.as_deref(), fields) {
-                    (None, None) => None,
-                    (Some(binding), Some(ty)) => Some((binding, ty.clone())),
-                    _ => {
-                        return Err(Diagnostic::new(
-                            span,
-                            format!("wrong payload binding for {}", path.join("::")),
-                        ));
-                    }
-                };
-                Ok((CaseKey::Variant(index), None, binding))
+                let packed = fields.as_ref().and_then(payload_fields);
+                let arity = packed.map_or(usize::from(fields.is_some()), <[_]>::len);
+                if bindings.len() != arity {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("{} needs {arity} payload patterns", path.join("::")),
+                    ));
+                }
+                let bindings = bindings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (name, _))| name != "_")
+                    .map(|(position, (name, _))| PayloadBinding {
+                        name,
+                        ty: packed.map_or_else(
+                            || fields.clone().unwrap(),
+                            |fields| source_type(&fields[position].1),
+                        ),
+                        position,
+                        packed: packed.and(fields.as_ref()).cloned(),
+                    })
+                    .collect();
+                Ok((CaseKey::Variant(index), None, bindings))
             }
         }
     }

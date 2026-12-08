@@ -123,9 +123,13 @@ pub(crate) fn walk_stmt(v: &mut (impl Visit + ?Sized), s: &mut Stmt) -> Result<(
                     name,
                     name_span,
                     iterable,
+                    range_end,
                 } => {
                     v.source_span(name_span);
                     v.expr(iterable)?;
+                    if let Some((end, _)) = range_end {
+                        v.expr(end)?;
+                    }
                     v.binding(name);
                 }
                 _ => {}

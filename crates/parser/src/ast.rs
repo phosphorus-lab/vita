@@ -91,7 +91,7 @@ pub struct MappingArm {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Variant {
     pub name: String,
-    pub payload: Option<Type>,
+    pub payloads: Vec<Type>,
 }
 #[derive(Debug, Clone)]
 pub enum ArrayLength {
@@ -161,6 +161,7 @@ pub enum LoopHeader {
         name: String,
         name_span: Span,
         iterable: Expr,
+        range_end: Option<(Expr, bool)>,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,7 +281,6 @@ pub enum Pattern {
     Literal(Literal),
     Variant {
         path: Vec<String>,
-        payload: Option<String>,
-        payload_span: Option<Span>,
+        bindings: Vec<(String, Span)>,
     },
 }

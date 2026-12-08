@@ -110,14 +110,17 @@ pub(super) fn find_operand<T>(
     }
 }
 
-pub(super) fn loop_input(header: &LoopHeader) -> Option<&Expr> {
-    match header {
-        LoopHeader::While(value)
-        | LoopHeader::Each {
-            iterable: value, ..
-        } => Some(value),
-        LoopHeader::Always => None,
-    }
+pub(super) fn loop_inputs(header: &LoopHeader) -> impl Iterator<Item = &Expr> {
+    let operands = match header {
+        LoopHeader::While(value) => [Some(value), None],
+        LoopHeader::Each {
+            iterable,
+            range_end,
+            ..
+        } => [Some(iterable), range_end.as_ref().map(|(end, _)| end)],
+        LoopHeader::Always => [None, None],
+    };
+    operands.into_iter().flatten()
 }
 
 pub(super) fn has_explicit_return(block: &ast::Block) -> bool {
@@ -130,7 +133,7 @@ pub(super) fn has_explicit_return(block: &ast::Block) -> bool {
                 || fallback.as_ref().is_some_and(has_explicit_return)
         }
         Stmt::Loop { header, body } => {
-            loop_input(header).is_some_and(contains_return) || has_explicit_return(body)
+            loop_inputs(header).any(contains_return) || has_explicit_return(body)
         }
         Stmt::Expr(value) | Stmt::Bind { value, .. } => contains_return(value),
         Stmt::Assign { target, value, .. } => contains_return(target) || contains_return(value),
@@ -271,14 +274,25 @@ impl Checker<'_, '_> {
                         .and_then(|b| self.probe_block(b, ProbeGoal::ExplicitReturn))
                 }),
             Stmt::Loop { header, body } => {
-                if let Some(ty) = loop_input(header).and_then(|e| self.probe_effect(e)) {
+                if let Some(ty) = loop_inputs(header).find_map(|e| self.probe_effect(e)) {
                     return Some(ty);
                 }
                 self.scopes.push(HashMap::new());
-                if let LoopHeader::Each { name, iterable, .. } = header
-                    && let Some(ty) = self.probe_leaf(iterable)
+                if let LoopHeader::Each {
+                    name,
+                    iterable,
+                    range_end,
+                    ..
+                } = header
+                    && let Some(ty) = self.probe_leaf(match range_end {
+                        Some((end, _)) if unconstrained(iterable) && !unconstrained(end) => end,
+                        _ => iterable,
+                    })
                 {
                     match ty {
+                        Type::Scalar(scalar) if range_end.is_some() && scalar.integer() => {
+                            self.probe_bind(name, Type::Scalar(scalar))
+                        }
                         Type::CellArray(element, _) => self.probe_bind(name, source_type(&element)),
                         Type::Scalar(Scalar::Str) => {
                             self.probe_bind(name, Type::Scalar(Scalar::Char))
