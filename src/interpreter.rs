@@ -930,19 +930,86 @@ impl Interpreter<'_, '_> {
             cells
                 .try_reserve_exact(length)
                 .map_err(|_| allocation_failure())?;
-            let depth = seed.ty.dynamic_shape_depth();
-            for _ in 0..length {
-                let value = self.expression(seed, locals)?.with_grant(false);
-                if depth != 0
-                    && let Some(first) = cells.first()
-                {
-                    check_array_shape(first, &value, depth, seed.span)?;
+            if let ExpressionKind::CellNew(literal) = &seed.kind
+                && let ExpressionKind::Text(text) = &literal.kind
+            {
+                // The literal backing can be shared. Each element still owns
+                // its cell, and every evaluation consumes the original fuel.
+                let text: Rc<str> = Rc::from(text.as_str());
+                for _ in 0..length {
+                    self.tick(seed.span)?;
+                    self.tick(literal.span)?;
+                    cells.push(Value::Cell(
+                        Rc::new(RefCell::new(Value::Text(text.clone()))),
+                        false,
+                    ));
                 }
-                cells.push(value);
+            } else {
+                let depth = seed.ty.dynamic_shape_depth();
+                for _ in 0..length {
+                    let value = self.expression(seed, locals)?.with_grant(false);
+                    if depth != 0
+                        && let Some(first) = cells.first()
+                    {
+                        check_array_shape(first, &value, depth, seed.span)?;
+                    }
+                    cells.push(value);
+                }
             }
             CellMapStorage::Entries(cells)
         };
         Ok(Value::CellMap(cell_map(storage), false))
+    }
+
+    fn read_cell(
+        &mut self,
+        operand: &Expression,
+        locals: &mut [Option<Value>],
+    ) -> Result<Value, EvalExit> {
+        fn contents(value: &Value) -> Value {
+            let Value::Cell(cell, _) = value else {
+                unreachable!("checked cell read operand");
+            };
+            cell.borrow().clone()
+        }
+        match &operand.kind {
+            ExpressionKind::Local(local) => {
+                self.tick(operand.span)?;
+                Ok(contents(
+                    locals[*local].as_ref().expect("checked cell local"),
+                ))
+            }
+            ExpressionKind::CellArrayIndex { array, index } => {
+                self.tick(operand.span)?;
+                // Capture the original array before the index expression runs.
+                let Value::CellMap(array, _) = self.expression(array, locals)? else {
+                    unreachable!("checked array index operand");
+                };
+                let offset = self.expression(index, locals)?.integer() as usize;
+                let storage = array.borrow();
+                let selected = storage.get(offset).ok_or(RuntimeError::Failure {
+                    kind: FailureKind::Bounds,
+                    span: index.span,
+                })?;
+                Ok(contents(selected))
+            }
+            ExpressionKind::CellRecordField { receiver, field } => {
+                self.tick(operand.span)?;
+                if let ExpressionKind::Local(local) = receiver.kind {
+                    self.tick(receiver.span)?;
+                    let Some(Value::CellMap(record, _)) = &locals[local] else {
+                        unreachable!("checked field receiver");
+                    };
+                    Ok(contents(&record.borrow()[*field]))
+                } else {
+                    let Value::CellMap(record, _) = self.expression(receiver, locals)? else {
+                        unreachable!("checked field receiver");
+                    };
+                    Ok(contents(&record.borrow()[*field]))
+                }
+            }
+            _ => Ok(contents(&self.expression(operand, locals)?)),
+        }
     }
 
     fn expression(
@@ -1059,21 +1126,7 @@ impl Interpreter<'_, '_> {
                 Rc::new(RefCell::new(self.expression(value, locals)?)),
                 false,
             ),
-            ExpressionKind::CellRead(cell) if let ExpressionKind::Local(local) = cell.kind => {
-                // Consume the same steps as evaluating Local, without taking an
-                // owning reference to a cell that is only read.
-                self.tick(cell.span)?;
-                let Some(Value::Cell(cell, _)) = &locals[local] else {
-                    unreachable!("checked cell read operand")
-                };
-                cell.borrow().clone()
-            }
-            ExpressionKind::CellRead(cell) => {
-                let Value::Cell(cell, _) = self.expression(cell, locals)? else {
-                    unreachable!("checked cell read operand")
-                };
-                cell.borrow().clone()
-            }
+            ExpressionKind::CellRead(cell) => self.read_cell(cell, locals)?,
             ExpressionKind::CellAccess { cell, shared } => match self.expression(cell, locals)? {
                 Value::Cell(cell, _) => Value::Cell(cell, *shared),
                 Value::CellMap(array, _) => Value::CellMap(array, *shared),
