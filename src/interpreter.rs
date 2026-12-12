@@ -1018,8 +1018,32 @@ impl Interpreter<'_, '_> {
         locals: &mut [Option<Value>],
     ) -> Result<Value, EvalExit> {
         self.tick(expression.span)?;
-        let span = expression.span;
         Ok(match &expression.kind {
+            ExpressionKind::Boolean(value) => Value::Boolean(*value),
+            ExpressionKind::Unit => Value::Unit,
+            ExpressionKind::Local(local) => locals[*local]
+                .clone()
+                .expect("checked local is initialized"),
+            ExpressionKind::Move(local) => locals[*local]
+                .take()
+                .expect("checked move source is initialized"),
+            ExpressionKind::CellRead(cell) => self.read_cell(cell, locals)?,
+            ExpressionKind::CellRecordField { receiver, field }
+                if let ExpressionKind::Local(local) = receiver.kind =>
+            {
+                self.tick(receiver.span)?;
+                let Some(Value::CellMap(record, _)) = &locals[local] else {
+                    unreachable!("checked field receiver")
+                };
+                record.borrow()[*field].clone()
+            }
+            ExpressionKind::CellArrayIndex { array, index } => {
+                let Value::CellMap(array, _) = self.expression(array, locals)? else {
+                    unreachable!("checked array index operand")
+                };
+                let i = self.expression(index, locals)?.integer() as usize;
+                cell_map_index(&array, i, index.span)?
+            }
             ExpressionKind::Integer(value) if expression.ty.scalar() == Some(Scalar::Char) => {
                 Value::Character(char::from_u32(*value as u32).expect("checked character literal"))
             }
@@ -1035,6 +1059,92 @@ impl Interpreter<'_, '_> {
                 Value::F128(*value)
             }
             ExpressionKind::Integer(value) => Value::Integer(*value),
+            ExpressionKind::CheckedBinary {
+                operation,
+                left,
+                right,
+            }
+            | ExpressionKind::BinaryProven {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left, locals)?;
+                let right = self.expression(right, locals)?;
+                numeric_operation(
+                    *operation,
+                    left,
+                    right,
+                    expression.ty.scalar().unwrap(),
+                    expression.span,
+                )?
+            }
+            ExpressionKind::Compare {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left, locals)?;
+                let right = self.expression(right, locals)?;
+                if let (Value::F128(left), Value::F128(right)) = (&left, &right) {
+                    return Ok(Value::Boolean(crate::quad::compare(
+                        *operation, *left, *right,
+                    )));
+                }
+                use std::cmp::Ordering::{Equal, Greater, Less};
+                let order = || match (&left, &right) {
+                    (Value::F32(left), Value::F32(right)) => left.partial_cmp(right),
+                    (Value::F64(left), Value::F64(right)) => left.partial_cmp(right),
+                    _ => Some(left.ordered_integer().cmp(&right.ordered_integer())),
+                };
+                let result = match operation {
+                    Binary::Equal => left == right,
+                    Binary::NotEqual => left != right,
+                    Binary::Less => order() == Some(Less),
+                    Binary::LessEqual => matches!(order(), Some(Less | Equal)),
+                    Binary::Greater => order() == Some(Greater),
+                    Binary::GreaterEqual => matches!(order(), Some(Greater | Equal)),
+                    _ => unreachable!(),
+                };
+                Value::Boolean(result)
+            }
+            ExpressionKind::Logical {
+                operation,
+                left,
+                right,
+            } => {
+                let left = self.expression(left, locals)?.boolean();
+                let result = match operation {
+                    Binary::And => left && self.expression(right, locals)?.boolean(),
+                    Binary::Or => left || self.expression(right, locals)?.boolean(),
+                    _ => unreachable!(),
+                };
+                Value::Boolean(result)
+            }
+            _ => return self.complex_expression(expression, locals),
+        })
+    }
+
+    // Keep aggregate and hosted operations out of the frame for ordinary reads.
+    #[inline(never)]
+    fn complex_expression(
+        &mut self,
+        expression: &Expression,
+        locals: &mut [Option<Value>],
+    ) -> Result<Value, EvalExit> {
+        let span = expression.span;
+        Ok(match &expression.kind {
+            ExpressionKind::Integer(_)
+            | ExpressionKind::Boolean(_)
+            | ExpressionKind::Unit
+            | ExpressionKind::Local(_)
+            | ExpressionKind::Move(_)
+            | ExpressionKind::CellRead(_)
+            | ExpressionKind::CellArrayIndex { .. }
+            | ExpressionKind::CheckedBinary { .. }
+            | ExpressionKind::BinaryProven { .. }
+            | ExpressionKind::Compare { .. }
+            | ExpressionKind::Logical { .. } => unreachable!("handled by expression"),
             ExpressionKind::Text(value) => Value::Text(Rc::from(value.as_str())),
             ExpressionKind::CTextCall { symbol, value } => {
                 let Value::Text(input) = self.expression(value, locals)? else {
@@ -1104,14 +1214,6 @@ impl Interpreter<'_, '_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 storage::evaluate(*op, &operands)
             }
-            ExpressionKind::Boolean(value) => Value::Boolean(*value),
-            ExpressionKind::Unit => Value::Unit,
-            ExpressionKind::Local(local) => locals[*local]
-                .clone()
-                .expect("checked local is initialized"),
-            ExpressionKind::Move(local) => locals[*local]
-                .take()
-                .expect("checked move source is initialized"),
             ExpressionKind::ReleaseCells {
                 value,
                 locals: released,
@@ -1126,7 +1228,6 @@ impl Interpreter<'_, '_> {
                 Rc::new(RefCell::new(self.expression(value, locals)?)),
                 false,
             ),
-            ExpressionKind::CellRead(cell) => self.read_cell(cell, locals)?,
             ExpressionKind::CellAccess { cell, shared } => match self.expression(cell, locals)? {
                 Value::Cell(cell, _) => Value::Cell(cell, *shared),
                 Value::CellMap(array, _) => Value::CellMap(array, *shared),
@@ -1157,15 +1258,6 @@ impl Interpreter<'_, '_> {
                     CellMapStorage::Entries(cells)
                 };
                 Value::CellMap(cell_map(storage), false)
-            }
-            ExpressionKind::CellRecordField { receiver, field }
-                if let ExpressionKind::Local(local) = receiver.kind =>
-            {
-                self.tick(receiver.span)?;
-                let Some(Value::CellMap(record, _)) = &locals[local] else {
-                    unreachable!("checked field receiver")
-                };
-                record.borrow()[*field].clone()
             }
             ExpressionKind::CellRecordField { receiver, field } => {
                 let Value::CellMap(record, _) = self.expression(receiver, locals)? else {
@@ -1214,13 +1306,6 @@ impl Interpreter<'_, '_> {
                     unreachable!("checked array length operand")
                 };
                 Value::Integer(array.borrow().len() as i128)
-            }
-            ExpressionKind::CellArrayIndex { array, index } => {
-                let Value::CellMap(array, _) = self.expression(array, locals)? else {
-                    unreachable!("checked array index operand")
-                };
-                let i = self.expression(index, locals)?.integer() as usize;
-                cell_map_index(&array, i, index.span)?
             }
             ExpressionKind::CellArraySlice {
                 array,
@@ -1335,68 +1420,6 @@ impl Interpreter<'_, '_> {
             }
             ExpressionKind::IncrementProven(local) => {
                 Value::Integer(locals[*local].as_ref().unwrap().integer() + 1)
-            }
-            ExpressionKind::CheckedBinary {
-                operation,
-                left,
-                right,
-            }
-            | ExpressionKind::BinaryProven {
-                operation,
-                left,
-                right,
-            } => {
-                let left = self.expression(left, locals)?;
-                let right = self.expression(right, locals)?;
-                numeric_operation(
-                    *operation,
-                    left,
-                    right,
-                    expression.ty.scalar().unwrap(),
-                    span,
-                )?
-            }
-            ExpressionKind::Compare {
-                operation,
-                left,
-                right,
-            } => {
-                let left = self.expression(left, locals)?;
-                let right = self.expression(right, locals)?;
-                if let (Value::F128(left), Value::F128(right)) = (&left, &right) {
-                    return Ok(Value::Boolean(crate::quad::compare(
-                        *operation, *left, *right,
-                    )));
-                }
-                use std::cmp::Ordering::{Equal, Greater, Less};
-                let order = || match (&left, &right) {
-                    (Value::F32(left), Value::F32(right)) => left.partial_cmp(right),
-                    (Value::F64(left), Value::F64(right)) => left.partial_cmp(right),
-                    _ => Some(left.ordered_integer().cmp(&right.ordered_integer())),
-                };
-                let result = match operation {
-                    Binary::Equal => left == right,
-                    Binary::NotEqual => left != right,
-                    Binary::Less => order() == Some(Less),
-                    Binary::LessEqual => matches!(order(), Some(Less | Equal)),
-                    Binary::Greater => order() == Some(Greater),
-                    Binary::GreaterEqual => matches!(order(), Some(Greater | Equal)),
-                    _ => unreachable!(),
-                };
-                Value::Boolean(result)
-            }
-            ExpressionKind::Logical {
-                operation,
-                left,
-                right,
-            } => {
-                let left = self.expression(left, locals)?.boolean();
-                let result = match operation {
-                    Binary::And => left && self.expression(right, locals)?.boolean(),
-                    Binary::Or => left || self.expression(right, locals)?.boolean(),
-                    _ => unreachable!(),
-                };
-                Value::Boolean(result)
             }
             ExpressionKind::CellMethodCall {
                 callee,
