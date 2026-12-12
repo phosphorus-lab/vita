@@ -215,6 +215,28 @@ fn hosted_services_agree_in_all_modes() {
             Result::Ok(ready) => require(ready[0] == -1 && ready[1] == 0),
             Result::Err(_) => process::exit(22),
         };
+        net::poll_ready([client, listener, server, -1i64], [4i64, 1i64, 1i64, 1i64], 0) => {
+            Result::Ok(ready) => {
+                require(ready.len() == 6);
+                require(ready[0] == 0 && ready[1] / 4 % 2 == 1);
+                require(ready[2] == 2 && ready[3] % 2 == 1);
+                require(ready[4] == 3 && ready[5] == 32);
+            },
+            Result::Err(_) => process::exit(33),
+        };
+        $one_writable = str::format("{client}\04\0");
+        net::poll_ready_set(one_writable, 1, 0) => {
+            Result::Ok(ready) => require(ready.len() == 2 && ready[0] == 0 && ready[1] / 4 % 2 == 1),
+            Result::Err(_) => process::exit(36),
+        };
+        net::poll_ready([listener], [1i64], 0) => {
+            Result::Ok(ready) => require(ready.len() == 0),
+            Result::Err(_) => process::exit(34),
+        };
+        net::poll_ready([client], [4i64, 1i64], 0) => {
+            Result::Ok(_) => process::exit(35),
+            Result::Err(reason) => require(reason == "invalid socket poll count"),
+        };
         net::poll_set(str::format("{client}\04\0"), 1, 0) => {
             Result::Ok(ready) => require(ready[0] == 0 && ready[1] / 4 % 2 == 1),
             Result::Err(_) => process::exit(23),

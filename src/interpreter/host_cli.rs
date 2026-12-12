@@ -245,6 +245,7 @@ mod platform {
         __vita_std_net_tcp_try_recv,
         __vita_std_net_udp_recv,
         __vita_std_net_poll_many,
+        __vita_std_net_poll_ready,
         __vita_std_net_close,
     );
 

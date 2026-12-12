@@ -393,6 +393,15 @@ fn udp_recv(input: usize, size: usize, out: usize) -> usize { receive(input, siz
 
 // Returns a packed pair (index + 1, flags) or zero if no socket is ready.
 fn poll_many(input: usize, size: usize, out: usize) -> usize {
+    poll_entries(input, size, false, out)
+}
+
+// Returns the same packed pairs as NUL-separated decimal fields.
+fn poll_ready(input: usize, size: usize, out: usize) -> usize {
+    poll_entries(input, size, true, out)
+}
+
+fn poll_entries(input: usize, size: usize, all: bool, out: usize) -> usize {
     $timeout_end = find_nul(input, size);
     ? timeout_end == size { return literal(cstr("0invalid socket poll arguments"), out); }
     $timeout = parse(input, timeout_end);
@@ -446,17 +455,30 @@ fn poll_many(input: usize, size: usize, out: usize) -> usize {
         ? error == 4 { return literal(cstr("0socket poll interrupted"), out); }
         return literal(cstr("0cannot poll sockets"), out);
     }
+    $reply: usize = 0;
+    $length: usize = 1;
+    ? all {
+        // Each packed pair occupies at most five digits plus its trailing NUL.
+        reply = allocate(1 + count * 6);
+        net_store_byte(reply, 49);
+    }
     index = 0;
     * index < count {
         $events = net_poll_events(array, index);
         ? net_poll_descriptor(array, index) < 0 { events = 32; }
         ? events != 0 {
-            deallocate(array);
-            return number((index + 1) * 64 + events, out);
+            $pair = (index + 1) * 64 + events;
+            ? !all {
+                deallocate(array);
+                return number(pair, out);
+            }
+            ? length > 1 { length = length + 1; }
+            length = length + decimal(pair, reply + length);
         }
         index = index + 1;
     }
     deallocate(array);
+    ? all { return owned(reply, length, out); }
     number(0, out)
 }
 

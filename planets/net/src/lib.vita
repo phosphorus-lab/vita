@@ -214,13 +214,8 @@ fn try_number(reply: str) -> Result<TcpAttempt<i64>, str> {
     }
 }
 
-// Returns [index, readiness mask] for the first ready entry or [-1, 0]
-// on timeout. An invalid socket is reported at its index with mask 32.
-@fn poll_many(sockets: i64[], interests: i64[], timeout_ms: i64) -> Result<i64[2], str> {
+fn poll_entries(sockets: i64[], interests: i64[]) -> str {
     $count = sockets.len();
-    ? count == 0 || count > 1024 || count != interests.len() {
-        return Result::Err("invalid socket poll count");
-    }
     $entries = "";
     $index: usize = 0;
     * index < count {
@@ -229,7 +224,50 @@ fn try_number(reply: str) -> Result<TcpAttempt<i64>, str> {
         entries = str::format("{entries}{socket}\0{interest}\0");
         index += 1;
     }
-    poll_set(entries, count, timeout_ms)
+    entries
+}
+
+// Returns [index, readiness mask] for the first ready entry or [-1, 0]
+// on timeout. An invalid socket is reported at its index with mask 32.
+@fn poll_many(sockets: i64[], interests: i64[], timeout_ms: i64) -> Result<i64[2], str> {
+    $count = sockets.len();
+    ? count == 0 || count > 1024 || count != interests.len() {
+        return Result::Err("invalid socket poll count");
+    }
+    poll_set(poll_entries(sockets, interests), count, timeout_ms)
+}
+
+// Returns every ready [index, mask] pair in input order, or an empty array on timeout.
+@fn poll_ready(sockets: i64[], interests: i64[], timeout_ms: i64) -> Result<i64[], str> {
+    $count = sockets.len();
+    ? count == 0 || count > 1024 || count != interests.len() {
+        return Result::Err("invalid socket poll count");
+    }
+    poll_ready_set(poll_entries(sockets, interests), count, timeout_ms)
+}
+
+// Like poll_ready, with the same registration encoding as poll_set.
+@fn poll_ready_set(entries: str, count: usize, timeout_ms: i64) -> Result<i64[], str> {
+    ? count == 0 || count > 1024 { return Result::Err("invalid socket poll count"); }
+    $input = str::format("{timeout_ms}\0{count}\0{entries}");
+    $reply = text(host::text("net_poll_ready", input)) => {
+        Result::Ok(value) => value,
+        Result::Err(message) => { return Result::Err(message); },
+    };
+    ? reply == "" { return Result::Ok([0i64; 0]); }
+    $fields = string::split(reply, "\0");
+    $ready = [0i64; fields.len() * 2];
+    $offset: usize = 0;
+    * field: fields {
+        $value = i64::parse(field) => {
+            Result::Ok(value) => value,
+            Result::Err(message) => { return Result::Err(message); },
+        };
+        ready[offset] = value / 64 - 1;
+        ready[offset + 1] = value % 64;
+        offset += 2;
+    }
+    Result::Ok(ready)
 }
 
 // Like poll_many, with registrations encoded as repeated socket NUL interest
