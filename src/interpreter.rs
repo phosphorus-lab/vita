@@ -961,6 +961,7 @@ impl Interpreter<'_, '_> {
         Ok(Value::CellMap(cell_map(storage), false))
     }
 
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn read_cell(
         &mut self,
         operand: &Expression,
@@ -1007,6 +1008,20 @@ impl Interpreter<'_, '_> {
                     };
                     Ok(contents(&record.borrow()[*field]))
                 }
+            }
+            ExpressionKind::ReleaseCells {
+                value,
+                locals: released,
+            } if let ExpressionKind::Local(local) = value.kind => {
+                self.tick(operand.span)?;
+                self.tick(value.span)?;
+                // Clearing bindings cannot run guest code. Read the
+                // contents directly before clearing the scheduled bindings.
+                let loaded = contents(locals[local].as_ref().expect("checked cell local"));
+                for &local in released {
+                    locals[local] = None;
+                }
+                Ok(loaded)
             }
             _ => Ok(contents(&self.expression(operand, locals)?)),
         }
@@ -1218,7 +1233,14 @@ impl Interpreter<'_, '_> {
                 value,
                 locals: released,
             } => {
-                let value = self.expression(value, locals)?;
+                let value = if let ExpressionKind::Local(local) = value.kind
+                    && released.contains(&local)
+                {
+                    self.tick(value.span)?;
+                    locals[local].take().expect("checked local is initialized")
+                } else {
+                    self.expression(value, locals)?
+                };
                 for &local in released {
                     locals[local] = None;
                 }
