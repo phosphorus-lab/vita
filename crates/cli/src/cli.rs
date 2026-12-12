@@ -23,7 +23,8 @@ Options:
   --experimental-auto-parallel
                   Split verified independent loop iterations across up to eight CPUs when available.
   --no-proofs     Disable verified Vita optimizations.
-  --c-lib <path>  Link a trusted C buffer shared library into an executable.
+  --c-lib <path>  Link a trusted C callback shared library into an executable.
+  --rpath <path>  Add an ELF runtime search path (for example, '$ORIGIN').
   -h, --help      Display this help.
   --version       Display the compiler version.
 

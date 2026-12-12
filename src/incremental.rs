@@ -24,6 +24,7 @@ pub(crate) enum BuildKind<'a> {
     Executable {
         native_source: Option<&'a Path>,
         c_library: Option<&'a Path>,
+        runpath: Option<&'a str>,
     },
     Object,
 }
@@ -114,12 +115,13 @@ pub(crate) fn build_artifact(
         return Err("executable path is inside the native object cache".into());
     }
 
-    let (native_source, c_library) = match kind {
+    let (native_source, c_library, runpath) = match kind {
         BuildKind::Executable {
             native_source,
             c_library,
-        } => (native_source, c_library),
-        BuildKind::Object => (None, None),
+            runpath,
+        } => (native_source, c_library, runpath),
+        BuildKind::Object => (None, None, None),
     };
     let is_object = matches!(kind, BuildKind::Object);
     // Compile and link against the same bytes that are recorded in cache keys,
@@ -310,6 +312,7 @@ pub(crate) fn build_artifact(
         &linker.identity,
         &objects,
         library_key,
+        runpath,
         &output,
     ));
     let stamp = cache_dir.join(format!("linked-{output_key:016x}.stamp"));
@@ -348,14 +351,7 @@ pub(crate) fn build_artifact(
         }
         command.args(objects.iter().map(|object| &object.path));
         command.args(["-Wl,--push-state,--as-needed", "-lm", "-Wl,--pop-state"]);
-        if let Some(path) = c_library {
-            let parent = path.parent().ok_or("missing C library directory")?;
-            command
-                .arg("-Wl,--push-state,--no-as-needed")
-                .arg(path)
-                .args(["-Wl,--pop-state", "-Xlinker", "-rpath", "-Xlinker"])
-                .arg(parent);
-        }
+        crate::driver::executable_link_options(&mut command, c_library, runpath)?;
         command.arg("-o").arg(&artifact);
         compiler_output(&mut command)?;
     }
@@ -784,6 +780,7 @@ mod tests {
             BuildKind::Executable {
                 native_source,
                 c_library,
+                runpath: None,
             },
             None,
             generate,

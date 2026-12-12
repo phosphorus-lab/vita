@@ -15,6 +15,7 @@ pub(crate) struct Options<'a> {
     pub library: bool,
     pub native_source: Option<&'a Path>,
     pub c_library: Option<&'a Path>,
+    pub runpath: Option<&'a str>,
 }
 
 impl Options<'_> {
@@ -119,6 +120,7 @@ impl Options<'_> {
                 incremental::BuildKind::Executable {
                     native_source: self.native_source,
                     c_library: self.c_library,
+                    runpath: self.runpath,
                 }
             };
             incremental::build_artifact(

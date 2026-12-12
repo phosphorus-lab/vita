@@ -179,8 +179,22 @@ fn compiled_c_callbacks_match_interpreter_and_native_buffer_semantics() {
             .unwrap(),
     );
     for args in [
-        &["build", "program.vita", "--c-lib", library, "-O0"][..],
-        &["--c-lib", library, "program.vita", "-O2"],
+        &[
+            "build",
+            "program.vita",
+            "--c-lib",
+            library,
+            "-O0",
+            "--rpath",
+            "$ORIGIN/shared libs",
+        ][..],
+        &[
+            "--c-lib",
+            library,
+            "program.vita",
+            "-O2",
+            "--rpath=$ORIGIN/shared libs",
+        ],
     ] {
         assert_success(scratch.vitac(args));
         let output = Command::new(scratch.0.join("program"))
@@ -311,6 +325,8 @@ fn c_text_copies_length_delimited_utf8_before_the_next_call() {
             "text.vita",
             "--c-lib",
             "libtext.so",
+            "--rpath",
+            "$ORIGIN",
             optimization,
         ]));
         assert_eq!(
@@ -322,6 +338,8 @@ fn c_text_copies_length_delimited_utf8_before_the_next_call() {
             "invalid.vita",
             "--c-lib",
             "libtext.so",
+            "--rpath",
+            "$ORIGIN",
             optimization,
         ]));
         let invalid = Command::new(scratch.0.join("invalid")).output().unwrap();
@@ -340,8 +358,15 @@ fn c_text_copies_length_delimited_utf8_before_the_next_call() {
     );
     for options in [
         vec!["-O0"],
-        vec!["-O2", "--c-lib", "libtext.so"],
-        vec!["-O2", "--incremental", "cache", "--c-lib", "libtext.so"],
+        vec!["-O2", "--c-lib", "libtext.so", "--rpath=$ORIGIN"],
+        vec![
+            "-O2",
+            "--incremental",
+            "cache",
+            "--c-lib",
+            "libtext.so",
+            "--rpath=$ORIGIN",
+        ],
     ] {
         let mut args = vec!["build", "missing.vita", "-o", "missing"];
         args.extend(options);
@@ -349,6 +374,72 @@ fn c_text_copies_length_delimited_utf8_before_the_next_call() {
         assert_failure(
             Command::new(scratch.0.join("missing")).output().unwrap(),
             "vita_text_missing",
+        );
+    }
+}
+
+#[test]
+fn c_library_binaries_run_after_relocation() {
+    let scratch = Scratch::new();
+    scratch.write(
+        "program.vita",
+        r#"#stdlib::c; print(c::text("echo", "ready"));"#,
+    );
+    scratch.write(
+        "echo.c",
+        "#include <stddef.h>\nconst char *vita_text_echo(const char *p, size_t n, size_t *out) { *out = n; return p; }\n",
+    );
+    let staging = scratch.0.join("staging");
+    std::fs::create_dir(&staging).unwrap();
+    let library = staging.join("libecho.so");
+    assert_success(
+        Command::new("clang")
+            .args(["-shared", "-fPIC", "echo.c", "-o"])
+            .arg(&library)
+            .current_dir(&scratch.0)
+            .output()
+            .unwrap(),
+    );
+    for (binary, options) in [("plain", vec![]), ("split", vec!["--incremental", "cache"])] {
+        let mut args = vec![
+            "program.vita",
+            "-o",
+            binary,
+            "--c-lib",
+            library.to_str().unwrap(),
+        ];
+        args.extend(options);
+        assert_success(scratch.vitac(&args));
+        let dynamic = assert_success(
+            Command::new("readelf")
+                .args(["-d", binary])
+                .current_dir(&scratch.0)
+                .output()
+                .unwrap(),
+        );
+        let dynamic = String::from_utf8(dynamic).unwrap();
+        assert!(dynamic.contains("[libecho.so]"), "{dynamic}");
+        assert!(
+            !dynamic.contains("RUNPATH") && !dynamic.contains("RPATH"),
+            "{dynamic}"
+        );
+        args.extend(["--rpath", "$ORIGIN"]);
+        assert_success(scratch.vitac(&args));
+    }
+    let relocated = scratch.0.join("relocated with spaces");
+    std::fs::rename(&staging, &relocated).unwrap();
+    for binary in ["plain", "split"] {
+        let moved = relocated.join(binary);
+        std::fs::rename(scratch.0.join(binary), &moved).unwrap();
+        assert_eq!(
+            assert_success(
+                Command::new(moved)
+                    .env_remove("LD_LIBRARY_PATH")
+                    .current_dir(std::env::temp_dir())
+                    .output()
+                    .unwrap()
+            ),
+            b"ready\n"
         );
     }
 }

@@ -1,4 +1,5 @@
 use crate::interpreter::{self, RuntimeError};
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -68,6 +69,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     let mut proofs = true;
     let mut auto_parallel = false;
     let mut c_library_path = None;
+    let mut runpath = None;
     let mut cache_dir = None;
     let mut build_log = None;
     let mut color = None;
@@ -201,6 +203,28 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                         .ok_or_else(|| problem("missing shared-library path after --c-lib"))?,
                 );
             }
+            option
+                if command == "build"
+                    && (option == "--rpath" || option.starts_with("--rpath=")) =>
+            {
+                if runpath.is_some() {
+                    return Err(problem("duplicate --rpath"));
+                }
+                let path = if let Some(path) = option.strip_prefix("--rpath=") {
+                    path
+                } else {
+                    index += 1;
+                    arguments
+                        .get(index)
+                        .map(String::as_str)
+                        .filter(|path| !path.starts_with('-'))
+                        .unwrap_or_default()
+                };
+                if path.is_empty() {
+                    return Err(problem("missing path after --rpath"));
+                }
+                runpath = Some(path);
+            }
             option if command == "build" && option.starts_with("--color=") => {
                 color = match option {
                     "--color=auto" => None,
@@ -275,6 +299,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     if c_library_path.is_some() && stage.is_some() {
         return Err(problem("--c-lib requires an executable build"));
     }
+    if runpath.is_some() && stage.is_some() {
+        return Err(problem("--rpath requires an executable build"));
+    }
     let c_library = c_library_path
         .map(|path| {
             let absolute = std::fs::canonicalize(path)
@@ -285,6 +312,10 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             Ok(absolute)
         })
         .transpose()?;
+    let link_library = c_library_path
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|error| problem(format!("cannot resolve C library path: {error}")))?;
     let default_output;
     if command == "build" && output.is_none() {
         let stem = Path::new(source_path)
@@ -352,7 +383,8 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             proofs,
             library,
             native_source,
-            c_library: c_library.as_deref(),
+            c_library: link_library.as_deref(),
+            runpath,
         }
         .build(Path::new(source_path), &source, imports.unwrap_or_default())
         .map_err(problem);
@@ -506,13 +538,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             } else {
                 clang.args(["-Wl,--push-state,--as-needed", "-lm", "-Wl,--pop-state"]);
             }
-            if let Some(path) = &c_library {
-                clang
-                    .args(["-x", "none"])
-                    .args(["-Wl,--push-state,--no-as-needed"])
-                    .arg(path)
-                    .args(["-Wl,--pop-state", "-Xlinker", "-rpath", "-Xlinker"])
-                    .arg(path.parent().expect("canonical library path has a parent"));
+            if stage.is_none() {
+                executable_link_options(&mut clang, link_library.as_deref(), runpath)
+                    .map_err(problem)?;
             }
             let mut child = clang
                 .args(["-o", output.unwrap()])
@@ -532,6 +560,33 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 .map_err(|error| problem(format!("cannot send LLVM IR to clang: {error}")))?;
         }
         _ => unreachable!(),
+    }
+    Ok(())
+}
+
+pub(crate) fn executable_link_options(
+    command: &mut Command,
+    library: Option<&Path>,
+    runpath: Option<&str>,
+) -> Result<(), &'static str> {
+    if let Some(library) = library {
+        let directory = library.parent().ok_or("missing C library directory")?;
+        let name = library.file_name().ok_or("missing C library filename")?;
+        // Filename lookup gives the ELF dependency a basename when the DSO
+        // has no SONAME. Keep explicitly requested weak callbacks linked.
+        let mut lookup = OsString::from("-l:");
+        lookup.push(name);
+        command
+            .arg("-L")
+            .arg(directory)
+            .arg("-Wl,--push-state,--no-as-needed")
+            .arg(lookup)
+            .arg("-Wl,--pop-state");
+    }
+    if let Some(runpath) = runpath {
+        command
+            .args(["-Wl,--enable-new-dtags", "-Xlinker", "-rpath", "-Xlinker"])
+            .arg(runpath);
     }
     Ok(())
 }

@@ -196,7 +196,7 @@ void vita_buffer_i32_increment_first(int32_t *data, size_t length) {
 ```sh
 cc -shared -fPIC ops.c -o libops.so
 ./target/debug/vitac run demo.vita --c-lib ./libops.so
-./target/debug/vitac demo.vita --c-lib ./libops.so -o demo
+./target/debug/vitac demo.vita --c-lib ./libops.so --rpath '$ORIGIN' -o demo
 ./demo
 ```
 
@@ -207,6 +207,8 @@ Vita presents elements in index order. Read-only calls can borrow suitable packe
 ### Calling C with text
 
 With `#stdlib::c;`, use `c::text("name", input)` to pass a `str` to a C callback and receive a `str`. The name must be a string literal containing an ASCII C identifier. Use the same `--c-lib` option for interpretation and native builds as in the array example. A `c::text` callback can be optional. If its symbol is missing, Vita reports an error when execution reaches the call.
+
+Native builds record the shared library's ELF SONAME if present, or its filename otherwise. The dynamic loader uses its normal library search paths. To ship a shared library beside the executable, pass `--rpath '$ORIGIN'` when building and keep both files together.
 
 ```c
 #include <stddef.h>
