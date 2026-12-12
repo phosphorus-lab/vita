@@ -62,6 +62,13 @@ impl Emitter<'_, '_> {
                 "i128 @__vita_rt_octets_write(i128 {}, i64 {address}, i64 {length}, i64 {}, i64 {}, i64 {}, i1 {})",
                 values[0], values[1], values[2], values[3], values[4]
             ),
+            OctetOp::Find => {
+                let (needle, needle_len) = self.octet_address_and_length(&values[3]);
+                format!(
+                    "i64 @__vita_rt_text_find_octets(i64 {address}, i64 {length}, i64 {}, i64 {}, i64 {needle}, i64 {needle_len}, i64 {}, i64 {})",
+                    values[1], values[2], values[4], values[5]
+                )
+            }
             OctetOp::Slice => format!(
                 "i128 @__vita_rt_octets_slice(i64 {address}, i64 {length}, i64 {}, i64 {})",
                 values[1], values[2]

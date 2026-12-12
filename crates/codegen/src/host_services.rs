@@ -17,6 +17,18 @@ pub(super) fn native_bridge() -> &'static str {
             "create",
             "replace",
             "try_replace",
+            "file_try_read",
+            "file_read_bytes",
+            "file_sync",
+            "file_sync_dir",
+            "file_append",
+            "file_list_dir",
+            "file_open",
+            "file_handle_read",
+            "file_handle_write",
+            "file_handle_seek",
+            "file_handle_sync",
+            "file_handle_close",
             "temp_dir",
             "move_file",
             "remove_file",
@@ -41,13 +53,26 @@ pub(super) fn native_bridge() -> &'static str {
                 "exit" => "process_exit",
                 _ => name,
             };
+            let registry = name == "file_open" || name.starts_with("file_handle_");
+            let lock = if registry {
+                "call void @__vita_file_lock()"
+            } else {
+                ""
+            };
+            let unlock = if registry {
+                "call void @__vita_file_unlock()"
+            } else {
+                ""
+            };
             use std::fmt::Write as _;
             writeln!(
                 ir,
                 "define internal ptr @__vita_std_{name}(ptr %input, i64 %length, ptr %out) {{
   %address = ptrtoint ptr %input to i64
   %result_out = ptrtoint ptr %out to i64
+  {lock}
   %result = call i64 @__vita_rt_host_services_{policy}(i64 %address, i64 %length, i64 %result_out)
+  {unlock}
   %pointer = inttoptr i64 %result to ptr
   ret ptr %pointer
 }}"

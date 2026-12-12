@@ -8,3 +8,5 @@ source_dir = "src"
 
 [dependencies]
 process = { workspace = true }
+bytes = { workspace = true }
+string = { workspace = true }

@@ -23,6 +23,12 @@ pub(crate) const OCTET_INTRINSICS: &[(&str, OctetOp, &[Scalar], Scalar)] = {
             &[Octets, Usize, Usize, U64, Bool],
             Octets,
         ),
+        (
+            "find",
+            OctetOp::Find,
+            &[Octets, Usize, Usize, Octets, Usize, Usize],
+            Usize,
+        ),
         ("slice", OctetOp::Slice, &[Octets, Usize, Usize], Octets),
         ("concat", OctetOp::Concat, &[Octets, Octets], Octets),
         ("to_text", OctetOp::ToText, &[Octets], Str),
@@ -207,6 +213,46 @@ impl Checker<'_, '_> {
                 span,
             )));
         }
+        if target_type.integer() {
+            let operation = match name.as_str() {
+                "checked_add" => Some(Binary::Add),
+                "checked_sub" | "checked_neg" => Some(Binary::Subtract),
+                "checked_mul" => Some(Binary::Multiply),
+                "checked_div" => Some(Binary::Divide),
+                "checked_rem" => Some(Binary::Remainder),
+                _ => None,
+            };
+            if let Some(operation) = operation {
+                let negation = name == "checked_neg";
+                let arity = if negation { 1 } else { 2 };
+                if arguments.len() != arity {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("`{target}::{name}` expects {arity} argument(s) of type {target}"),
+                    ));
+                }
+                let mut args = Vec::with_capacity(2);
+                if negation {
+                    args.push(integer(0, target_type, span));
+                }
+                for argument in arguments {
+                    let value = self.scalar(argument, Some(target_type))?;
+                    if expression_terminates(&value) {
+                        return Ok(Some(self.diverging_call(None, args, value, span)));
+                    }
+                    args.push(value);
+                }
+                let ty = self.scalar_result_type(target, target_type, name, span)?;
+                return Ok(Some(expression(
+                    ty,
+                    IrExpr::Primitive {
+                        op: PrimitiveOp::CheckedArithmetic(operation),
+                        args,
+                    },
+                    span,
+                )));
+            }
+        }
         if name != "parse" {
             return Ok(None);
         }
@@ -217,6 +263,24 @@ impl Checker<'_, '_> {
             ));
         };
         let arg = self.scalar(argument, Some(Scalar::Str))?;
+        let ty = self.scalar_result_type(target, target_type, name, span)?;
+        Ok(Some(expression(
+            ty,
+            IrExpr::Primitive {
+                op: PrimitiveOp::Parse(target_type),
+                args: vec![arg],
+            },
+            span,
+        )))
+    }
+
+    fn scalar_result_type(
+        &mut self,
+        target: &str,
+        target_type: Scalar,
+        name: &str,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
         let scalar_type = |name: &str| ast::Type::Named {
             path: vec![name.into()],
             args: Vec::new(),
@@ -233,18 +297,11 @@ impl Checker<'_, '_> {
             return Err(Diagnostic::new(
                 span,
                 format!(
-                    "`{target}::parse` requires `Result<{target}, str>` with `Ok({target}), Err(str)` variants"
+                    "`{target}::{name}` requires `Result<{target}, str>` with `Ok({target}), Err(str)` variants"
                 ),
             ));
         }
-        Ok(Some(expression(
-            ty,
-            IrExpr::Primitive {
-                op: PrimitiveOp::Parse(target_type),
-                args: vec![arg],
-            },
-            span,
-        )))
+        Ok(ty)
     }
 
     pub(super) fn primitive_method(

@@ -351,8 +351,9 @@ pub(crate) fn build_artifact(
         if let Some(path) = c_library {
             let parent = path.parent().ok_or("missing C library directory")?;
             command
+                .arg("-Wl,--push-state,--no-as-needed")
                 .arg(path)
-                .args(["-Xlinker", "-rpath", "-Xlinker"])
+                .args(["-Wl,--pop-state", "-Xlinker", "-rpath", "-Xlinker"])
                 .arg(parent);
         }
         command.arg("-o").arg(&artifact);

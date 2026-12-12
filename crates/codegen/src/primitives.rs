@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::sync::OnceLock;
 
-use vita_core::ir::{ExpressionKind, OctetOp, PrimitiveOp};
+use vita_core::ir::{Binary, ExpressionKind, OctetOp, PrimitiveOp};
 
 use super::{Emitter, Expression, FailureKind, Scalar, Span, scalars};
 
@@ -137,6 +137,10 @@ impl Emitter<'_, '_> {
             PrimitiveOp::Octets(op) => self.octet_operation(op, &values, expression.span),
             PrimitiveOp::Format => self.primitive_format(args, &values),
             PrimitiveOp::Parse(scalar) => self.primitive_parse(&values[0], scalar),
+            PrimitiveOp::CheckedArithmetic(operation) => {
+                let scalar = args[0].ty.scalar().unwrap();
+                self.fallible_arithmetic(operation, &values[0], &values[1], scalar)
+            }
             PrimitiveOp::IntegerConvert(target) => {
                 let source = args[0].ty.scalar().unwrap();
                 self.integer_conversion(&values[0], source, target, expression.span)
@@ -598,8 +602,6 @@ impl Emitter<'_, '_> {
 
     fn primitive_parse(&mut self, text: &str, scalar: Scalar) -> String {
         self.use_primitive_runtime();
-        self.globals.primitive_parse = true;
-        self.globals.cell_arrays = true;
         let (low, high) = self.split_primitive(text);
         let slot = self.primitive_slot("i128".into());
         let bits = scalar.bits();
@@ -616,17 +618,60 @@ impl Emitter<'_, '_> {
             self.value(format!("and i128 {parsed}, {}", (1u128 << bits) - 1))
         };
         let failed = self.value(format!("xor i1 {success}, true"));
-        let tag = self.value(format!("zext i1 {failed} to i128"));
-        let error = "invalid input";
-        let error_data = self.globals.text(error);
-        let error_ptr = self.value(format!("ptrtoint ptr {error_data} to i128"));
-        let error_desc = self.value(format!(
-            "or i128 {error_ptr}, {}",
+        let error = self.static_error_descriptor("invalid input");
+        self.scalar_result(&failed, &parsed, &error)
+    }
+
+    fn fallible_arithmetic(
+        &mut self,
+        operation: Binary,
+        left: &str,
+        right: &str,
+        scalar: Scalar,
+    ) -> String {
+        let overflow_error = self.static_error_descriptor(FailureKind::Overflow.message());
+        let bits = scalar.bits();
+        let (result, failed, error) = if matches!(operation, Binary::Divide | Binary::Remainder) {
+            let zero = self.value(format!("icmp eq i{bits} {right}, 0"));
+            let zero_error = self.static_error_descriptor(FailureKind::DivisionByZero.message());
+            let (failed, error) = if scalar.signed() {
+                let overflow = self.signed_division_overflow(left, right, scalar);
+                let failed = self.value(format!("or i1 {zero}, {overflow}"));
+                let error = self.value(format!(
+                    "select i1 {zero}, i128 {zero_error}, i128 {overflow_error}"
+                ));
+                (failed, error)
+            } else {
+                (zero, zero_error)
+            };
+            // The result on the error path is discarded. Keep div/rem defined on both paths.
+            let safe_right = self.value(format!("select i1 {failed}, i{bits} 1, i{bits} {right}"));
+            let result = self.integer_division(operation, left, &safe_right, scalar);
+            (result, failed, error)
+        } else {
+            let (result, failed) =
+                self.integer_arithmetic_with_overflow(operation, left, right, scalar);
+            (result, failed, overflow_error)
+        };
+        let payload = self.widen_cell_data(result, bits);
+        self.scalar_result(&failed, &payload, &error)
+    }
+
+    fn static_error_descriptor(&mut self, error: &str) -> String {
+        let data = self.globals.text(error);
+        let pointer = self.value(format!("ptrtoint ptr {data} to i128"));
+        self.value(format!(
+            "or i128 {pointer}, {}",
             (error.len() as u128) << 64
-        ));
-        let payload = self.value(format!(
-            "select i1 {failed}, i128 {error_desc}, i128 {parsed}"
-        ));
+        ))
+    }
+
+    fn scalar_result(&mut self, failed: &str, ok: &str, error: &str) -> String {
+        self.globals.scalar_result = true;
+        self.globals.cell_arrays = true;
+        self.globals.text_storage = true;
+        let tag = self.value(format!("zext i1 {failed} to i128"));
+        let payload = self.value(format!("select i1 {failed}, i128 {error}, i128 {ok}"));
         let map = self.value(format!(
             "call ptr @__vita_scalar_result(i128 {tag}, i128 {payload}, i1 {failed})"
         ));

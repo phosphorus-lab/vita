@@ -9,13 +9,6 @@ declare i32 @snprintf(ptr, i64, ptr, ...)
 @.vita.primitive.f64 = private constant [6 x i8] c"%.16e\00"
 @.vita.primitive.f128 = private constant [6 x i8] c"%.35e\00"
 
-define internal i64 @__vita_raw_load_byte(i64 %address) {
-  %ptr = inttoptr i64 %address to ptr
-  %byte = load i8, ptr %ptr, align 1
-  %word = zext i8 %byte to i64
-  ret i64 %word
-}
-
 define internal void @__vita_raw_store_byte(i64 %address, i64 %value) {
   %ptr = inttoptr i64 %address to ptr
   %byte = trunc i64 %value to i8

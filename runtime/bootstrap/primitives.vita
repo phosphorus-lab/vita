@@ -213,49 +213,31 @@ fn char_count(address: usize, descriptor: usize) -> usize {
     result
 }
 
-// The nonempty needle and source are valid byte spans.
-fn find_text(source: usize, count: usize, needle: usize, size: usize, from: usize) -> usize {
-    ? size > count - from { return count; }
-    $first = load_byte(needle);
-    $index = from;
-    * index <= count - size {
-        ? load_byte(source + index) == first {
-            $offset: usize = 1;
-            * offset < size && load_byte(source + index + offset) == load_byte(needle + offset) {
-                offset = offset + 1;
-            }
-            ? offset == size { return index; }
-        }
-        index = index + 1;
-    }
-    count
-}
-
 fn contains(address: usize, descriptor: usize, needle: usize, needle_descriptor: usize) -> bool {
     $count = length(descriptor);
     $size = length(needle_descriptor);
-    size == 0 || find_text(address, count, needle, size, 0) != count
+    size == 0 || find_bytes(address, count, needle, size, 0) != count
 }
 
 // Return zero when the input is unchanged. The caller can reuse owned input.
 fn replace(source: usize, count: usize, needle: usize, size: usize, replacement: usize, width: usize) -> i128 {
     ? size == 0 { return 0; }
-    $first = find_text(source, count, needle, size, 0);
+    $first = find_bytes(source, count, needle, size, 0);
     ? first == count { return 0; }
-    ? width == size && find_text(replacement, width, needle, size, 0) == 0 { return 0; }
+    ? width == size && find_bytes(replacement, width, needle, size, 0) == 0 { return 0; }
 
     $cursor = first + size;
     $output_size = count - size;
     $limit: usize = 9223372036854775807;
     ? width > limit - output_size { primitive_allocation_failure(); }
     output_size = output_size + width;
-    $at = find_text(source, count, needle, size, cursor);
+    $at = find_bytes(source, count, needle, size, cursor);
     * at != count {
         output_size = output_size - size;
         ? width > limit - output_size { primitive_allocation_failure(); }
         output_size = output_size + width;
         cursor = at + size;
-        at = find_text(source, count, needle, size, cursor);
+        at = find_bytes(source, count, needle, size, cursor);
     }
 
     $output = new_text(output_size);
@@ -269,7 +251,7 @@ fn replace(source: usize, count: usize, needle: usize, size: usize, replacement:
         primitive_copy_bytes(output + position, replacement, width);
         position = position + width;
         cursor = at + size;
-        at = find_text(source, count, needle, size, cursor);
+        at = find_bytes(source, count, needle, size, cursor);
     }
     primitive_copy_bytes(output + position, source + cursor, count - cursor);
     text_descriptor(output, output_size)

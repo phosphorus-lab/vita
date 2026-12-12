@@ -19,6 +19,22 @@ fn buffer(size: usize, span: Span) -> Result<Vec<u8>, RuntimeError> {
     Ok(output)
 }
 
+fn view(bytes: &[u8], start: i128, length: i128) -> Option<&[u8]> {
+    let start = usize::try_from(start).ok()?;
+    let length = usize::try_from(length).ok()?;
+    bytes.get(start..start.checked_add(length)?)
+}
+
+fn find(source: &[u8], needle: &[u8]) -> Option<usize> {
+    match needle {
+        [] => Some(0),
+        [byte] => source.iter().position(|value| value == byte),
+        _ => source
+            .windows(needle.len())
+            .position(|window| window == needle),
+    }
+}
+
 pub(super) fn evaluate(
     op: OctetOp,
     values: &mut [Value],
@@ -79,6 +95,22 @@ pub(super) fn evaluate(
             out.extend_from_slice(a);
             out.extend_from_slice(b);
             Octets(out.into())
+        }
+        (
+            OctetOp::Find,
+            [
+                Octets(source),
+                Integer(start),
+                Integer(count),
+                Octets(needle),
+                Integer(from),
+                Integer(size),
+            ],
+        ) => {
+            let index = view(source, *start, *count)
+                .zip(view(needle, *from, *size))
+                .and_then(|(source, needle)| find(source, needle));
+            Integer(index.map_or(u64::MAX as i128, |index| index as i128))
         }
         (OctetOp::Read, [Octets(data), Integer(at), Integer(n), Boolean(little)]) => {
             let Some(range) = word_range(*at, *n, data.len()) else {

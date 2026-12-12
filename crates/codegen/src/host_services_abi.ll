@@ -381,3 +381,113 @@ define internal void @__vita_host_release() {
   store ptr null, ptr @__vita_host_retained, align 8
   ret void
 }
+
+
+declare i32 @fsync(i32)
+declare i64 @lseek(i32, i64, i32)
+declare ptr @opendir(ptr)
+declare ptr @readdir(ptr)
+declare i32 @closedir(ptr)
+declare i32 @pthread_mutex_lock(ptr)
+declare i32 @pthread_mutex_unlock(ptr)
+
+define internal i32 @__vita_raw_sync_file(i32 %fd) {
+  %status = call i32 @fsync(i32 %fd)
+  ret i32 %status
+}
+
+define internal i64 @__vita_raw_seek_file(i32 %fd, i64 %offset) {
+  %position = call i64 @lseek(i32 %fd, i64 %offset, i32 0)
+  ret i64 %position
+}
+
+define internal i64 @__vita_raw_open_directory(i64 %address) {
+  %path = inttoptr i64 %address to ptr
+  %directory = call ptr @opendir(ptr %path)
+  %result = ptrtoint ptr %directory to i64
+  ret i64 %result
+}
+
+define internal i64 @__vita_raw_next_directory_name(i64 %address) {
+  %directory = inttoptr i64 %address to ptr
+  %errno = call ptr @__errno_location()
+  store i32 0, ptr %errno, align 4
+  %entry = call ptr @readdir(ptr %directory)
+  %eof = icmp eq ptr %entry, null
+  ; d_name follows d_ino, d_off, d_reclen and d_type on x86-64 GNU/Linux.
+  %name = getelementptr i8, ptr %entry, i64 19
+  %pointer = select i1 %eof, ptr null, ptr %name
+  %result = ptrtoint ptr %pointer to i64
+  ret i64 %result
+}
+
+define internal i32 @__vita_raw_close_directory(i64 %address) {
+  %directory = inttoptr i64 %address to ptr
+  %result = call i32 @closedir(ptr %directory)
+  ret i32 %result
+}
+
+; x86-64 glibc PTHREAD_MUTEX_INITIALIZER and file registry.
+@__vita_file_mutex = internal global [5 x i64] zeroinitializer, align 8
+@__vita_file_head = internal global ptr null
+@__vita_file_token = internal global i64 0
+
+define internal void @__vita_file_lock() {
+  call i32 @pthread_mutex_lock(ptr @__vita_file_mutex)
+  ret void
+}
+
+define internal void @__vita_file_unlock() {
+  call i32 @pthread_mutex_unlock(ptr @__vita_file_mutex)
+  ret void
+}
+
+define hidden ptr @__vita_file_swap(ptr %current) {
+  %previous = load ptr, ptr @__vita_file_head, align 8
+  store ptr %current, ptr @__vita_file_head, align 8
+  ret ptr %previous
+}
+
+define hidden void @__vita_file_cleanup(ptr %head) {
+  %address = ptrtoint ptr %head to i64
+  call void @__vita_rt_host_services_file_cleanup(i64 %address)
+  ret void
+}
+
+define internal i64 @__vita_raw_file_registry() {
+  ret i64 ptrtoint (ptr @__vita_file_head to i64)
+}
+
+define internal i64 @__vita_raw_file_load(i64 %address) {
+  %pointer = inttoptr i64 %address to ptr
+  %value = load i64, ptr %pointer, align 8
+  ret i64 %value
+}
+
+define internal void @__vita_raw_file_store(i64 %address, i64 %value) {
+  %pointer = inttoptr i64 %address to ptr
+  store i64 %value, ptr %pointer, align 8
+  ret void
+}
+
+define internal i32 @__vita_raw_file_descriptor(i64 %value) {
+  %descriptor = trunc i64 %value to i32
+  ret i32 %descriptor
+}
+
+define internal i64 @__vita_raw_file_unsigned(i32 %descriptor) {
+  %value = zext i32 %descriptor to i64
+  ret i64 %value
+}
+
+define internal i64 @__vita_raw_file_next_handle() {
+  %last = load i64, ptr @__vita_file_token, align 8
+  %exhausted = icmp eq i64 %last, 9223372036854775807
+  br i1 %exhausted, label %overflow, label %increment
+increment:
+  %next = add i64 %last, 1
+  store i64 %next, ptr @__vita_file_token, align 8
+  ret i64 %next
+overflow:
+  ret i64 0
+}

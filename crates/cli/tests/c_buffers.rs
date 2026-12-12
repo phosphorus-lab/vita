@@ -338,10 +338,19 @@ fn c_text_copies_length_delimited_utf8_before_the_next_call() {
         scratch.vitac(&["run", "missing.vita", "--c-lib", "libtext.so"]),
         "vita_text_missing",
     );
-    assert_failure(
-        scratch.vitac(&["build", "missing.vita", "--c-lib", "libtext.so"]),
-        "vita_text_missing",
-    );
+    for options in [
+        vec!["-O0"],
+        vec!["-O2", "--c-lib", "libtext.so"],
+        vec!["-O2", "--incremental", "cache", "--c-lib", "libtext.so"],
+    ] {
+        let mut args = vec!["build", "missing.vita", "-o", "missing"];
+        args.extend(options);
+        assert_success(scratch.vitac(&args));
+        assert_failure(
+            Command::new(scratch.0.join("missing")).output().unwrap(),
+            "vita_text_missing",
+        );
+    }
 }
 
 #[test]
@@ -428,7 +437,7 @@ fn hosted_stdlib_runtime_links_alongside_external_c_callbacks() {
     assert_success(scratch.vitac(&["emit-llvm", "program.vita", "-o", "program.ll"]));
     native("opt", &["-passes=verify", "-disable-output", "program.ll"]);
     let ir = std::fs::read_to_string(scratch.0.join("program.ll")).unwrap();
-    assert!(ir.contains("declare ptr @vita_text_std_arg("));
+    assert!(ir.contains("declare extern_weak ptr @vita_text_std_arg("));
     assert!(ir.contains("ptr @__vita_std_arg("));
     native("clang", &["program.ll", "companion.c", "-o", "program"]);
     assert_eq!(native("./program", &["é"]), expected);
@@ -439,7 +448,7 @@ fn hosted_stdlib_runtime_links_alongside_external_c_callbacks() {
     );
     let ir = assert_success(scratch.vitac(&["emit-llvm", "external.vita"]));
     let ir = String::from_utf8(ir).unwrap();
-    assert!(ir.contains("declare ptr @vita_text_std_arg("));
+    assert!(ir.contains("declare extern_weak ptr @vita_text_std_arg("));
     assert!(!ir.contains("@__vita_std_"));
 }
 
@@ -454,4 +463,37 @@ fn filesystem_source_cannot_import_the_bundled_host_interface() {
         scratch.vitac(&["check", "stdlib::process"]),
         "stdlib/host.vita",
     );
+}
+
+#[test]
+fn unreachable_optional_text_callback_does_not_require_a_native_library() {
+    let scratch = Scratch::new();
+    scratch.write(
+        "optional.vita",
+        r#"
+        #stdlib::{c, process};
+        ? process::argc() > 1 {
+            print(c::text("missing", "a"));
+        } ! {
+            print("pure");
+        }
+        "#,
+    );
+    assert_eq!(
+        assert_success(scratch.vitac(&["run", "--fuel", "1000", "optional.vita"])),
+        b"pure\n"
+    );
+    for level in ["-O0", "-O2"] {
+        assert_success(scratch.vitac(&["build", level, "optional.vita", "-o", "optional"]));
+        let run = |extra: &[&str]| {
+            Command::new(scratch.0.join("optional"))
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        assert_eq!(assert_success(run(&[])), b"pure\n");
+        let failure = run(&["c"]);
+        assert_eq!(failure.status.code(), Some(2));
+        assert_failure(failure, "vita_text_missing");
+    }
 }

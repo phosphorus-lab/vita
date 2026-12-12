@@ -491,7 +491,7 @@ fn emit_module(
                 "unknown hosted text operation {symbol}"
             );
         } else {
-            writeln!(output, "declare ptr @{symbol}(ptr, i64, ptr)").unwrap();
+            writeln!(output, "declare extern_weak ptr @{symbol}(ptr, i64, ptr)").unwrap();
         }
     }
     buffer::emit_runtime(&mut output, &globals.buffer_layouts);
@@ -510,7 +510,7 @@ fn emit_module(
     if globals.print_i128 || globals.text_scalar || globals.print_char || globals.print_f128 {
         output.push_str(scalars::stdout_runtime(freestanding));
     }
-    if globals.read_input || globals.primitive_parse {
+    if globals.read_input || globals.scalar_result {
         output.push_str(include_str!("scalar_result.ll"));
     }
     if globals.octet_runtime || globals.read_input || !globals.c_text_symbols.is_empty() {
@@ -828,7 +828,7 @@ struct Globals {
     primitive_runtime: bool,
     unicode_case: bool,
     octet_runtime: bool,
-    primitive_parse: bool,
+    scalar_result: bool,
     primitive_sqrt: [bool; 3],
     print_i128: bool,
     print_float: bool,
@@ -3219,20 +3219,51 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             let nonzero = self.value(format!("icmp ne i{bits} {right}, 0"));
             self.guard(&nonzero, FailureKind::DivisionByZero, span);
             if scalar.signed() {
-                let minimum = self.value(format!("icmp eq i{bits} {left}, {}", scalar.bounds().0));
-                let minus_one = self.value(format!("icmp eq i{bits} {right}, -1"));
-                let overflow = self.value(format!("and i1 {minimum}, {minus_one}"));
+                let overflow = self.signed_division_overflow(left, right, scalar);
                 let valid = self.value(format!("xor i1 {overflow}, true"));
                 self.guard(&valid, FailureKind::Overflow, span);
             }
-            let prefix = if scalar.signed() { "s" } else { "u" };
-            let operation = if operation == Binary::Divide {
-                "div"
-            } else {
-                "rem"
-            };
-            return self.value(format!("{prefix}{operation} i{bits} {left}, {right}"));
+            return self.integer_division(operation, left, right, scalar);
         }
+        let (result, overflow) =
+            self.integer_arithmetic_with_overflow(operation, left, right, scalar);
+        let valid = self.value(format!("xor i1 {overflow}, true"));
+        self.guard(&valid, FailureKind::Overflow, span);
+        result
+    }
+
+    fn signed_division_overflow(&mut self, left: &str, right: &str, scalar: Scalar) -> String {
+        let bits = scalar.bits();
+        let minimum = self.value(format!("icmp eq i{bits} {left}, {}", scalar.bounds().0));
+        let minus_one = self.value(format!("icmp eq i{bits} {right}, -1"));
+        self.value(format!("and i1 {minimum}, {minus_one}"))
+    }
+
+    fn integer_division(
+        &mut self,
+        operation: Binary,
+        left: &str,
+        right: &str,
+        scalar: Scalar,
+    ) -> String {
+        let bits = scalar.bits();
+        let prefix = if scalar.signed() { "s" } else { "u" };
+        let operation = if operation == Binary::Divide {
+            "div"
+        } else {
+            "rem"
+        };
+        self.value(format!("{prefix}{operation} i{bits} {left}, {right}"))
+    }
+
+    fn integer_arithmetic_with_overflow(
+        &mut self,
+        operation: Binary,
+        left: &str,
+        right: &str,
+        scalar: Scalar,
+    ) -> (String, String) {
+        let bits = scalar.bits();
         let operation = match operation {
             Binary::Add => "add",
             Binary::Subtract => "sub",
@@ -3244,9 +3275,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let pair = self.value(format!("call {pair_type} @llvm.{prefix}{operation}.with.overflow.i{bits}(i{bits} {left}, i{bits} {right})"));
         let result = self.value(format!("extractvalue {pair_type} {pair}, 0"));
         let overflow = self.value(format!("extractvalue {pair_type} {pair}, 1"));
-        let valid = self.value(format!("xor i1 {overflow}, true"));
-        self.guard(&valid, FailureKind::Overflow, span);
-        result
+        (result, overflow)
     }
 
     fn call_arguments<'a>(
@@ -3401,6 +3430,26 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             .any(|seen| seen == symbol)
         {
             self.globals.c_text_symbols.push(symbol.into());
+        }
+        if !host::provides(symbol) {
+            let present = self.value(format!("icmp ne ptr @{symbol}, null"));
+            let found = self.fresh_label();
+            let missing = self.fresh_label();
+            self.conditional(&present, &found, &missing);
+            self.label(&missing);
+            let location = span.location(self.program.source_file(span));
+            let message = format!(
+                "vita: C text at {location}: {symbol} is unavailable (pass --c-lib <path> with that callback)\n"
+            );
+            let text = self.globals.text(&message);
+            self.line("call i32 @fflush(ptr null)");
+            self.line(format!(
+                "call i64 @write(i32 2, ptr {text}, i64 {})",
+                message.len()
+            ));
+            self.line("call void @exit(i32 2)");
+            self.line("unreachable");
+            self.label(&found);
         }
         let (address, length) = self.split_primitive(input);
         let data = self.value(format!("inttoptr i64 {address} to ptr"));

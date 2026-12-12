@@ -356,3 +356,35 @@ fn multiple_enum_payloads_support_generic_and_recursive_variants() {
         assert_eq!(out.stdout, b"7\nseven\nseven\n5\n");
     }
 }
+
+#[test]
+fn hosted_cli_parses_options_on_either_side_of_source() {
+    let work = redesign_support::Scratch::new();
+    fs::write(work.0.join("e.vita"), "fn main() -> i32 { 42 }").unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(VITAC)
+            .current_dir(&work.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        ["run", "--stack-mib", "32", "e.vita", "--fuel", "100"],
+        ["run", "e.vita", "--stack-mib", "32", "--fuel", "100"],
+        ["run", "--fuel", "100", "--stack-mib", "32", "e.vita"],
+    ] {
+        let out = invoke(&args);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"42\n");
+    }
+    fs::write(work.0.join("lib.vita"), "@fn answer() -> i32 { 42 }").unwrap();
+    let out = invoke(&["check", "--lib", "lib.vita"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = invoke(&["check", "--fuel", "100", "e.vita"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("unsupported option `--fuel`")
+    );
+}

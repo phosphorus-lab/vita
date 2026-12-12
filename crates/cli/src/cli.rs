@@ -31,6 +31,7 @@ The default output is an executable named after the source in the current direct
 
 Additional commands:
   vitac run <file> [--fuel <steps>] [--stack-mib <size>] [--c-lib <path>] [-- <args>...]
+                  Options may also precede the source file.
                                      Interpret a program, optionally loading a trusted C library.
   vitac check <file> [--lib]         Type-check a program or library.
   vitac lex '<source>'               Print tokens.
@@ -77,13 +78,12 @@ fn main() -> ExitCode {
             eprintln!("{HELP}");
             ExitCode::from(2)
         }
-        _ => match build_args(&args) {
-            Ok(args) => execute(&args),
-            Err(message) => {
-                eprintln!("vitac: {message}");
-                ExitCode::from(2)
-            }
-        },
+        _ => {
+            let command = std::iter::once("build".to_owned())
+                .chain(args)
+                .collect::<Vec<_>>();
+            execute(&command)
+        }
     }
 }
 
@@ -108,37 +108,4 @@ fn execute(args: &[String]) -> ExitCode {
             ExitCode::from(code)
         }
     }
-}
-
-// Accept compiler flags on either side of the source. The shared build driver
-// validates option values and handles output paths for both invocation forms.
-fn build_args(args: &[String]) -> Result<Vec<String>, String> {
-    let mut source = None;
-    let mut flags = Vec::new();
-    let mut args = args.iter();
-    let mut positional = false;
-    while let Some(arg) = args.next() {
-        if !positional && arg == "--" {
-            positional = true;
-        } else if !positional
-            && matches!(
-                arg.as_str(),
-                "-o" | "--c-lib" | "--incremental" | "--native-source" | "--pgo-use"
-            )
-        {
-            flags.push(arg.clone());
-            flags.push(
-                args.next()
-                    .ok_or_else(|| format!("missing path after {arg}"))?
-                    .clone(),
-            );
-        } else if !positional && arg.starts_with('-') {
-            flags.push(arg.clone());
-        } else if source.replace(arg.clone()).is_some() {
-            return Err("expected a single source file".into());
-        }
-    }
-    let mut command = vec!["build".to_string(), source.ok_or("expected a source file")?];
-    command.extend(flags);
-    Ok(command)
 }

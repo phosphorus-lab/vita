@@ -13,7 +13,7 @@ fn fill_entropy(address: usize, length: usize) -> bool {
     true
 }
 
-fn write_file(descriptor: i32, address: usize, length: usize) -> i32 {
+fn write_all(descriptor: i32, address: usize, length: usize) -> i32 {
     $done: usize = 0;
     $failure: i32 = 0;
     * done < length && failure == 0 {
@@ -29,6 +29,11 @@ fn write_file(descriptor: i32, address: usize, length: usize) -> i32 {
             }
         }
     }
+    failure
+}
+
+fn write_file(descriptor: i32, address: usize, length: usize) -> i32 {
+    $failure = write_all(descriptor, address, length);
     ? close_file(descriptor) < 0 && failure == 0 { return last_error(); }
     failure
 }
@@ -528,7 +533,7 @@ fn env_unset(input: usize, length: usize, out: usize) -> usize {
     flag(ok, out)
 }
 
-fn random_hex(address: usize, length: usize, out: usize) -> usize {
+fn tagged_hex(address: usize, length: usize, out: usize) -> usize {
     $digits = cstr("0123456789abcdef");
     $size = length * 2 + 1;
     $buffer = host_allocate(size);
@@ -552,7 +557,7 @@ fn random_secure(input: usize, length: usize, out: usize) -> usize {
     $buffer = host_allocate(count);
     $result: usize = 0;
     ? fill_entropy(buffer, count) {
-        result = random_hex(buffer, count, out);
+        result = tagged_hex(buffer, count, out);
     } ! { result = flag(false, out); }
     deallocate(buffer);
     result
@@ -567,4 +572,299 @@ fn process_error(input: usize, length: usize, out: usize) -> usize {
 fn process_exit(input: usize, length: usize, out: usize) -> usize {
     exit_os(parse_int(input, length));
     blank(out)
+}
+
+
+// File replies start with 1 for success or 0 for an error. Binary payloads
+// travel as hex so the text bridge never receives invalid UTF-8.
+fn io_error(error: i32, out: usize) -> usize {
+    ? error == 84 {
+        $message = cstr("0file data or directory name is not valid UTF-8");
+        return reply(message, cstr_length(message), out);
+    }
+    $prefix = cstr("0file I/O failed (errno ");
+    $start = cstr_length(prefix);
+    $body = host_allocate(64);
+    copy_bytes(body, prefix, start);
+    $digits = format_errno(body + start, error);
+    write_byte(body + start + digits, 41);
+    keep(body, start + digits + 1, out)
+}
+
+fn io_status(error: i32, out: usize) -> usize {
+    ? error == 0 { return flag(true, out); }
+    io_error(error, out)
+}
+
+fn io_number(value: i64, out: usize) -> usize {
+    $body = host_allocate(32);
+    write_byte(body, 49);
+    $length = format_int(body + 1, value);
+    keep(body, 1 + length, out)
+}
+
+fn io_path(input: usize, length: usize) -> usize {
+    ? length == 0 { return 0; }
+    $index: usize = 0;
+    * index < length {
+        ? read_byte(input + index) == 0 { return 0; }
+        index = index + 1;
+    }
+    copied_cstr(input, length)
+}
+
+fn open_regular(path: usize, flags: i32) -> i32 {
+    $fd = open_file(path, flags, 438);
+    ? fd < 0 { return 0 - last_error(); }
+    $mode = fstat_mode(fd);
+    ? mode >= 0 && mode / 4096 % 16 == 8 { return fd; }
+    close_file(fd);
+    ? mode < 0 { return mode; }
+    -22
+}
+
+fn fd_sync(descriptor: i32) -> i32 {
+    * sync_file(descriptor) < 0 {
+        $error = last_error();
+        ? error != 4 { return error; }
+    }
+    0
+}
+
+fn sync_path(input: usize, length: usize, out: usize, directory: bool) -> usize {
+    $path = io_path(input, length);
+    ? path == 0 { return io_error(22, out); }
+    $fd: i32 = -1;
+    ? directory {
+        // O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        fd = open_file(path, 589824, 0);
+        ? fd < 0 { fd = 0 - last_error(); }
+    } ! {
+        // O_RDONLY | O_NONBLOCK | O_CLOEXEC
+        fd = open_regular(path, 526336);
+        // A write-only file can still be synced with a writable descriptor.
+        ? fd == -13 { fd = open_regular(path, 526337); }
+    }
+    deallocate(path);
+    ? fd < 0 { return io_error(0 - fd, out); }
+    $error = fd_sync(fd);
+    ? close_file(fd) < 0 && error == 0 { return io_error(last_error(), out); }
+    io_status(error, out)
+}
+
+fn file_sync(input: usize, length: usize, out: usize) -> usize {
+    sync_path(input, length, out, false)
+}
+
+fn file_sync_dir(input: usize, length: usize, out: usize) -> usize {
+    sync_path(input, length, out, true)
+}
+
+fn file_append(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $path = io_path(input, offset);
+    ? path == 0 { return io_error(22, out); }
+    // O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC
+    $fd = open_regular(path, 527425);
+    deallocate(path);
+    ? fd < 0 { return io_error(0 - fd, out); }
+    io_status(write_file(fd, input + offset + 1, length - offset - 1), out)
+}
+
+fn read_result(fd: i32, limit: usize, text: bool, close: bool, out: usize) -> usize {
+    $capacity: usize = 4096;
+    ? limit < capacity { capacity = limit; }
+    $address = host_allocate(capacity + 1);
+    $total: usize = 0;
+    $failure: i32 = 0;
+    * total < limit && failure == 0 {
+        ? total == capacity {
+            ? capacity >= 4611686018427387903 { failure = 27; break; }
+            $next = capacity * 2;
+            ? next > limit { next = limit; }
+            $grown = reallocate(address, next + 1);
+            ? grown == 0 { failure = 12; break; }
+            capacity = next;
+            address = grown;
+        }
+        $count = read_bytes(fd, address + 1 + total, capacity - total);
+        ? count == 0 { break; }
+        ? count < 0 {
+            $error = last_error();
+            ? error != 4 { failure = error; }
+        } ! {
+            total = total + as_word(count);
+        }
+    }
+    ? close {
+        ? close_file(fd) < 0 && failure == 0 { failure = last_error(); }
+    }
+    ? failure == 0 && text && !valid_utf8(address + 1, total) { failure = 84; }
+    ? failure != 0 {
+        deallocate(address);
+        return io_error(failure, out);
+    }
+    ? text {
+        write_byte(address, 49);
+        return keep(address, total + 1, out);
+    }
+    $response = tagged_hex(address + 1, total, out);
+    deallocate(address);
+    response
+}
+
+fn read_path(input: usize, length: usize, out: usize, text: bool) -> usize {
+    $path = io_path(input, length);
+    ? path == 0 { return io_error(22, out); }
+    $fd = open_regular(path, 526336);
+    deallocate(path);
+    ? fd < 0 { return io_error(0 - fd, out); }
+    read_result(fd, 9223372036854775807, text, true, out)
+}
+
+fn file_try_read(input: usize, length: usize, out: usize) -> usize {
+    read_path(input, length, out, true)
+}
+
+fn file_read_bytes(input: usize, length: usize, out: usize) -> usize {
+    read_path(input, length, out, false)
+}
+
+fn file_list_dir(input: usize, length: usize, out: usize) -> usize {
+    $path = io_path(input, length);
+    ? path == 0 { return io_error(22, out); }
+    $dir = open_directory(path);
+    $error = last_error();
+    deallocate(path);
+    ? dir == 0 { return io_error(error, out); }
+
+    $capacity: usize = 256;
+    $result = host_allocate(capacity);
+    write_byte(result, 49);
+    $size: usize = 1;
+    $failure: i32 = 0;
+    * true {
+        $entry = next_directory_name(dir);
+        ? entry == 0 { failure = last_error(); break; }
+        $width = cstr_length(entry);
+        $first = read_byte(entry);
+        ? first == 46 && (width == 1 || (width == 2 && read_byte(entry + 1) == 46)) {
+            continue;
+        }
+        ? !valid_utf8(entry, width) { failure = 84; break; }
+        $required = size + width + 1;
+        ? required > capacity {
+            ? capacity >= 4611686018427387903 { failure = 27; break; }
+            $next = capacity * 2;
+            ? next < required { next = required; }
+            $grown = reallocate(result, next);
+            ? grown == 0 { failure = 12; break; }
+            result = grown;
+            capacity = next;
+        }
+        ? size > 1 {
+            write_byte(result + size, 0);
+            size = size + 1;
+        }
+        copy_bytes(result + size, entry, width);
+        size = size + width;
+    }
+    ? close_directory(dir) < 0 && failure == 0 { failure = last_error(); }
+    ? failure != 0 { deallocate(result); return io_error(failure, out); }
+    keep(result, size, out)
+}
+
+// Registry nodes contain next, token and descriptor, each in one machine word.
+// Callers hold the registry lock through each operation on a descriptor.
+fn file_link(handle: usize) -> usize {
+    $link = file_registry();
+    $entry = file_load(link);
+    * entry != 0 && file_load(entry + 8) != handle {
+        link = entry;
+        entry = file_load(link);
+    }
+    link
+}
+
+fn file_fd(entry: usize) -> i32 { file_descriptor(file_load(entry + 16)) }
+
+fn file_cleanup(head: usize) {
+    $entry = head;
+    * entry != 0 {
+        $next = file_load(entry);
+        close_file(file_fd(entry));
+        deallocate(entry);
+        entry = next;
+    }
+}
+
+fn file_open(input: usize, length: usize, out: usize) -> usize {
+    ? length < 3 || read_byte(input + 1) != 0 { return io_error(22, out); }
+    $mode = read_byte(input);
+    $flags: i32 = 526336;
+    ? mode == 119 { flags = 526913; } // write: O_WRONLY | O_CREAT | O_TRUNC
+    ? mode == 97 { flags = 527425; }  // append: O_WRONLY | O_CREAT | O_APPEND
+    ? mode == 99 { flags = 526529; }  // create: O_WRONLY | O_CREAT | O_EXCL
+    ? mode != 114 && mode != 119 && mode != 97 && mode != 99 { return io_error(22, out); }
+    $path = io_path(input + 2, length - 2);
+    ? path == 0 { return io_error(22, out); }
+    $fd = open_regular(path, flags);
+    deallocate(path);
+    ? fd < 0 { return io_error(0 - fd, out); }
+
+    $entry = try_allocate(24);
+    ? entry == 0 { close_file(fd); return io_error(12, out); }
+    $handle = file_next_handle();
+    ? handle == 0 { close_file(fd); deallocate(entry); return io_error(75, out); }
+    $registry = file_registry();
+    file_store(entry, file_load(registry));
+    file_store(entry + 8, handle);
+    file_store(entry + 16, file_unsigned(fd));
+    file_store(registry, entry);
+    io_number(signed_word(handle), out)
+}
+
+fn file_handle_read(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $entry = file_load(file_link(as_word(parse_int(input, offset))));
+    ? entry == 0 { return io_error(9, out); }
+    $count = parse_int(input + offset + 1, length - offset - 1);
+    $limit: usize = 9223372036854775807;
+    ? count >= 0 { limit = as_word(count); }
+    read_result(file_fd(entry), limit, false, false, out)
+}
+
+fn file_handle_write(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $entry = file_load(file_link(as_word(parse_int(input, offset))));
+    ? entry == 0 { return io_error(9, out); }
+    io_status(write_all(file_fd(entry), input + offset + 1, length - offset - 1), out)
+}
+
+fn file_handle_seek(input: usize, length: usize, out: usize) -> usize {
+    $offset = separator(input, length);
+    $entry = file_load(file_link(as_word(parse_int(input, offset))));
+    ? entry == 0 { return io_error(9, out); }
+    $requested = parse_int(input + offset + 1, length - offset - 1);
+    $position = seek_file(file_fd(entry), requested);
+    ? position < 0 { return io_error(last_error(), out); }
+    io_number(position, out)
+}
+
+fn file_handle_sync(input: usize, length: usize, out: usize) -> usize {
+    $entry = file_load(file_link(as_word(parse_int(input, length))));
+    ? entry == 0 { return io_error(9, out); }
+    io_status(fd_sync(file_fd(entry)), out)
+}
+
+fn file_handle_close(input: usize, length: usize, out: usize) -> usize {
+    $link = file_link(as_word(parse_int(input, length)));
+    $entry = file_load(link);
+    ? entry == 0 { return io_error(9, out); }
+    file_store(link, file_load(entry));
+    $status = close_file(file_fd(entry));
+    $error = last_error();
+    deallocate(entry);
+    ? status < 0 { return io_error(error, out); }
+    flag(true, out)
 }

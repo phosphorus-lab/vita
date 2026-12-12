@@ -50,6 +50,14 @@ pub(super) fn evaluate(
         (Parse(scalar), [Value::Text(text)]) => {
             result_value(parse(scalar, text).ok_or("invalid input"))
         }
+        (CheckedArithmetic(operation), [Value::Integer(left), Value::Integer(right)]) => {
+            let scalar = args[0].ty.scalar().expect("checked integer operand");
+            match super::arithmetic(operation, *left, *right, scalar, span) {
+                Ok(value) => result_value(Ok(Value::Integer(value))),
+                Err(RuntimeError::Failure { kind, .. }) => result_value(Err(kind.message())),
+                Err(error) => return Err(error),
+            }
+        }
         (Abs, [Value::Integer(value)]) => {
             let scalar = args[0].ty.scalar().expect("checked abs operand");
             Value::Integer(checked(value.checked_abs(), scalar, span)?)

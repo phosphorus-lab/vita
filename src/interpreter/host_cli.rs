@@ -8,6 +8,8 @@ pub(crate) struct Host {
     sync: platform::SyncRegistry,
     #[cfg(vita_host_stdlib)]
     sockets: std::sync::Mutex<platform::SocketRegistry>,
+    #[cfg(vita_host_stdlib)]
+    files: std::sync::Mutex<platform::FileRegistry>,
 }
 
 impl Host {
@@ -25,6 +27,7 @@ impl Host {
                 args,
                 sync: platform::SyncRegistry::new(),
                 sockets: std::sync::Mutex::default(),
+                files: std::sync::Mutex::default(),
             })
         }
         #[cfg(not(vita_host_stdlib))]
@@ -93,7 +96,7 @@ impl Host {
     pub(super) fn text(&self, symbol: &str, input: &str) -> Result<Option<Rc<str>>, String> {
         #[cfg(vita_host_stdlib)]
         {
-            platform::text(symbol, input, &self.args, &self.sockets)
+            platform::text(symbol, input, &self.args, &self.sockets, &self.files)
         }
         #[cfg(not(vita_host_stdlib))]
         {
@@ -163,6 +166,8 @@ mod platform {
         );
         fn __vita_net_swap(registry: *mut c_void) -> *mut c_void;
         fn __vita_net_cleanup(registry: *mut c_void);
+        fn __vita_file_swap(registry: *mut c_void) -> *mut c_void;
+        fn __vita_file_cleanup(registry: *mut c_void);
     }
 
     macro_rules! bindings {
@@ -207,6 +212,18 @@ mod platform {
         __vita_std_remove_file,
         __vita_std_replace,
         __vita_std_try_replace,
+        __vita_std_file_try_read,
+        __vita_std_file_read_bytes,
+        __vita_std_file_sync,
+        __vita_std_file_sync_dir,
+        __vita_std_file_append,
+        __vita_std_file_list_dir,
+        __vita_std_file_open,
+        __vita_std_file_handle_read,
+        __vita_std_file_handle_write,
+        __vita_std_file_handle_seek,
+        __vita_std_file_handle_sync,
+        __vita_std_file_handle_close,
         __vita_std_temp_dir,
         __vita_std_which,
         __vita_std_env_lookup,
@@ -295,7 +312,21 @@ mod platform {
         }
     }
 
-    // Serialize access to process state and the installed socket registry.
+    #[derive(Default)]
+    pub(super) struct FileRegistry(*mut c_void);
+
+    // SAFETY: Descriptor ownership is independent of the calling thread.
+    // The host binding lock covers each call that installs this registry.
+    unsafe impl Send for FileRegistry {}
+
+    impl Drop for FileRegistry {
+        fn drop(&mut self) {
+            // SAFETY: No callback can access the registry once its owner drops.
+            unsafe { __vita_file_cleanup(self.0) };
+        }
+    }
+
+    // Serialize access to process state and installed resource registries.
     // Worker synchronization uses its own registry.
     static LOCK: Mutex<()> = Mutex::new(());
 
@@ -304,6 +335,7 @@ mod platform {
         input: &str,
         args: &[CString],
         sockets: &Mutex<SocketRegistry>,
+        files: &Mutex<FileRegistry>,
     ) -> Result<Option<Rc<str>>, String> {
         let Some(call) = binding(symbol) else {
             return Ok(None);
@@ -326,6 +358,12 @@ mod platform {
         } else {
             None
         };
+        let mut file_registry =
+            if symbol == "__vita_std_file_open" || symbol.starts_with("__vita_std_file_handle_") {
+                Some(files.lock().map_err(|_| "file registry lock poisoned")?)
+            } else {
+                None
+            };
         let mut length = 0;
         // SAFETY: The lock covers the runtime globals, the input and argv live for
         // the call, and we copy the runtime reply before releasing its storage.
@@ -335,7 +373,13 @@ mod platform {
                 __vita_host_argv = argv.as_ptr();
             }
             let previous_registry = registry.as_mut().map(|owner| __vita_net_swap(owner.0));
+            let previous_files = file_registry
+                .as_mut()
+                .map(|owner| __vita_file_swap(owner.0));
             let pointer = call(input.as_ptr().cast(), input.len(), &mut length);
+            if let Some((owner, previous)) = file_registry.as_mut().zip(previous_files) {
+                owner.0 = __vita_file_swap(previous);
+            }
             if let Some((owner, previous)) = registry.as_mut().zip(previous_registry) {
                 owner.0 = __vita_net_swap(previous);
             }

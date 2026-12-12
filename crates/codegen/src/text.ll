@@ -73,3 +73,15 @@ define internal void @__vita_text_release(i128 %text) {
   call void @__vita_rt_text_release(i128 %text)
   ret void
 }
+
+define internal i64 @__vita_raw_load_byte(i64 %address) {
+  %ptr = inttoptr i64 %address to ptr
+  %byte = load i8, ptr %ptr, align 1
+  %word = zext i8 %byte to i64
+  ret i64 %word
+}
+
+define internal i64 @__vita_raw_find_bytes(i64 %source, i64 %count, i64 %needle, i64 %size, i64 %from) {
+  %index = call i64 @__vita_rt_text_find_bytes(i64 %source, i64 %count, i64 %needle, i64 %size, i64 %from)
+  ret i64 %index
+}

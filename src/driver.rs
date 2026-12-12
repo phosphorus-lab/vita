@@ -43,17 +43,17 @@ impl Optimization<'_> {
 /// Execute a file-oriented compiler command. The hosted standard library can
 /// exit the current process on behalf of a guest during `run`.
 pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
-    if arguments.len() < 2 {
+    let Some((command, arguments)) = arguments.split_first() else {
         return Err(problem("expected a command and source path; see --help"));
-    }
-    let command = arguments[0].as_str();
+    };
+    let command = command.as_str();
     if !matches!(
         command,
         "check" | "ir" | "run" | "proofs" | "emit-llvm" | "build"
     ) {
         return Err(problem("unknown command; see --help"));
     }
-    let source_path = &arguments[1];
+    let mut source_path = None;
     let mut imports = None;
     let mut output = None;
     let mut library = false;
@@ -73,7 +73,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     let mut color = None;
     let mut native_source = None;
     let mut guest_args = &[][..];
-    let mut index = 2;
+    let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
             "--manifest-imports" if imports.is_none() => imports = Some(Default::default()),
@@ -87,6 +87,15 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             }
             "--" if command == "run" => {
                 guest_args = &arguments[index + 1..];
+                break;
+            }
+            "--" => {
+                let [path] = &arguments[index + 1..] else {
+                    return Err(problem("expected one source path after --"));
+                };
+                if source_path.replace(path.as_str()).is_some() {
+                    return Err(problem("expected a single source file"));
+                }
                 break;
             }
             "-o" if matches!(command, "emit-llvm" | "build") && output.is_none() => {
@@ -172,7 +181,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                         option.strip_prefix("--pgo-use=").unwrap_or_default()
                     };
                     if path.is_empty() {
-                        return Err(problem("missing profile data path after --pgo-use"));
+                        return Err(problem(
+                            "missing path after --pgo-use (expected profile data)",
+                        ));
                     }
                     Pgo::Use(Path::new(path))
                 };
@@ -221,6 +232,11 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                         .ok_or_else(|| problem(format!("missing path after {option}")))?,
                 ));
             }
+            path if !path.starts_with('-') => {
+                if source_path.replace(path).is_some() {
+                    return Err(problem("expected a single source file"));
+                }
+            }
             _ => {
                 return Err(problem(format!(
                     "unsupported option `{}`",
@@ -230,6 +246,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         }
         index += 1;
     }
+    let source_path = source_path.ok_or_else(|| problem("expected a source file"))?;
     if optimization.needs_planets() && stage.is_some() {
         return Err(problem("--lto and PGO require an executable build"));
     }
@@ -492,8 +509,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             if let Some(path) = &c_library {
                 clang
                     .args(["-x", "none"])
+                    .args(["-Wl,--push-state,--no-as-needed"])
                     .arg(path)
-                    .args(["-Xlinker", "-rpath", "-Xlinker"])
+                    .args(["-Wl,--pop-state", "-Xlinker", "-rpath", "-Xlinker"])
                     .arg(path.parent().expect("canonical library path has a parent"));
             }
             let mut child = clang

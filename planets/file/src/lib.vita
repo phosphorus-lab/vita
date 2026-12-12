@@ -1,4 +1,6 @@
+#stdlib::bytes;
 #stdlib::host;
+#stdlib::string;
 #stdlib::process;
 
 @fn cwd() -> str { host::text("cwd", "") }
@@ -33,4 +35,114 @@ fn pair(path: str, value: str) -> str {
 @fn move_file(from: str, to: str) { host::text("move_file", pair(from, to)); }
 @fn publish_dir(from: str, to: str) -> bool {
     host::text("publish_dir", pair(from, to)) == "1"
+}
+
+
+fn path_ok(path: str) -> bool { path != "" && !path.contains("\0") }
+
+fn payload(reply: str) -> Result<str, str> {
+    $text = reply.slice(1, reply.byte_len());
+    ? reply.starts("1") { return Ok(text); }
+    Err(text)
+}
+
+fn status(response: Result<str, str>) -> Result<bool, str> {
+    response => { Ok(_) => Ok(true), Err(reason) => Err(reason) }
+}
+
+fn buffer(response: Result<str, str>) -> Result<bytes::Buffer, str> {
+    response => { Ok(hex) => bytes::Buffer::from_hex(hex), Err(reason) => Err(reason) }
+}
+
+// UTF-8 validation and OS errors both return Err.
+@fn try_read(path: str) -> Result<str, str> {
+    ? !path_ok(path) { return Err("invalid file path"); }
+    payload(host::text("file_try_read", path))
+}
+@fn read_bytes(path: str) -> Result<bytes::Buffer, str> {
+    ? !path_ok(path) { return Err("invalid file path"); }
+    buffer(payload(host::text("file_read_bytes", path)))
+}
+
+// Synchronize file data and metadata, or the directory entries after a rename.
+@fn sync(path: str) -> Result<bool, str> {
+    ? !path_ok(path) { return Err("invalid file path"); }
+    status(payload(host::text("file_sync", path)))
+}
+@fn sync_dir(path: str) -> Result<bool, str> {
+    ? !path_ok(path) { return Err("invalid file path"); }
+    status(payload(host::text("file_sync_dir", path)))
+}
+
+// O_APPEND writes at the end of the file and creates it when absent.
+@fn try_append(path: str, data: str) -> Result<bool, str> {
+    ? !path_ok(path) { return Err("invalid file path"); }
+    status(payload(host::text("file_append", pair(path, data))))
+}
+
+@fn append(path: str, data: str) {
+    try_append(path, data) => {
+        Ok(_) => {},
+        Err(reason) => { process::error(reason); process::exit(1); },
+    };
+}
+
+// Return immediate entry names in filesystem order. Names must be valid UTF-8.
+@fn list_dir(path: str) -> Result<str[], str> {
+    ? !path_ok(path) { return Err("invalid file path"); }
+    payload(host::text("file_list_dir", path)) => {
+        Ok(names) => {
+            $empty: str[] = [""; 0];
+            ? names == "" { return Ok(empty); }
+            Ok(names.split("\0"))
+        },
+        Err(reason) => Err(reason),
+    }
+}
+
+// Copies refer to the same open file and share its current offset.
+// Closing invalidates all copies. Close each successful open when finished.
+@struct Handle { token: i64 }
+
+@fn open(path: str, mode: str) -> Result<Handle, str> {
+    ? !path_ok(path) { return Err("invalid file path"); }
+    $code = mode => {
+        "read" => "r", "write" => "w", "append" => "a", "create" => "c", _ => "",
+    };
+    ? code == "" { return Err("invalid file mode"); }
+    payload(host::text("file_open", pair(code, path))) => {
+        Ok(value) => Ok(Handle { token = i64::parse(value).unwrap() }),
+        Err(reason) => Err(reason),
+    }
+}
+
+impl Handle {
+    // Read up to count bytes. At EOF this returns an empty buffer.
+    @fn read(count: usize) -> Result<bytes::Buffer, str> {
+        ? count > 9223372036854775807 { return Err("file read count is too large"); }
+        buffer(payload(host::text("file_handle_read", str::format("{}\0{}", .token, count))))
+    }
+
+    @fn read_to_end() -> Result<bytes::Buffer, str> {
+        buffer(payload(host::text("file_handle_read", str::format("{}\0-1", .token))))
+    }
+
+    @fn write(data: str) -> Result<bool, str> {
+        status(payload(host::text("file_handle_write", str::format("{}\0{}", .token, data))))
+    }
+
+    @fn seek(offset: i64) -> Result<i64, str> {
+        payload(host::text("file_handle_seek", str::format("{}\0{}", .token, offset))) => {
+            Ok(value) => i64::parse(value),
+            Err(reason) => Err(reason),
+        }
+    }
+
+    @fn sync() -> Result<bool, str> {
+        status(payload(host::text("file_handle_sync", str::format("{}", .token))))
+    }
+
+    @fn close() -> Result<bool, str> {
+        status(payload(host::text("file_handle_close", str::format("{}", .token))))
+    }
 }

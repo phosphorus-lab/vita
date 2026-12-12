@@ -80,9 +80,12 @@ pub(super) fn uses_arguments(symbols: &[String]) -> bool {
 }
 
 // Host callbacks may run in separate planet objects while operating on one process.
-const SHARED_GLOBALS: [(&str, &str, &str); 6] = [
+const SHARED_GLOBALS: [(&str, &str, &str); 9] = [
     ("__vita_sync_registry", "ptr", "null"),
     ("__vita_net_sockets", "ptr", "null"),
+    ("__vita_file_mutex", "[5 x i64]", "zeroinitializer"),
+    ("__vita_file_head", "ptr", "null"),
+    ("__vita_file_token", "i64", "0"),
     ("__vita_host_argc", "i32", "0"),
     ("__vita_host_argv", "ptr", "null"),
     ("__vita_host_retained", "ptr", "null"),

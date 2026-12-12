@@ -555,6 +555,7 @@ pub struct Expression {
 pub enum PrimitiveOp {
     Parse(Scalar),
     IntegerConvert(Scalar),
+    CheckedArithmetic(Binary),
     Abs,
     Min,
     Max,
@@ -601,6 +602,7 @@ pub enum OctetOp {
     Len,
     Read,
     Write,
+    Find,
     Slice,
     Concat,
     ToText,
