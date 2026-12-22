@@ -591,7 +591,7 @@ impl Interpreter<'_, '_> {
                     let Some(Value::CellMap(mut array, granted)) = locals[*local].clone() else {
                         unreachable!("checked array update target")
                     };
-                    let index_value = self.expression(index, locals)?.integer() as usize;
+                    let index_value = self.integer_expression(index, locals)? as usize;
                     let position = cell_map_index(&array, index_value, index.span)?;
                     let snapshot = (!*shared && !granted).then(|| array.borrow().clone());
                     let Value::Cell(cell, _) = position else {
@@ -638,6 +638,31 @@ impl Interpreter<'_, '_> {
                         unreachable!("checked rebind target")
                     };
                     let shared = *shared || granted;
+                    // A single ordinary element rebind only needs the original
+                    // entry list. Keep it alive across the RHS, without cloning
+                    // the selected reference or constructing a nested path.
+                    if !shared
+                        && *dynamic_shape_depth == 0
+                        && let [CellProjection::Index(index)] = path.as_slice()
+                    {
+                        let offset = self.integer_expression(index, locals)? as usize;
+                        let saved = {
+                            let storage = root.borrow();
+                            if offset >= storage.len() {
+                                return Err(RuntimeError::Failure {
+                                    kind: FailureKind::Bounds,
+                                    span: index.span,
+                                }
+                                .into());
+                            }
+                            storage.clone()
+                        };
+                        let replacement = self.expression(value, locals)?;
+                        locals[*local] = None;
+                        *mutable_leaf(&mut root, [(offset, saved)]) = replacement;
+                        locals[*local] = Some(Value::CellMap(root, false));
+                        continue;
+                    }
                     let (selected, snapshot) = self.project_path(&root, path, locals, !shared)?;
                     let replacement = self.expression(value, locals)?;
                     if *dynamic_shape_depth != 0 {
@@ -709,7 +734,7 @@ impl Interpreter<'_, '_> {
                     let Value::Slice(values) = self.expression(slice, locals)? else {
                         unreachable!("checked store target")
                     };
-                    let position = self.expression(index, locals)?.integer();
+                    let position = self.integer_expression(index, locals)?;
                     let position = usize::try_from(position)
                         .ok()
                         .filter(|position| *position < values.borrow().len())
@@ -811,8 +836,8 @@ impl Interpreter<'_, '_> {
                     body,
                     span,
                 } => {
-                    let mut current = self.expression(start, locals)?.integer();
-                    let bound = self.expression(end, locals)?.integer();
+                    let mut current = self.integer_expression(start, locals)?;
+                    let bound = self.integer_expression(end, locals)?;
                     self.record(*span, |observation| observation.entries += 1);
                     while current < bound {
                         self.tick(*span)?;
@@ -879,7 +904,7 @@ impl Interpreter<'_, '_> {
             let (index, child) = match part {
                 CellProjection::Field(index) => (*index, map.borrow()[*index].clone()),
                 CellProjection::Index(index) => {
-                    let offset = self.expression(index, locals)?.integer() as usize;
+                    let offset = self.integer_expression(index, locals)? as usize;
                     (offset, cell_map_index(&map, offset, index.span)?)
                 }
             };
@@ -915,7 +940,7 @@ impl Interpreter<'_, '_> {
         seed: &Expression,
         locals: &mut [Option<Value>],
     ) -> Result<Value, EvalExit> {
-        let length = self.expression(count, locals)?.integer() as usize;
+        let length = self.integer_expression(count, locals)? as usize;
         let allocation_failure = || RuntimeError::Failure {
             kind: FailureKind::Allocation,
             span: expression.span,
@@ -986,7 +1011,7 @@ impl Interpreter<'_, '_> {
                 let Value::CellMap(array, _) = self.expression(array, locals)? else {
                     unreachable!("checked array index operand");
                 };
-                let offset = self.expression(index, locals)?.integer() as usize;
+                let offset = self.integer_expression(index, locals)? as usize;
                 let storage = array.borrow();
                 let selected = storage.get(offset).ok_or(RuntimeError::Failure {
                     kind: FailureKind::Bounds,
@@ -1027,6 +1052,38 @@ impl Interpreter<'_, '_> {
         }
     }
 
+    // Integer locals and literals do not need a full Value temporary. Keep
+    // the same fuel charges and fall back for expressions with other effects.
+    #[inline]
+    fn integer_expression(
+        &mut self,
+        expression: &Expression,
+        locals: &mut [Option<Value>],
+    ) -> Result<i128, EvalExit> {
+        match &expression.kind {
+            ExpressionKind::Integer(value) => {
+                self.tick(expression.span)?;
+                Ok(*value)
+            }
+            ExpressionKind::Local(local) => {
+                self.tick(expression.span)?;
+                Ok(locals[*local]
+                    .as_ref()
+                    .expect("checked integer local")
+                    .integer())
+            }
+            ExpressionKind::CellRead(cell) if let ExpressionKind::Local(local) = cell.kind => {
+                self.tick(expression.span)?;
+                self.tick(cell.span)?;
+                let Some(Value::Cell(cell, _)) = &locals[local] else {
+                    unreachable!("checked integer cell local");
+                };
+                Ok(cell.borrow().integer())
+            }
+            _ => Ok(self.expression(expression, locals)?.integer()),
+        }
+    }
+
     fn expression(
         &mut self,
         expression: &Expression,
@@ -1043,6 +1100,23 @@ impl Interpreter<'_, '_> {
                 .take()
                 .expect("checked move source is initialized"),
             ExpressionKind::CellRead(cell) => self.read_cell(cell, locals)?,
+            ExpressionKind::CellAccess { cell, shared } => {
+                self.expression(cell, locals)?.with_grant(*shared)
+            }
+            ExpressionKind::CellArrayLength(array) => {
+                if let ExpressionKind::Local(local) = array.kind {
+                    self.tick(array.span)?;
+                    let Some(Value::CellMap(array, _)) = &locals[local] else {
+                        unreachable!("checked array length operand");
+                    };
+                    Value::Integer(array.borrow().len() as i128)
+                } else {
+                    let Value::CellMap(array, _) = self.expression(array, locals)? else {
+                        unreachable!("checked array length operand");
+                    };
+                    Value::Integer(array.borrow().len() as i128)
+                }
+            }
             ExpressionKind::CellRecordField { receiver, field }
                 if let ExpressionKind::Local(local) = receiver.kind =>
             {
@@ -1056,7 +1130,7 @@ impl Interpreter<'_, '_> {
                 let Value::CellMap(array, _) = self.expression(array, locals)? else {
                     unreachable!("checked array index operand")
                 };
-                let i = self.expression(index, locals)?.integer() as usize;
+                let i = self.integer_expression(index, locals)? as usize;
                 cell_map_index(&array, i, index.span)?
             }
             ExpressionKind::Integer(value) if expression.ty.scalar() == Some(Scalar::Char) => {
@@ -1084,21 +1158,43 @@ impl Interpreter<'_, '_> {
                 left,
                 right,
             } => {
-                let left = self.expression(left, locals)?;
-                let right = self.expression(right, locals)?;
-                numeric_operation(
-                    *operation,
-                    left,
-                    right,
-                    expression.ty.scalar().unwrap(),
-                    expression.span,
-                )?
+                let scalar = expression.ty.scalar().unwrap();
+                if scalar.integer() {
+                    let left = self.integer_expression(left, locals)?;
+                    let right = self.integer_expression(right, locals)?;
+                    Value::Integer(arithmetic(
+                        *operation,
+                        left,
+                        right,
+                        scalar,
+                        expression.span,
+                    )?)
+                } else {
+                    let left = self.expression(left, locals)?;
+                    let right = self.expression(right, locals)?;
+                    numeric_operation(*operation, left, right, scalar, expression.span)?
+                }
             }
             ExpressionKind::Compare {
                 operation,
                 left,
                 right,
             } => {
+                if left.ty.scalar().is_some_and(Scalar::integer)
+                    && right.ty.scalar().is_some_and(Scalar::integer)
+                {
+                    let left = self.integer_expression(left, locals)?;
+                    let right = self.integer_expression(right, locals)?;
+                    return Ok(Value::Boolean(match operation {
+                        Binary::Equal => left == right,
+                        Binary::NotEqual => left != right,
+                        Binary::Less => left < right,
+                        Binary::LessEqual => left <= right,
+                        Binary::Greater => left > right,
+                        Binary::GreaterEqual => left >= right,
+                        _ => unreachable!("checked integer comparison"),
+                    }));
+                }
                 let left = self.expression(left, locals)?;
                 let right = self.expression(right, locals)?;
                 if let (Value::F128(left), Value::F128(right)) = (&left, &right) {
@@ -1156,6 +1252,8 @@ impl Interpreter<'_, '_> {
             | ExpressionKind::Move(_)
             | ExpressionKind::CellRead(_)
             | ExpressionKind::CellArrayIndex { .. }
+            | ExpressionKind::CellAccess { .. }
+            | ExpressionKind::CellArrayLength(_)
             | ExpressionKind::CheckedBinary { .. }
             | ExpressionKind::BinaryProven { .. }
             | ExpressionKind::Compare { .. }
@@ -1250,11 +1348,6 @@ impl Interpreter<'_, '_> {
                 Rc::new(RefCell::new(self.expression(value, locals)?)),
                 false,
             ),
-            ExpressionKind::CellAccess { cell, shared } => match self.expression(cell, locals)? {
-                Value::Cell(cell, _) => Value::Cell(cell, *shared),
-                Value::CellMap(array, _) => Value::CellMap(array, *shared),
-                _ => unreachable!("checked cell access operand"),
-            },
             ExpressionKind::CellGrant(cell) => match self.expression(cell, locals)? {
                 Value::Cell(_, shared) | Value::CellMap(_, shared) => Value::Boolean(shared),
                 _ => unreachable!("checked cell grant operand"),
@@ -1296,7 +1389,7 @@ impl Interpreter<'_, '_> {
                 let Value::CellMap(map, _) = &value else {
                     unreachable!("checked array length operand")
                 };
-                let length = self.expression(length, locals)?.integer() as usize;
+                let length = self.integer_expression(length, locals)? as usize;
                 if dimensions(map.clone()).nth(*axis) != Some(length) {
                     return Err(RuntimeError::Failure {
                         kind: FailureKind::ArrayLength,
@@ -1323,12 +1416,6 @@ impl Interpreter<'_, '_> {
                 }
                 entries[1].clone()
             }
-            ExpressionKind::CellArrayLength(array) => {
-                let Value::CellMap(array, _) = self.expression(array, locals)? else {
-                    unreachable!("checked array length operand")
-                };
-                Value::Integer(array.borrow().len() as i128)
-            }
             ExpressionKind::CellArraySlice {
                 array,
                 start,
@@ -1338,8 +1425,8 @@ impl Interpreter<'_, '_> {
                 let Value::CellMap(array, _) = self.expression(array, locals)? else {
                     unreachable!("checked array slice operand")
                 };
-                let first = self.expression(start, locals)?.integer() as usize;
-                let last = self.expression(end, locals)?.integer() as usize;
+                let first = self.integer_expression(start, locals)? as usize;
+                let last = self.integer_expression(end, locals)? as usize;
                 let entries = array.borrow();
                 let slice = if *inclusive {
                     (first <= last).then(|| entries.get(first..=last)).flatten()
@@ -1415,7 +1502,7 @@ impl Interpreter<'_, '_> {
                 let Value::Slice(values) = self.expression(slice, locals)? else {
                     unreachable!()
                 };
-                let index = self.expression(index, locals)?.integer();
+                let index = self.integer_expression(index, locals)?;
                 let index = usize::try_from(index).map_err(|_| RuntimeError::Failure {
                     kind: FailureKind::Bounds,
                     span,

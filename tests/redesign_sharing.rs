@@ -644,6 +644,25 @@ fn assert_failure_after_output(source: &str, expected: FailureKind, expected_out
 }
 
 #[test]
+fn ordinary_element_rebind_keeps_the_captured_entries_across_shared_replacement() {
+    assert_output(
+        r#"
+        $target = [10, 20]; $alias = target; $old = target[0];
+        $replacement = 99;
+        target[0] = true ? { &target = [30, 40]; replacement }! { replacement };
+        &replacement += 1;
+        print(target[0]); print(target[1]);
+        print(alias[0]); print(alias[1]); print(old);
+        "#,
+        "100\n20\n30\n40\n10\n",
+    );
+    assert_failure(
+        "fn rhs() { print(91); 2 } $a = [10]; a[1] = rhs(); a[0]",
+        FailureKind::Bounds,
+    );
+}
+
+#[test]
 fn projected_assignment_rebinds_scalar_and_aggregate_references() {
     assert_output(
         r#"
