@@ -82,6 +82,53 @@ fn c_pair(pos: usize, node: str) -> str { return c_cat(c_pack(c_num(pos)), c_pac
 fn c_pair_pos(pair: str) -> usize { return c_uint(c_field(pair, 0usize)); }
 fn c_pair_value(pair: str) -> str { return c_field(pair, 1usize); }
 
+// Array type spelling keeps extents in outermost-first order. Empty extents
+// represent dimensions whose lengths are obtained from the value.
+fn t_base(ty: str) -> str {
+    $at: usize = 0;
+    * at < ty.byte_len() && ty.byte_at(at) != 91 { at += 1; }
+    return ty.slice(0, at);
+}
+fn t_rank(ty: str) -> usize {
+    $at: usize = 0;
+    $rank: usize = 0;
+    * at < ty.byte_len() {
+        ? ty.byte_at(at) == 91 { rank += 1; }
+        at += 1;
+    }
+    return rank;
+}
+fn t_array(ty: str) -> bool { return t_rank(ty) != 0; }
+fn t_dim(ty: str, axis: usize) -> str {
+    $at = t_base(ty).byte_len();
+    $i: usize = 0;
+    * at < ty.byte_len() {
+        $start = at + 1;
+        $end = start;
+        * end < ty.byte_len() && ty.byte_at(end) != 93 { end += 1; }
+        ? end == ty.byte_len() { c_fail("invalid internal array type"); }
+        ? i == axis { return ty.slice(start, end); }
+        i += 1;
+        at = end + 1;
+    }
+    c_fail("array axis exceeds rank");
+    return "";
+}
+fn t_element(ty: str) -> str {
+    $base = t_base(ty);
+    $at = base.byte_len();
+    ? at == ty.byte_len() { c_fail("expected array type"); }
+    * at < ty.byte_len() && ty.byte_at(at) != 93 { at += 1; }
+    ? at == ty.byte_len() { c_fail("invalid internal array type"); }
+    return c_cat(base, ty.slice(at + 1, ty.byte_len()));
+}
+fn t_primitive(ty: str) -> bool {
+    return ty == "i32" || ty == "i64" || ty == "u32" || ty == "u64" || ty == "usize" || ty == "bool" || ty == "str";
+}
+fn t_aggregate(ty: str) -> bool {
+    return ty != "" && ty != "()" && ty != "void" && ty != "unit" && !t_primitive(ty);
+}
+
 fn c_token_start(source: str, pos: usize) -> usize {
     $at: usize = pos;
     $n: usize = source.byte_len();

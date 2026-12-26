@@ -170,7 +170,7 @@ fn main() {
         "fn f(x: i32) -> i32 { x } fn main() { print(f()); }",
         "fn f() -> i32 { print(1); } fn main() {}",
         "fn main() { * x: 0..2 { x += 1; } }",
-        "fn main() { $x = [1, 2]; }",
+        "fn main() { $x = []; }",
         "fn main() { print(2147483648); }",
     ] {
         fs::write(&sample, bad).unwrap();
@@ -313,6 +313,163 @@ fn main() {
             .unwrap();
         assert!(!result.status.success(), "accepted {bad}");
         assert!(result.stdout.is_empty());
+    }
+
+    // Exercise rectangular arrays and nested records with the same native
+    // runtime, including a shared row replacement during a projected update.
+    fs::write(
+        modules.join("model.vita"),
+        r#"@struct Point { x: i32, y: i32 }
+@struct Window { points: Point[], label: str }
+@fn point(x: i32, y: i32) -> Point { Point { x = x, y = y } }
+@fn shift(p: Point) { p.x += 10; p.y = 99; }
+@fn label(window: Window) -> str { window.label }
+"#,
+    )
+    .unwrap();
+    fs::write(&entry, r#"#model;
+fn prefix(xs: i32[], n: usize) -> i32[] { xs[0..n] }
+fn next(x: i32) -> i32 { &x += 1; x + 0 }
+fn replace_row(row: i32[]) -> i32 { &row = [9, 10]; 5 }
+fn index(x: i32) -> usize { &x += 1; 1usize }
+fn redirect(xs: i32[]) -> usize { &xs = [9, 8]; 0usize }
+struct Tree { value: i32, children: Tree[] }
+fn main() {
+    $a = [1, 2, 3]; $b = a;
+    b[1] += 5; &b[0] += 1;
+    print(a[0]); print(a[1]); print(b[1]);
+    $slice = b[0..=1]; &slice[0] += 3; slice[1] = 20;
+    print(a[0]); print(b[1]); print(slice[1]);
+    $before = a[0]; $replacement = [10, 20, 30]; &a = replacement;
+    print(a[0]); print(before); &replacement[2] += 1; print(a[2]);
+    $dynamic: i32[] = prefix(a, 2); dynamic = prefix(a, 1); print(dynamic.len());
+    $count = 0; $repeat = [next(count); 3]; $empty: i32[] = [next(count); 0];
+    print(repeat[0]); print(repeat[2]); print(empty.len()); print(count);
+    $one = 6; $aliases = [one; 2]; &aliases[0] += 1; print(aliases[1]); print(one);
+    $zeros: [i32; 2] = [0; 2]; &zeros[0] += 1; print(zeros[1]);
+    $matrix: i32[2][2] = [[1, 2], [3, 4]]; $old_matrix = matrix;
+    $calls = 0; matrix[0][index(calls)] += replace_row(matrix[0]);
+    print(calls); print(matrix[0][0]); print(matrix[0][1]); print(old_matrix[0][0]); print(old_matrix[0][1]);
+    $grid: i32[][] = [prefix(a, 2), prefix(b, 2)]; print(grid.len()); print(grid[1].len());
+    $empty_grid: i32[0][3] = []; print(empty_grid.len());
+    $zero_rows: i32[2][0] = [[], []]; print(zero_rows[1].len());
+    * n: repeat { n += 100; print(n); }
+    * n: repeat { &n += 10; }
+    print(repeat[0]); print(repeat[2]);
+    $p = model::point(1, 2); $q = p; q.x += 3; &q.y += 5;
+    print(p.x); print(p.y); print(q.x); print(q.y);
+    $shared = q.y; model::shift(&q); print(q.x); print(p.y); print(shared);
+    $prior = p.x; &p = model::Point { x = 8, y = 9 }; print(p.x); print(prior);
+    $order = 0; $ordered: model::Point = .{ y = next(order), x = next(order) };
+    print(ordered.x); print(ordered.y);
+    $window: model::Window = .{ points = [p, q], label = str::format("{}", "hello") };
+    $copy = window; copy.points[0].x += 10; &copy.points[1].y += 2;
+    print(window.points[0].x); print(copy.points[0].x); print(window.points[1].y);
+    $label = model::label(window); &label = "changed"; print(copy.label);
+    $leaf: Tree = .{ value = 5, children = [] };
+    $branch = Tree { value = 7, children = [leaf, leaf] };
+    &branch.children[0].value += 1; print(branch.children[1].value);
+    $empty_a: i32[][] = []; $empty_b: i32[][] = []; &empty_a = empty_b;
+    $empty_cube: i32[][][] = [empty_a, empty_b]; empty_cube[0] = empty_b;
+    print(empty_cube.len()); print(empty_cube[0].len());
+    $live = [1, 2, 3]; $iteration = 0;
+    * member: live { ? iteration == 0 { &live = [9, 8, 7]; } print(member); iteration += 1; }
+    $wide = [1, 2i64]; print(wide[0]);
+    $conditional: i32[] = true ? { [1, 2] }! { [3] }; print(conditional.len());
+    $selected = false ? { p }! { q }; &selected.x += 1; print(q.x);
+    $read_index = [1, 2]; print(read_index[redirect(read_index)]);
+    $write_index = [1, 2]; write_index[redirect(write_index)] += 1;
+    print(write_index[0]); print(write_index[1]);
+    $slice_index = [1, 2]; $redirected = slice_index[redirect(slice_index)..2];
+    print(redirected[0]); print(redirected[1]);
+}
+"#).unwrap();
+    let expected = success(Command::new(compiler).arg("run").arg(&entry));
+    assert_eq!(expected, b"2\n2\n7\n5\n7\n20\n10\n5\n31\n1\n1\n3\n0\n3\n7\n7\n0\n1\n1\n7\n9\n10\n2\n2\n0\n0\n101\n102\n103\n11\n13\n1\n7\n4\n7\n14\n99\n99\n8\n1\n2\n1\n8\n18\n101\nchanged\n6\n2\n0\n1\n8\n7\n1\n2\n15\n9\n10\n8\n9\n8\n");
+    fs::write(
+        &ll,
+        success(
+            Command::new(&stage4)
+                .env("PATH", "")
+                .arg("emit-llvm")
+                .arg(&entry),
+        ),
+    )
+    .unwrap();
+    success(
+        Command::new("opt")
+            .args(["-passes=verify", "-disable-output"])
+            .arg(&ll),
+    );
+    for level in ["-O0", "-O2"] {
+        let native = scratch.0.join(format!("aggregate-{level}"));
+        success(
+            Command::new("clang")
+                .args([level, "-pthread"])
+                .arg(&ll)
+                .arg("-o")
+                .arg(&native),
+        );
+        assert_eq!(success(&mut Command::new(&native)), expected);
+        let production = scratch.0.join(format!("production-aggregate-{level}"));
+        success(
+            Command::new(compiler)
+                .arg(level)
+                .arg(&entry)
+                .arg("-o")
+                .arg(&production),
+        );
+        assert_eq!(success(&mut Command::new(&production)), expected);
+    }
+    for bad in [
+        "fn main() { $x = [[1, 2], [3]]; }",
+        "fn main() { $x = [1, true]; }",
+        "fn main() { $x = [1; 1 + 2]; x = [1]; }",
+        "fn main() { print([1, 2]); }",
+        "fn main() { $x: i32[3] = [1, 2]; }",
+        "struct S { value: i32 } fn main() { $x = S {}; }",
+        "struct S { value: i32 } fn main() { $x = S { value = 1, value = 2 }; }",
+        "struct S { inner: S } fn main() {}",
+        "struct i32 { value: i32 } fn main() {}",
+        "struct unit { value: i32 } fn main() {}",
+        "#model; fn main() { $x = model::Private { value = 1 }; }",
+    ] {
+        fs::write(&entry, bad).unwrap();
+        let result = Command::new(&stage4)
+            .arg("emit-llvm")
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{bad}: {result:?}");
+        assert!(result.stdout.is_empty());
+    }
+    for bad in [
+        "fn main() { $a = [1, 2]; print(42); print(a[2]); }",
+        "fn main() { $a = [1, 2]; print(42); print(a[0..=2].len()); }",
+        "fn prefix(a: i32[], n: usize) -> i32[] { a[0..n] } fn main() { $a = [1, 2]; print(42); $b: i32[2] = prefix(a, 1); print(b.len()); }",
+        "fn prefix(a: i32[], n: usize) -> i32[] { a[0..n] } fn main() { $a = [1, 2]; print(42); $b: i32[][] = [prefix(a, 2), prefix(a, 1)]; print(b.len()); }",
+        "fn main() { $a: i32[] = [1, 2]; print(42); &a = [3]; }",
+        "struct Tree { children: Tree[] } fn main() { $leaf: Tree = .{children = []}; $branch = Tree {children = [leaf]}; print(42); &leaf = branch; }",
+    ] {
+        fs::write(&entry, bad).unwrap();
+        fs::write(
+            &ll,
+            success(Command::new(&stage4).arg("emit-llvm").arg(&entry)),
+        )
+        .unwrap();
+        for level in ["-O0", "-O2"] {
+            let native = scratch.0.join(format!("aggregate-error-{level}"));
+            success(
+                Command::new("clang")
+                    .args([level, "-pthread"])
+                    .arg(&ll)
+                    .arg("-o")
+                    .arg(&native),
+            );
+            let run = Command::new(&native).output().unwrap();
+            assert_eq!(run.status.code(), Some(70), "{bad}: {run:?}");
+            assert_eq!(run.stdout, b"42\n");
+        }
     }
 
     for (value, diagnostic) in [

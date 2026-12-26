@@ -149,8 +149,8 @@ byte-identical LLVM IR and produce byte-identical native executables. Set
 generations without Rust or Cargo. The core uses its own frontend and emitter
 with Clang for native linking. It currently supports a checked integer, boolean
 and immutable-string subset, including functions, branches, loops, shifts,
-ranges, file reads, process arguments, local source imports and scalar
-shared-binding semantics. The production compiler supplies
+ranges, file reads, process arguments, local source imports, rectangular arrays,
+non-generic typed structs and shared-binding semantics. The production compiler supplies
 full-language features and optimization passes. Build `vitac-stage1` with
 `vitac -O2 selfhost/src/compiler_main.vita -o vitac-stage1` for the separate
 scalar frontend with IEEE floating-point operations, dynamic strings and

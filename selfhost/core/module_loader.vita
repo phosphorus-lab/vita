@@ -56,7 +56,7 @@ fn m_imports(source: str, path: str) -> str {
                     at = c_after(source, at);
                 }
                 ? m_find(imports, name) != "" { c_fail(c_cat("duplicate import name ", name)); }
-                ? name == "io" || name == "file" || name == "process" || name == "str" || name == "i32" || name == "usize" {
+                ? name == "io" || name == "file" || name == "process" || t_primitive(name) {
                     c_fail(c_cat("import conflicts with built-in namespace ", name));
                 }
                 imports = c_cat(imports, c_pack(c_cat(c_pack(name), c_pack(m_path(c_cat3(m_directory(path), relative, ".vita"))))));
@@ -70,8 +70,7 @@ fn m_imports(source: str, path: str) -> str {
     }
     return imports;
 }
-fn m_call(name: str, prefix: str, aliases: str) -> str {
-    ? k_builtin_result(name) != "" { return name; }
+fn m_member(name: str, prefix: str, aliases: str, kind: str) -> str {
     $at: usize = 0;
     * at + 1 < name.byte_len() {
         ? name.byte_at(at) == 58 && name.byte_at(at + 1) == 58 {
@@ -79,15 +78,25 @@ fn m_call(name: str, prefix: str, aliases: str) -> str {
             $record = m_find(aliases, alias);
             ? record == "" { c_fail(c_cat("unknown module ", alias)); }
             $member = c_cat(c_field(record, 1), name.slice(at + 2, name.byte_len()));
-            $function = k_find(c_field(record, 2), member);
-            ? function == "" || c_c(function) != "public" {
-                c_fail(str::format("module {} has no public function {}", alias, name.slice(at + 2, name.byte_len())));
+            $declaration = k_find(c_field(record, 2), member);
+            ? declaration == "" || c_kind(declaration) != kind || c_c(declaration) != "public" {
+                $label = kind == "fn" ? { "function" }! { "struct" };
+                c_fail(str::format("module {} has no public {} {}", alias, label, name.slice(at + 2, name.byte_len())));
             }
             return member;
         }
         at += 1;
     }
     return c_cat(prefix, name);
+}
+fn m_call(name: str, prefix: str, aliases: str) -> str {
+    ? k_builtin_result(name) != "" { return name; }
+    return m_member(name, prefix, aliases, "fn");
+}
+fn m_type(ty: str, prefix: str, aliases: str) -> str {
+    $base = t_base(ty);
+    ? base == "" || base == "()" || t_primitive(base) { return ty; }
+    return c_cat(m_member(base, prefix, aliases, "struct"), ty.slice(base.byte_len(), ty.byte_len()));
 }
 fn m_list(list: str, prefix: str, aliases: str, offset: usize) -> str {
     $at: usize = 0;
@@ -105,25 +114,26 @@ fn m_node(n: str, prefix: str, aliases: str, offset: usize) -> str {
     $a = c_a(n);
     $b = c_b(n);
     $c = c_c(n);
-    ? kind == "fn" {
+    ? kind == "fn" || kind == "struct" {
         ? m_find(aliases, name) != "" { c_fail(c_cat("import conflicts with declaration ", name)); }
-        ? k_builtin_result(name) != "" { c_fail(c_cat("duplicate function ", name)); }
+        ? k_builtin_result(name) != "" || t_primitive(name) { c_fail(c_cat("duplicate declaration ", name)); }
         name = c_cat(prefix, name);
         a = m_list(a, prefix, aliases, offset);
         b = m_node(b, prefix, aliases, offset);
     }
-    !? kind == "call" || kind == "block" {
+    !? kind == "call" || kind == "block" || kind == "array" || kind == "record" {
         ? kind == "call" { name = m_call(name, prefix, aliases); }
+        ? kind == "record" && name != "" { name = m_type(name, prefix, aliases); }
         a = m_list(a, prefix, aliases, offset);
     }
     !? kind != "name" && kind != "str" && kind != "int" && kind != "bool" && kind != "param" && kind != "break" && kind != "continue" {
         a = m_node(a, prefix, aliases, offset);
         b = m_node(b, prefix, aliases, offset);
-        ? kind == "if" || kind == "conditional" || kind == "for" || kind == "for_inclusive" {
+        ? kind == "if" || kind == "conditional" || kind == "for" || kind == "for_inclusive" || kind == "slice" || kind == "slice_inclusive" {
             c = m_node(c, prefix, aliases, offset);
         }
     }
-    return c_node(kind, name, c_pos(n) + offset, c_ty(n), c_slot(n), a, b, c);
+    return c_node(kind, name, c_pos(n) + offset, m_type(c_ty(n), prefix, aliases), c_slot(n), a, b, c);
 }
 // The result carries both the module table and the next unused source offset.
 fn m_read(path: str, graph: str, active: str, offset: usize, depth: usize) -> str {

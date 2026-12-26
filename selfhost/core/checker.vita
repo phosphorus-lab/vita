@@ -22,8 +22,72 @@ fn k_checked(n:str,ty:str,slot:str,a:str,b:str,c:str) -> str {
 }
 
 fn k_type(n:str,want:str,got:str) -> str {
-    ? want != "" && want != got { k_error(n,str::format("expected {}, got {}",want,got)); }
+    ? want == "" || want == got { return got; }
+    ? t_array(want) && t_array(got) && t_rank(want) == t_rank(got) && t_base(want) == t_base(got) {
+        $axis:usize = 0;
+        * axis < t_rank(want) {
+            $a = t_dim(want,axis);
+            $b = t_dim(got,axis);
+            ? a != "" && b != "" && a != b { k_error(n,str::format("expected {}, got {}",want,got)); }
+            axis += 1;
+        }
+        return got;
+    }
+    k_error(n,str::format("expected {}, got {}",want,got));
     return got;
+}
+
+fn k_record(n:str,name:str,program:str) -> str {
+    $decl = k_find(program,name);
+    ? decl == "" || c_kind(decl) != "struct" { k_error(n,str::format("unknown struct {}",name)); }
+    return decl;
+}
+
+fn k_validate_type(n:str,ty:str,program:str,trail:str) {
+    $base = t_base(ty);
+    ? k_int(base) || base == "str" || base == "bool" { return; }
+    ? base == "()" && !t_array(ty) { return; }
+    $decl = k_record(n,base,program);
+    ? t_array(ty) { return; }
+    ? k_find(trail,base) != "" { k_error(n,"recursive struct declaration"); }
+    $fields = c_a(decl);
+    $at:usize = 0;
+    * at < fields.byte_len() {
+        $field = c_at(fields,at);
+        ? c_ty(field) == "()" { k_error(field,"unit field"); }
+        k_validate_type(field,c_ty(field),program,c_cat(trail,c_pack(decl)));
+        at = c_next(fields,at);
+    }
+}
+
+fn k_axis(elem:str,dim:str) -> str {
+    $base = t_base(elem);
+    return c_cat3(c_cat3(base,"[",dim),"]",elem.slice(base.byte_len(),elem.byte_len()));
+}
+
+fn k_path_root(n:str) -> str {
+    ? c_kind(n) == "name" { return n; }
+    ? c_kind(n) == "index" || c_kind(n) == "field" { return k_path_root(c_a(n)); }
+    k_error(n,"requires variable or element/field path");
+    return "";
+}
+
+fn k_field_index(fields:str,name:str) -> str {
+    $at:usize = 0;
+    $i:usize = 0;
+    * at < fields.byte_len() {
+        ? c_text(c_at(fields,at)) == name { return c_num(i); }
+        at = c_next(fields,at);
+        i += 1;
+    }
+    return "";
+}
+
+fn k_index(n:str,env:str,program:str) -> str {
+    $hint = k_hint(n,env,program);
+    ? hint == "" { hint = "usize"; }
+    ? !k_int(hint) { k_error(n,"index requires integer"); }
+    return k_expr(n,hint,env,program);
 }
 
 fn k_builtin_result(name:str) -> str {
@@ -59,7 +123,25 @@ fn k_hint(n:str,env:str,program:str) -> str {
         $builtin = k_builtin_result(name);
         ? builtin != "" { return builtin; }
         $f = k_find(program,name);
-        ? f != "" { return c_ty(f); }
+        ? f != "" && c_kind(f) == "fn" { return c_ty(f); }
+    }
+    ? kind == "record" { return c_text(n); }
+    ? kind == "len" { return "usize"; }
+    ? kind == "index" {
+        $base = k_hint(c_a(n),env,program);
+        ? t_array(base) { return t_element(base); }
+    }
+    ? kind == "field" {
+        $base = k_hint(c_a(n),env,program);
+        $decl = k_find(program,base);
+        ? decl != "" && c_kind(decl) == "struct" {
+            $field = k_find(c_a(decl),c_text(n));
+            ? field != "" { return c_ty(field); }
+        }
+    }
+    ? kind == "slice" || kind == "slice_inclusive" {
+        $base = k_hint(c_a(n),env,program);
+        ? t_array(base) { return k_axis(t_element(base),""); }
     }
     ? kind == "unary" {
         ? c_text(n) == "!" { return "bool"; }
@@ -118,6 +200,34 @@ fn k_literal(n:str,want:str,negative:bool) -> str {
     return c_node("int",digits,c_pos(n),ty,"","","","");
 }
 
+// Infer an extent from checked, nonnegative constant integer arithmetic. A
+// value whose operation could trap remains dynamic and executes normally.
+fn k_static_count(n:str) -> str {
+    ? c_kind(n) == "int" {
+        $digits = c_text(n);
+        ? digits.byte_at(0) == 45 { return ""; }
+        ? c_uint(digits) > 9223372036854775807usize { return ""; }
+        return digits;
+    }
+    ? c_kind(n) != "binary" || !k_int(c_ty(n)) { return ""; }
+    $left = k_static_count(c_a(n));
+    $right = k_static_count(c_b(n));
+    ? left == "" || right == "" { return ""; }
+    $a = c_uint(left);
+    $b = c_uint(right);
+    $limit:usize = 9223372036854775807usize;
+    ? c_ty(n) == "i32" { limit = 2147483647usize; }
+    ? c_ty(n) == "u32" { limit = 4294967295usize; }
+    $op = c_text(n);
+    ? a > limit || b > limit { return ""; }
+    ? op == "+" && a <= limit - b { return c_num(a + b); }
+    ? op == "-" && a >= b { return c_num(a - b); }
+    ? op == "*" { ? b == 0 { return "0"; } ? a <= limit / b { return c_num(a * b); } }
+    ? op == "/" && b != 0 { return c_num(a / b); }
+    ? op == "%" && b != 0 { return c_num(a % b); }
+    return "";
+}
+
 fn k_arity(args:str) -> usize {
     $count:usize = 0;
     $at:usize = 0;
@@ -162,7 +272,7 @@ fn k_call(n:str,want:str,env:str,program:str) -> str {
     ? ret != "" { params = k_builtin_params(name); }
     ! {
         $f = k_find(program,name);
-        ? f == "" { k_error(n,str::format("unknown function {}",name)); }
+        ? f == "" || c_kind(f) != "fn" { k_error(n,str::format("unknown function {}",name)); }
         ret = c_ty(f);
         $p = c_a(f);
         $i:usize = 0;
@@ -194,12 +304,13 @@ fn k_call(n:str,want:str,env:str,program:str) -> str {
         $arg:str = "";
         ? c_kind(raw) == "share" && user {
             $var = k_expr(c_a(raw),expected,env,program);
-            $decl = k_find(env,c_text(var));
+            $decl = k_find(env,c_text(k_path_root(var)));
             ? c_kind(decl) == "for" || c_kind(decl) == "for_inclusive" { k_error(raw,"cannot share range induction variable"); }
             arg = k_checked(raw,c_ty(var),"",var,"","");
         }
         ! { arg = k_expr(raw,expected,env,program); }
         ? c_ty(arg) == "()" { k_error(arg,"unit argument"); }
+        ? special && t_aggregate(c_ty(arg)) { k_error(arg,"output requires scalar argument"); }
         checked = c_cat(checked,c_pack(arg));
         at = c_next(args,at);
     }
@@ -222,6 +333,93 @@ fn k_expr(n:str,want:str,env:str,program:str) -> str {
     }
     ? kind == "share" { k_error(n,"sharing requires assignment target or direct user function argument"); }
     ? kind == "call" { return k_call(n,want,env,program); }
+    ? kind == "array" || kind == "repeat" {
+        $expected = "";
+        ? want != "" {
+            ? !t_array(want) { k_error(n,"array requires array type"); }
+            expected = t_element(want);
+        }
+        ? kind == "repeat" {
+            $value = k_expr(c_a(n),expected,env,program);
+            ? c_ty(value) == "()" { k_error(n,"unit array element"); }
+            $count = k_index(c_b(n),env,program);
+            ? c_kind(count) == "int" && c_text(count).byte_at(0) == 45 { k_error(n,"negative repeat count"); }
+            $dim = k_static_count(count);
+            $ty = k_type(n,want,k_axis(c_ty(value),dim));
+            return k_checked(n,ty,"",value,count,"");
+        }
+        $items = c_a(n);
+        $at:usize = 0;
+        $values = "";
+        $elem = expected;
+        ? elem == "" {
+            $hintpos:usize = 0;
+            * hintpos < items.byte_len() && elem == "" {
+                elem = k_hint(c_at(items,hintpos),env,program);
+                hintpos = c_next(items,hintpos);
+            }
+        }
+        * at < items.byte_len() {
+            $value = k_expr(c_at(items,at),elem,env,program);
+            ? c_ty(value) == "()" { k_error(n,"unit array element"); }
+            ? elem == "" { elem = c_ty(value); }
+            ? expected != "" && at == 0 { elem = c_ty(value); }
+            ? t_array(elem) && c_ty(value) != elem {
+                k_type(n,elem,c_ty(value));
+                $axis:usize = 0;
+                $merged = t_base(elem);
+                * axis < t_rank(elem) {
+                    $dim = t_dim(elem,axis);
+                    ? dim != t_dim(c_ty(value),axis) { dim = ""; }
+                    merged = c_cat3(c_cat(merged,"["),dim,"]");
+                    axis += 1;
+                }
+                elem = merged;
+            }
+            values = c_cat(values,c_pack(value));
+            at = c_next(items,at);
+        }
+        ? elem == "" { k_error(n,"empty array needs type annotation"); }
+        $ty = k_type(n,want,k_axis(elem,c_num(k_arity(items))));
+        return k_checked(n,ty,"",values,"","");
+    }
+    ? kind == "record" {
+        $name = c_text(n);
+        ? name == "" { name = want; }
+        $decl = k_record(n,name,program);
+        $fields = c_a(decl);
+        $items = c_a(n);
+        $values = "";
+        $at:usize = 0;
+        * at < items.byte_len() {
+            $item = c_at(items,at);
+            $field = k_find(fields,c_text(item));
+            ? field == "" { k_error(item,"unknown struct field"); }
+            ? k_find(values,c_text(item)) != "" { k_error(item,"duplicate struct field initializer"); }
+            $value = k_expr(c_a(item),c_ty(field),env,program);
+            values = c_cat(values,c_pack(k_checked(item,c_ty(field),k_field_index(fields,c_text(item)),value,"","")));
+            at = c_next(items,at);
+        }
+        ? k_arity(values) != k_arity(fields) { k_error(n,"missing struct field initializer"); }
+        return c_node(kind,name,c_pos(n),k_type(n,want,name),"",values,"","");
+    }
+    ? kind == "field" {
+        $base = k_expr(c_a(n),"",env,program);
+        $decl = k_record(n,c_ty(base),program);
+        $field = k_find(c_a(decl),c_text(n));
+        ? field == "" { k_error(n,"unknown struct field"); }
+        return k_checked(n,k_type(n,want,c_ty(field)),k_field_index(c_a(decl),c_text(n)),base,"","");
+    }
+    ? kind == "len" || kind == "index" || kind == "slice" || kind == "slice_inclusive" {
+        $base = k_expr(c_a(n),"",env,program);
+        ? !t_array(c_ty(base)) { k_error(n,"requires array"); }
+        ? kind == "len" { return k_checked(n,k_type(n,want,"usize"),"",base,"",""); }
+        $first = k_index(c_b(n),env,program);
+        $elem = t_element(c_ty(base));
+        ? kind == "index" { return k_checked(n,k_type(n,want,elem),"",base,first,""); }
+        $last = k_index(c_c(n),env,program);
+        return k_checked(n,k_type(n,want,k_axis(elem,"")),"",base,first,last);
+    }
     ? kind == "unary" {
         $op = c_text(n);
         $child = c_a(n);
@@ -254,7 +452,7 @@ fn k_expr(n:str,want:str,env:str,program:str) -> str {
         ? !cmp && !logic && !k_int(ty) { k_error(n,"arithmetic requires integers"); }
         ? cmp {
             ? op != "==" && op != "!=" && !k_int(ty) { k_error(n,"ordering requires integers"); }
-            ? ty == "()" { k_error(n,"unit comparison"); }
+            ? ty == "()" || t_aggregate(ty) { k_error(n,"unsupported comparison type"); }
             ty = "bool";
         }
         return k_checked(n,k_type(n,want,ty),"",left,right,"");
@@ -265,9 +463,11 @@ fn k_expr(n:str,want:str,env:str,program:str) -> str {
         ? expected == "" { expected = k_hint(c_b(n),env,program); }
         ? expected == "" { expected = k_hint(c_c(n),env,program); }
         $yes = k_expr(c_b(n),expected,env,program);
-        $no = k_expr(c_c(n),c_ty(yes),env,program);
-        ? c_ty(yes) == "()" { k_error(n,"conditional requires scalar branches"); }
-        return k_checked(n,c_ty(yes),"",cond,yes,no);
+        $branch_ty = c_ty(yes);
+        ? expected != "" { branch_ty = expected; }
+        $no = k_expr(c_c(n),branch_ty,env,program);
+        ? c_ty(yes) == "()" { k_error(n,"conditional requires value branches"); }
+        return k_checked(n,branch_ty,"",cond,yes,no);
     }
     k_error(n,"unsupported expression");
     return "";
@@ -278,15 +478,17 @@ fn k_stmt(n:str,ret:str,env:str,program:str,looping:bool,tailok:bool) -> str {
     ? kind == "bind" {
         $value = k_expr(c_a(n),c_ty(n),env,program);
         ? c_ty(value) == "()" { k_error(n,"unit binding"); }
-        return k_checked(n,c_ty(value),c_num(c_pos(n)),value,"","");
+        $ty = c_ty(n);
+        ? ty == "" { ty = c_ty(value); }
+        k_validate_type(n,ty,program,"");
+        return k_checked(n,ty,c_num(c_pos(n)),value,"","");
     }
     ? kind == "assign" {
         $target = c_a(n);
         $sharing:str = "";
         ? c_kind(target) == "share" { target = c_a(target); sharing = "shared"; }
-        ? c_kind(target) != "name" { k_error(n,"assignment requires variable"); }
         $name = k_expr(target,"",env,program);
-        $decl = k_find(env,c_text(name));
+        $decl = k_find(env,c_text(k_path_root(name)));
         ? c_kind(decl) == "for" || c_kind(decl) == "for_inclusive" { k_error(n,"cannot assign range induction variable"); }
         $value = k_expr(c_b(n),c_ty(name),env,program);
         ? c_text(n) != "=" && !k_int(c_ty(name)) { k_error(n,"compound assignment requires integers"); }
@@ -320,6 +522,14 @@ fn k_stmt(n:str,ret:str,env:str,program:str,looping:bool,tailok:bool) -> str {
         $decl = k_checked(n,ty,c_num(c_pos(n)),"","","");
         $body = k_block(c_c(n),ret,c_cat(env,c_pack(decl)),program,true,false);
         return k_checked(n,ty,c_slot(decl),first,last,body);
+    }
+    ? kind == "for_array" {
+        $iterable = k_expr(c_a(n),"",env,program);
+        ? !t_array(c_ty(iterable)) { k_error(n,"array iteration requires array"); }
+        $ty = t_element(c_ty(iterable));
+        $decl = k_checked(n,ty,c_num(c_pos(n)),"","","");
+        $body = k_block(c_b(n),ret,c_cat(env,c_pack(decl)),program,true,false);
+        return k_checked(n,ty,c_slot(decl),iterable,body,"");
     }
     ? kind == "while" {
         $cond = c_a(n);
@@ -400,10 +610,12 @@ fn k_function(n:str,program:str) -> str {
     * at < params.byte_len() {
         $param = c_at(params,at);
         ? c_ty(param) == "()" { k_error(param,"unit parameter"); }
+        k_validate_type(param,c_ty(param),program,"");
         ? k_find(env,c_text(param)) != "" { k_error(param,"duplicate parameter"); }
         env = c_cat(env,c_pack(k_checked(param,c_ty(param),c_num(c_pos(param)),"","","")));
         at = c_next(params,at);
     }
+    k_validate_type(n,c_ty(n),program,"");
     $body = k_block(c_b(n),c_ty(n),env,program,false,true);
     ? c_ty(n) != "()" && !k_returns(body) { k_error(n,"function may fall through without return"); }
     return k_checked(n,c_ty(n),"",env,body,c_c(n));
@@ -415,16 +627,32 @@ fn core_check(program:str) -> str {
     $res:str = "";
     * at < program.byte_len() {
         $f = c_at(program,at);
-        ? k_find(names,c_text(f)) != "" || k_builtin_result(c_text(f)) != "" { k_error(f,"duplicate function"); }
+        $name = c_text(f);
+        ? k_find(names,name) != "" || k_builtin_result(name) != "" { k_error(f,"duplicate declaration"); }
+        ? c_kind(f) == "struct" && (t_primitive(name) || name == "void" || name == "unit" || name == "i128" || name == "f32" || name == "f64" || name == "f128" || name == "char") { k_error(f,"reserved type name"); }
         names = c_cat(names,c_pack(f));
         at = c_next(program,at);
     }
     $entry = k_find(names,"main");
-    ? entry == "" { c_fail("missing main()"); }
+    ? entry == "" || c_kind(entry) != "fn" { c_fail("missing main()"); }
     ? c_ty(entry) != "()" || c_a(entry) != "" { k_error(entry,"main must be main()"); }
     at = 0;
     * at < program.byte_len() {
-        res = c_cat(res,c_pack(k_function(c_at(program,at),program)));
+        $decl = c_at(program,at);
+        ? c_kind(decl) == "struct" {
+            k_validate_type(decl,c_text(decl),program,"");
+            $fields = c_a(decl);
+            $seen = "";
+            $i:usize = 0;
+            * i < fields.byte_len() {
+                $f = c_at(fields,i);
+                ? k_find(seen,c_text(f)) != "" { k_error(f,"duplicate struct field"); }
+                seen = c_cat(seen,c_pack(f));
+                i = c_next(fields,i);
+            }
+            res = c_cat(res,c_pack(decl));
+        }
+        ! { res = c_cat(res,c_pack(k_function(decl,program))); }
         at = c_next(program,at);
     }
     return res;
