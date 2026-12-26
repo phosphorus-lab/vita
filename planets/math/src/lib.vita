@@ -7,3 +7,29 @@
     }
     a
 }
+
+// Standard constants in binary64.
+@fn pi() -> f64 { 3.14159265358979323846264338327950288f64 }
+@fn e() -> f64 { 2.71828182845904523536028747135266250f64 }
+@fn sqrt(x: f64) -> f64 { x.sqrt() }
+@fn abs(x: f64) -> f64 { x.abs() }
+@fn exp(x: f64) -> f64 { x.exp() }
+@fn ln(x: f64) -> f64 { x.ln() }
+@fn log2(x: f64) -> f64 { x.log2() }
+@fn log10(x: f64) -> f64 { x.log10() }
+@fn sin(x: f64) -> f64 { x.sin() }
+@fn cos(x: f64) -> f64 { x.cos() }
+@fn tan(x: f64) -> f64 { x.tan() }
+@fn asin(x: f64) -> f64 { x.asin() }
+@fn acos(x: f64) -> f64 { x.acos() }
+@fn atan(x: f64) -> f64 { x.atan() }
+@fn sinh(x: f64) -> f64 { x.sinh() }
+@fn cosh(x: f64) -> f64 { x.cosh() }
+@fn tanh(x: f64) -> f64 { x.tanh() }
+@fn floor(x: f64) -> f64 { x.floor() }
+@fn ceil(x: f64) -> f64 { x.ceil() }
+@fn round(x: f64) -> f64 { x.round() }
+@fn trunc(x: f64) -> f64 { x.trunc() }
+@fn pow(x: f64, y: f64) -> f64 { x.pow(y) }
+@fn atan2(x: f64, y: f64) -> f64 { x.atan2(y) }
+@fn hypot(x: f64, y: f64) -> f64 { x.hypot(y) }

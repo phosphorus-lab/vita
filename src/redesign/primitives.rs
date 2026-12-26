@@ -318,6 +318,30 @@ impl Checker<'_, '_> {
             (ty, "min") if ty.integer() => (Min, vec![ty], ty),
             (ty, "max") if ty.integer() => (Max, vec![ty], ty),
             (ty, "sqrt") if ty.floating() => (Sqrt, vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "exp") => (FloatMath(ir::FloatMath::Exp), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "ln") => (FloatMath(ir::FloatMath::Ln), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "log2") => (FloatMath(ir::FloatMath::Log2), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "log10") => (FloatMath(ir::FloatMath::Log10), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "sin") => (FloatMath(ir::FloatMath::Sin), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "cos") => (FloatMath(ir::FloatMath::Cos), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "tan") => (FloatMath(ir::FloatMath::Tan), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "asin") => (FloatMath(ir::FloatMath::Asin), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "acos") => (FloatMath(ir::FloatMath::Acos), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "atan") => (FloatMath(ir::FloatMath::Atan), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "sinh") => (FloatMath(ir::FloatMath::Sinh), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "cosh") => (FloatMath(ir::FloatMath::Cosh), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "tanh") => (FloatMath(ir::FloatMath::Tanh), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "floor") => (FloatMath(ir::FloatMath::Floor), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "ceil") => (FloatMath(ir::FloatMath::Ceil), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "round") => (FloatMath(ir::FloatMath::Round), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "trunc") => (FloatMath(ir::FloatMath::Trunc), vec![], ty),
+            (ty @ Scalar::Float(32 | 64), "pow") => (FloatMath(ir::FloatMath::Pow), vec![ty], ty),
+            (ty @ Scalar::Float(32 | 64), "atan2") => {
+                (FloatMath(ir::FloatMath::Atan2), vec![ty], ty)
+            }
+            (ty @ Scalar::Float(32 | 64), "hypot") => {
+                (FloatMath(ir::FloatMath::Hypot), vec![ty], ty)
+            }
             (ty, "is_nan") if ty.floating() => (IsNan, vec![], Scalar::Bool),
             (ty, "is_finite") if ty.floating() => (IsFinite, vec![], Scalar::Bool),
             (Scalar::Char, "is_whitespace") => (IsWhitespace, vec![], Scalar::Bool),

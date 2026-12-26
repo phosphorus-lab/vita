@@ -550,6 +550,31 @@ pub struct Expression {
     pub span: Span,
 }
 
+/// Standard hosted floating-point operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FloatMath {
+    Exp,
+    Ln,
+    Log2,
+    Log10,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Pow,
+    Atan2,
+    Hypot,
+}
+
 /// Redesign operations on primitive values. Operands are evaluated in source order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimitiveOp {
@@ -560,6 +585,7 @@ pub enum PrimitiveOp {
     Min,
     Max,
     Sqrt,
+    FloatMath(FloatMath),
     IsNan,
     IsFinite,
     IsWhitespace,

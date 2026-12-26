@@ -543,6 +543,7 @@ fn emit_module(
         octets::emit_runtime(&mut output);
     }
     primitives::emit_sqrt_declarations(&mut output, globals.primitive_sqrt);
+    primitives::emit_math_declarations(&mut output, &globals.primitive_math);
     if globals.text_scalar {
         output.push_str(scalars::TEXT);
     }
@@ -830,6 +831,7 @@ struct Globals {
     octet_runtime: bool,
     scalar_result: bool,
     primitive_sqrt: [bool; 3],
+    primitive_math: std::collections::BTreeSet<(vita_core::ir::FloatMath, u32)>,
     print_i128: bool,
     print_float: bool,
     print_f128: bool,

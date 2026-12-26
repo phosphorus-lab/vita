@@ -5,6 +5,33 @@ use crate::quad;
 use std::fmt::Write;
 use std::rc::Rc;
 
+macro_rules! float_math {
+    ($op:expr, $value:expr, $rhs:expr) => {
+        match $op {
+            crate::ir::FloatMath::Exp => $value.exp(),
+            crate::ir::FloatMath::Ln => $value.ln(),
+            crate::ir::FloatMath::Log2 => $value.log2(),
+            crate::ir::FloatMath::Log10 => $value.log10(),
+            crate::ir::FloatMath::Sin => $value.sin(),
+            crate::ir::FloatMath::Cos => $value.cos(),
+            crate::ir::FloatMath::Tan => $value.tan(),
+            crate::ir::FloatMath::Asin => $value.asin(),
+            crate::ir::FloatMath::Acos => $value.acos(),
+            crate::ir::FloatMath::Atan => $value.atan(),
+            crate::ir::FloatMath::Sinh => $value.sinh(),
+            crate::ir::FloatMath::Cosh => $value.cosh(),
+            crate::ir::FloatMath::Tanh => $value.tanh(),
+            crate::ir::FloatMath::Floor => $value.floor(),
+            crate::ir::FloatMath::Ceil => $value.ceil(),
+            crate::ir::FloatMath::Round => $value.round(),
+            crate::ir::FloatMath::Trunc => $value.trunc(),
+            crate::ir::FloatMath::Pow => $value.powf($rhs),
+            crate::ir::FloatMath::Atan2 => $value.atan2($rhs),
+            crate::ir::FloatMath::Hypot => $value.hypot($rhs),
+        }
+    };
+}
+
 pub(super) fn evaluate(
     op: PrimitiveOp,
     args: &[Expression],
@@ -70,6 +97,22 @@ pub(super) fn evaluate(
         (Sqrt, [Value::F32(value)]) => Value::F32(value.sqrt()),
         (Sqrt, [Value::F64(value)]) => Value::F64(value.sqrt()),
         (Sqrt, [Value::F128(value)]) => Value::F128(quad::sqrt(*value)),
+        (FloatMath(op), [Value::F32(value), rest @ ..]) => {
+            let rhs = match rest {
+                [Value::F32(v)] => *v,
+                [] => 0.0,
+                _ => unreachable!(),
+            };
+            Value::F32(float_math!(op, *value, rhs))
+        }
+        (FloatMath(op), [Value::F64(value), rest @ ..]) => {
+            let rhs = match rest {
+                [Value::F64(v)] => *v,
+                [] => 0.0,
+                _ => unreachable!(),
+            };
+            Value::F64(float_math!(op, *value, rhs))
+        }
         (IsNan, [Value::F32(value)]) => Value::Boolean(value.is_nan()),
         (IsNan, [Value::F64(value)]) => Value::Boolean(value.is_nan()),
         (IsNan, [Value::F128(value)]) => Value::Boolean(quad::is_nan(*value)),

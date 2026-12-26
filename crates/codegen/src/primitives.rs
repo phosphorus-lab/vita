@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::sync::OnceLock;
 
-use vita_core::ir::{Binary, ExpressionKind, OctetOp, PrimitiveOp};
+use vita_core::ir::{Binary, ExpressionKind, FloatMath, OctetOp, PrimitiveOp};
 
 use super::{Emitter, Expression, FailureKind, Scalar, Span, scalars};
 
@@ -12,6 +12,49 @@ pub(super) fn emit_sqrt_declarations(output: &mut String, used: [bool; 3]) {
             writeln!(output, "declare {format} @{name}({format})").unwrap();
         }
     }
+}
+
+pub(super) fn emit_math_declarations(
+    output: &mut String,
+    used: &std::collections::BTreeSet<(FloatMath, u32)>,
+) {
+    for &(op, bits) in used {
+        let (name, binary) = math_symbol(op, bits);
+        let format = scalars::float_type(bits);
+        let parameters = if binary {
+            format!("{format}, {format}")
+        } else {
+            format.into()
+        };
+        writeln!(output, "declare {format} @{name}({parameters})").unwrap();
+    }
+}
+
+fn math_symbol(op: FloatMath, bits: u32) -> (String, bool) {
+    let (base, binary) = match op {
+        FloatMath::Exp => ("exp", false),
+        FloatMath::Ln => ("log", false),
+        FloatMath::Log2 => ("log2", false),
+        FloatMath::Log10 => ("log10", false),
+        FloatMath::Sin => ("sin", false),
+        FloatMath::Cos => ("cos", false),
+        FloatMath::Tan => ("tan", false),
+        FloatMath::Asin => ("asin", false),
+        FloatMath::Acos => ("acos", false),
+        FloatMath::Atan => ("atan", false),
+        FloatMath::Sinh => ("sinh", false),
+        FloatMath::Cosh => ("cosh", false),
+        FloatMath::Tanh => ("tanh", false),
+        FloatMath::Floor => ("floor", false),
+        FloatMath::Ceil => ("ceil", false),
+        FloatMath::Round => ("round", false),
+        FloatMath::Trunc => ("trunc", false),
+        FloatMath::Pow => ("pow", true),
+        FloatMath::Atan2 => ("atan2", true),
+        FloatMath::Hypot => ("hypot", true),
+    };
+    let suffix = if bits == 32 { "f" } else { "" };
+    (format!("{base}{suffix}"), binary)
 }
 
 fn sqrt_declaration(bits: u32) -> (&'static str, &'static str) {
@@ -195,6 +238,19 @@ impl Emitter<'_, '_> {
                 let value = self.value(format!("bitcast i{bits} {} to {format}", values[0]));
                 let root = self.value(format!("call {format} @{name}({format} {value})"));
                 self.value(format!("bitcast {format} {root} to i{bits}"))
+            }
+            PrimitiveOp::FloatMath(op) => {
+                let bits = args[0].ty.scalar().unwrap().bits();
+                self.globals.primitive_math.insert((op, bits));
+                let (name, _) = math_symbol(op, bits);
+                let format = scalars::float_type(bits);
+                let mut operands = Vec::with_capacity(values.len());
+                for value in &values {
+                    let converted = self.value(format!("bitcast i{bits} {value} to {format}"));
+                    operands.push(format!("{format} {converted}"));
+                }
+                let result = self.value(format!("call {format} @{name}({})", operands.join(", ")));
+                self.value(format!("bitcast {format} {result} to i{bits}"))
             }
             PrimitiveOp::IsNan | PrimitiveOp::IsFinite => {
                 let bits = args[0].ty.scalar().unwrap().bits();
