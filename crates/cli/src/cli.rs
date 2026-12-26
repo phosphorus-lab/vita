@@ -42,6 +42,8 @@ Additional commands:
   vitac emit-llvm <file> [-o <file>] Emit LLVM IR.
   vitac gpu <file> <function> <nvidia|amd> <architecture> <output> [--emit-llvm]
                                      Compile a device-resident elementwise GPU kernel.
+  vitac gpu-run <file> <function> <nvidia|amd> <architecture> <output.bin> <input.bin>...
+                                     Compile and run a GPU kernel with binary float buffers.
   vitac proofs <file>                Show verified optimizations.
   vitac build <file> [options]       Compile a program.";
 
@@ -63,13 +65,19 @@ fn main() -> ExitCode {
             println!("vitac {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        [command, rest @ ..] if command == "gpu" => match vita::gpu::command(rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                eprintln!("{message}");
-                ExitCode::FAILURE
+        [command, rest @ ..] if matches!(command.as_str(), "gpu" | "gpu-run") => {
+            match if command == "gpu" {
+                vita::gpu::command(rest)
+            } else {
+                vita::gpu::run_command(rest)
+            } {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         [command, source] if command == "lex" => tokens(source),
         [command, ..]
             if matches!(

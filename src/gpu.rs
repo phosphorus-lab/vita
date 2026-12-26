@@ -5,6 +5,12 @@
 use crate::ir::{Binary, Expression, ExpressionKind, Function, Program, Scalar, Statement, Type};
 use std::fmt::Write;
 use std::path::Path;
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+mod runtime;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
@@ -136,6 +142,33 @@ impl Kernel<'_> {
 /// element from each input buffer into one element in the output buffer.
 /// The caller supplies device buffers of `count` elements and a 1D launch.
 pub fn emit(program: &Program, name: &str, target: Target) -> Result<String, String> {
+    Ok(emit_kernel(program, name, target)?.ir)
+}
+
+struct KernelCode {
+    ir: String,
+    /// Byte widths of the scalar device buffers in source parameter order.
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            target_endian = "little"
+        )),
+        allow(dead_code)
+    )]
+    input_widths: Vec<usize>,
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            target_endian = "little"
+        )),
+        allow(dead_code)
+    )]
+    output_width: usize,
+}
+
+fn emit_kernel(program: &Program, name: &str, target: Target) -> Result<KernelCode, String> {
     // Library compilation assigns a namespace after loading the imports. Each
     // loaded module contributes one source file; the root gets the last ID.
     let root_symbol = format!("#m{}.{name}", program.source_files.len().saturating_sub(1));
@@ -209,7 +242,19 @@ pub fn emit(program: &Program, name: &str, target: Target) -> Result<String, Str
     } else {
         kernel.ir.push_str(" }\n");
     }
-    Ok(kernel.ir)
+    let width = |ty: &Type| match ty {
+        Type::Scalar(Scalar::Float(bits)) => (*bits / 8) as usize,
+        _ => unreachable!("checked GPU float buffer signature"),
+    };
+    Ok(KernelCode {
+        ir: kernel.ir,
+        input_widths: function
+            .parameters
+            .iter()
+            .map(|&id| width(&function.locals[id].ty))
+            .collect(),
+        output_width: width(&function.result),
+    })
 }
 
 /// Compile a declarations-only Vita module into a PTX or HSA code object.
@@ -220,7 +265,21 @@ pub fn command(args: &[String]) -> Result<(), String> {
                 .into(),
         );
     };
-    let target = match target.as_str() {
+    let target = parse_target(target, arch)?;
+    let llvm_only = match rest {
+        [] => false,
+        [option] if option == "--emit-llvm" => true,
+        _ => return Err("expected optional --emit-llvm".into()),
+    };
+    let code = compile_source(Path::new(source), name, target, Path::new(output))?;
+    if llvm_only {
+        return std::fs::write(output, code.ir).map_err(|error| error.to_string());
+    }
+    compile_device(&code.ir, target, arch, Path::new(output))
+}
+
+fn parse_target(target: &str, arch: &str) -> Result<Target, String> {
+    let target = match target {
         "nvidia" => Target::Nvidia,
         "amd" => Target::Amd,
         _ => return Err("GPU target must be nvidia or amd".into()),
@@ -238,14 +297,16 @@ pub fn command(args: &[String]) -> Result<(), String> {
     {
         return Err(format!("GPU architecture must begin with {arch_prefix}"));
     }
-    let llvm_only = match rest {
-        [] => false,
-        [option] if option == "--emit-llvm" => true,
-        _ => return Err("expected optional --emit-llvm".into()),
-    };
-    let path = Path::new(source);
+    Ok(target)
+}
+
+fn compile_source(
+    path: &Path,
+    name: &str,
+    target: Target,
+    destination: &Path,
+) -> Result<KernelCode, String> {
     let source_file = path.canonicalize().map_err(|error| error.to_string())?;
-    let destination = Path::new(output);
     if destination
         .canonicalize()
         .is_ok_and(|file| file == source_file)
@@ -255,11 +316,92 @@ pub fn command(args: &[String]) -> Result<(), String> {
     let contents = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     let program = crate::redesign_prepare::compile_path(path, &contents, Some(destination), true)
         .map_err(|error| error.to_string())?;
-    let ir = emit(&program, name, target)?;
-    if llvm_only {
-        return std::fs::write(output, ir).map_err(|error| error.to_string());
+    emit_kernel(&program, name, target)
+}
+
+/// Compile and run a checked GPU worker on the first device. Each input file
+/// contains consecutive little-endian IEEE float values of its parameter type.
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+pub fn run_command(args: &[String]) -> Result<(), String> {
+    let [source, name, target, arch, output, input_paths @ ..] = args else {
+        return Err("usage: vitac gpu-run <file> <function> <nvidia|amd> <architecture> <output.bin> <input.bin>...".into());
+    };
+    let target = parse_target(target, arch)?;
+    let output = Path::new(output);
+    let code = compile_source(Path::new(source), name, target, output)?;
+    if input_paths.len() != code.input_widths.len() {
+        return Err(format!(
+            "GPU function requires {} input files; received {}",
+            code.input_widths.len(),
+            input_paths.len()
+        ));
     }
-    compile_device(&ir, target, arch, Path::new(output))
+    let output_file = output.canonicalize().ok();
+    let mut input = Vec::new();
+    let mut count = None;
+    for (index, (path, width)) in input_paths.iter().zip(&code.input_widths).enumerate() {
+        let file = Path::new(path)
+            .canonicalize()
+            .map_err(|error| format!("{path}: {error}"))?;
+        if output_file.as_ref() == Some(&file) {
+            return Err("refusing to overwrite an input file".into());
+        }
+        let bytes = std::fs::read(file).map_err(|error| format!("{path}: {error}"))?;
+        if bytes.len() % width != 0 {
+            return Err(format!(
+                "GPU input {index} byte length must be a multiple of {width}"
+            ));
+        }
+        let elements = bytes.len() / width;
+        if count.is_some_and(|count| count != elements) {
+            return Err("GPU inputs must have the same element count".into());
+        }
+        count = Some(elements);
+        input.push(bytes);
+    }
+    // The checked compiler requires at least one argument. The launcher uses
+    // a fixed 256-wide block and the grid dimension is 32-bit on both drivers.
+    let count = count.expect("nonempty checked GPU signature");
+    let blocks = u32::try_from(count.div_ceil(256))
+        .map_err(|_| "GPU launch exceeds 32-bit grid size".to_string())?;
+    let output_size = count
+        .checked_mul(code.output_width)
+        .ok_or_else(|| "GPU output byte length overflows".to_string())?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(output_size)
+        .map_err(|error| format!("cannot allocate GPU result: {error}"))?;
+    result.resize(output_size, 0);
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = crate::incremental::TempDir::new(parent)?;
+    if count != 0 {
+        let artifact = temp.0.join(if target == Target::Nvidia {
+            "kernel.ptx"
+        } else {
+            "kernel.hsaco"
+        });
+        compile_device(&code.ir, target, arch, &artifact)?;
+        runtime::launch(target, &artifact, &input, count as u64, blocks, &mut result)?;
+    }
+    let result_path = temp.0.join("result.bin");
+    std::fs::write(&result_path, result).map_err(|error| error.to_string())?;
+    std::fs::rename(&result_path, output).map_err(|error| error.to_string())
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+)))]
+pub fn run_command(_: &[String]) -> Result<(), String> {
+    Err("GPU launcher requires a 64-bit little-endian Linux host".into())
 }
 
 #[cfg(target_os = "linux")]

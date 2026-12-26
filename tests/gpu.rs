@@ -151,3 +151,58 @@ fn declaration_module_selects_its_own_worker_after_imports() {
             .contains("refusing to overwrite")
     );
 }
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+#[test]
+fn launcher_validates_input_count_and_width_before_loading_driver() {
+    let scratch = Scratch::new();
+    let source = scratch.0.join("worker.vita");
+    let output = scratch.0.join("result.bin");
+    let left = scratch.0.join("left.bin");
+    let right = scratch.0.join("right.bin");
+    std::fs::write(&source, WORKER).unwrap();
+    std::fs::write(&left, [1, 2, 3]).unwrap();
+    std::fs::write(&right, [0; 4]).unwrap();
+    let args = [
+        source.to_str().unwrap(),
+        "affine",
+        "nvidia",
+        "sm_80",
+        output.to_str().unwrap(),
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+    ]
+    .map(str::to_owned);
+    assert!(
+        gpu::run_command(&args[..6])
+            .unwrap_err()
+            .contains("requires 2 input")
+    );
+    assert!(
+        gpu::run_command(&args)
+            .unwrap_err()
+            .contains("multiple of 4")
+    );
+    std::fs::write(&left, [0; 8]).unwrap();
+    assert!(
+        gpu::run_command(&args)
+            .unwrap_err()
+            .contains("same element count")
+    );
+    assert!(!output.exists());
+    std::fs::write(&left, []).unwrap();
+    std::fs::write(&right, []).unwrap();
+    gpu::run_command(&args).unwrap();
+    assert!(std::fs::read(&output).unwrap().is_empty());
+    let mut overwrite = args;
+    overwrite[4] = left.to_str().unwrap().to_owned();
+    assert!(
+        gpu::run_command(&overwrite)
+            .unwrap_err()
+            .contains("refusing to overwrite an input")
+    );
+}
