@@ -131,3 +131,21 @@ pub(crate) fn decode(bits: u16, scalar: Scalar) -> f32 {
     };
     (sign * magnitude) as f32
 }
+
+/// Round the integer in integer space before widening to binary64. This
+/// preserves a single rounding even when the source exceeds 53 bits.
+pub(crate) fn from_integer(value: i128, scalar: Scalar) -> f32 {
+    let (fraction_bits, _, _) = layout(scalar);
+    let magnitude = value.unsigned_abs();
+    let shift = (u128::BITS - magnitude.leading_zeros()).saturating_sub(fraction_bits as u32 + 1);
+    let mut significand = magnitude >> shift;
+    if shift != 0 {
+        let remainder = magnitude - (significand << shift);
+        let midpoint = 1u128 << (shift - 1);
+        if remainder > midpoint || remainder == midpoint && significand & 1 == 1 {
+            significand += 1;
+        }
+    }
+    let rounded = significand as f64 * 2f64.powi(shift as i32);
+    round(if value < 0 { -rounded } else { rounded }, scalar)
+}

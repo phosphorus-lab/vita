@@ -44,3 +44,52 @@ fn scientific_functions_reject_unsupported_types_and_arity() {
     assert_error("print(2.0f32.pow(2.0f64));");
     assert_error("print(2.0f32.pow());");
 }
+
+#[test]
+fn narrow_methods_round_host_binary64_results_to_the_declared_type() {
+    let mut source = String::new();
+    for ty in ["f16", "bf16"] {
+        source.push_str(&format!(
+            r#"
+            fn check_{ty}(x: {ty}) {{
+                print(9.0{ty}.sqrt() == 3.0{ty});
+                print(x.sqrt() == {ty}::from(f64::from(x).sqrt()));
+                print((-1.0{ty}).sqrt().is_nan());
+                print(!(-0.0{ty}).sqrt().is_nan());
+                print(1.0{ty} / (-0.0{ty}).sqrt() < 0.0{ty});
+                print((1.0{ty} / 0.0{ty}).sqrt() == 1.0{ty} / 0.0{ty});
+                print(x.exp() == {ty}::from(f64::from(x).exp()));
+                print(x.ln() == {ty}::from(f64::from(x).ln()));
+                print(8.0{ty}.log2() == 3.0{ty});
+                print(100.0{ty}.log10() == 2.0{ty});
+                print(x.sin() == {ty}::from(f64::from(x).sin()));
+                print(x.cos() == {ty}::from(f64::from(x).cos()));
+                print(x.tan() == {ty}::from(f64::from(x).tan()));
+                print(x.asin() == {ty}::from(f64::from(x).asin()));
+                print(x.acos() == {ty}::from(f64::from(x).acos()));
+                print(x.atan() == {ty}::from(f64::from(x).atan()));
+                print(x.sinh() == {ty}::from(f64::from(x).sinh()));
+                print(x.cosh() == {ty}::from(f64::from(x).cosh()));
+                print(x.tanh() == {ty}::from(f64::from(x).tanh()));
+                print((-1.25{ty}).floor() == -2.0{ty});
+                print((-1.25{ty}).ceil() == -1.0{ty});
+                print((-1.5{ty}).round() == -2.0{ty});
+                print((-1.5{ty}).trunc() == -1.0{ty});
+                print(2.0{ty}.pow(8.0{ty}) == 256.0{ty});
+                print(x.atan2(0.5{ty}) == {ty}::from(f64::from(x).atan2(0.5f64)));
+                print(3.0{ty}.hypot(4.0{ty}) == 5.0{ty});
+                print((-1.0{ty}).ln().is_nan());
+                print(!0.0{ty}.ln().is_finite());
+                print(!(1000.0{ty}).exp().is_finite());
+            }}
+            check_{ty}(0.5{ty});
+        "#
+        ));
+    }
+    source.push_str(
+        "print(5.9604644775390625e-8f16.sqrt() == 0.000244140625f16);
+print(9.183549615799121e-41bf16.sqrt() == bf16::from(9.183549615799121e-41f64.sqrt()));
+",
+    );
+    assert_output(&source, &"true\n".repeat(60));
+}

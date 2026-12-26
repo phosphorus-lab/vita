@@ -191,7 +191,7 @@ impl Checker<'_, '_> {
             let [argument] = arguments else {
                 return Err(Diagnostic::new(
                     span,
-                    format!("`{target}::from` expects one floating argument"),
+                    format!("`{target}::from` expects one numeric argument"),
                 ));
             };
             let value = self.scalar(argument, None)?;
@@ -199,10 +199,10 @@ impl Checker<'_, '_> {
                 return Ok(Some(value));
             }
             let source = value.ty.scalar().unwrap();
-            if !source.floating() || source == Scalar::Float(128) {
+            if !(source.integer() || source.floating()) || source == Scalar::Float(128) {
                 return Err(Diagnostic::new(
                     span,
-                    "float conversion requires f16, bf16, f32 or f64",
+                    "float conversion requires an integer, f16, bf16, f32 or f64",
                 ));
             }
             return Ok(Some(expression(
@@ -218,17 +218,18 @@ impl Checker<'_, '_> {
             let [argument] = arguments else {
                 return Err(Diagnostic::new(
                     span,
-                    format!("`{target}::from` expects one integer"),
+                    format!("`{target}::from` expects one numeric argument"),
                 ));
             };
             let value = self.scalar(argument, None)?;
             if expression_terminates(&value) {
                 return Ok(Some(value));
             }
-            if !value.ty.scalar().is_some_and(Scalar::integer) {
+            let source = value.ty.scalar().unwrap();
+            if !(source.integer() || source.floating()) || source == Scalar::Float(128) {
                 return Err(Diagnostic::new(
                     span,
-                    format!("`{target}::from` expects an integer"),
+                    format!("`{target}::from` expects an integer, f16, bf16, f32 or f64"),
                 ));
             }
             return Ok(Some(expression(
@@ -344,29 +345,65 @@ impl Checker<'_, '_> {
             (ty, "abs") if ty.signed() || ty.floating() => (Abs, vec![], ty),
             (ty, "min") if ty.integer() => (Min, vec![ty], ty),
             (ty, "max") if ty.integer() => (Max, vec![ty], ty),
-            (ty, "sqrt") if ty.floating() && !ty.narrow_float() => (Sqrt, vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "exp") => (FloatMath(ir::FloatMath::Exp), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "ln") => (FloatMath(ir::FloatMath::Ln), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "log2") => (FloatMath(ir::FloatMath::Log2), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "log10") => (FloatMath(ir::FloatMath::Log10), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "sin") => (FloatMath(ir::FloatMath::Sin), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "cos") => (FloatMath(ir::FloatMath::Cos), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "tan") => (FloatMath(ir::FloatMath::Tan), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "asin") => (FloatMath(ir::FloatMath::Asin), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "acos") => (FloatMath(ir::FloatMath::Acos), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "atan") => (FloatMath(ir::FloatMath::Atan), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "sinh") => (FloatMath(ir::FloatMath::Sinh), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "cosh") => (FloatMath(ir::FloatMath::Cosh), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "tanh") => (FloatMath(ir::FloatMath::Tanh), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "floor") => (FloatMath(ir::FloatMath::Floor), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "ceil") => (FloatMath(ir::FloatMath::Ceil), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "round") => (FloatMath(ir::FloatMath::Round), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "trunc") => (FloatMath(ir::FloatMath::Trunc), vec![], ty),
-            (ty @ Scalar::Float(32 | 64), "pow") => (FloatMath(ir::FloatMath::Pow), vec![ty], ty),
-            (ty @ Scalar::Float(32 | 64), "atan2") => {
+            (ty, "sqrt") if ty.floating() => (Sqrt, vec![], ty),
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "exp") => {
+                (FloatMath(ir::FloatMath::Exp), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "ln") => {
+                (FloatMath(ir::FloatMath::Ln), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "log2") => {
+                (FloatMath(ir::FloatMath::Log2), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "log10") => {
+                (FloatMath(ir::FloatMath::Log10), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "sin") => {
+                (FloatMath(ir::FloatMath::Sin), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "cos") => {
+                (FloatMath(ir::FloatMath::Cos), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "tan") => {
+                (FloatMath(ir::FloatMath::Tan), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "asin") => {
+                (FloatMath(ir::FloatMath::Asin), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "acos") => {
+                (FloatMath(ir::FloatMath::Acos), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "atan") => {
+                (FloatMath(ir::FloatMath::Atan), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "sinh") => {
+                (FloatMath(ir::FloatMath::Sinh), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "cosh") => {
+                (FloatMath(ir::FloatMath::Cosh), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "tanh") => {
+                (FloatMath(ir::FloatMath::Tanh), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "floor") => {
+                (FloatMath(ir::FloatMath::Floor), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "ceil") => {
+                (FloatMath(ir::FloatMath::Ceil), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "round") => {
+                (FloatMath(ir::FloatMath::Round), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "trunc") => {
+                (FloatMath(ir::FloatMath::Trunc), vec![], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "pow") => {
+                (FloatMath(ir::FloatMath::Pow), vec![ty], ty)
+            }
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "atan2") => {
                 (FloatMath(ir::FloatMath::Atan2), vec![ty], ty)
             }
-            (ty @ Scalar::Float(32 | 64), "hypot") => {
+            (ty @ (Scalar::Float(16 | 32 | 64) | Scalar::BFloat16), "hypot") => {
                 (FloatMath(ir::FloatMath::Hypot), vec![ty], ty)
             }
             (ty, "is_nan") if ty.floating() => (IsNan, vec![], Scalar::Bool),

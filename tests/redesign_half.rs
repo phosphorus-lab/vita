@@ -66,9 +66,9 @@ fn unsupported_operations_require_explicit_conversion() {
     for source in [
         "print(65520.0f16);",
         "print(1e99bf16);",
-        "print(f16::from(1));",
+        "print(f16::from(true));",
         "print(f16::from(1.0f128));",
-        "print(f16::from(1.0).sqrt());",
+        "print(f16::from(1.0).pow(2.0bf16));",
     ] {
         assert_error(source);
     }

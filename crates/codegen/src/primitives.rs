@@ -94,6 +94,38 @@ pub(super) fn emit_runtime(output: &mut String) {
 }
 
 impl Emitter<'_, '_> {
+    fn float_to_integer(
+        &mut self,
+        value: &str,
+        source: Scalar,
+        target: Scalar,
+        span: Span,
+    ) -> String {
+        let bits = target.bits();
+        let wide = self.float_convert(value, source, Scalar::Float(64));
+        let wide = self.value(format!("bitcast i64 {wide} to double"));
+        let upper = 2f64.powi(bits as i32 - i32::from(target.signed()));
+        let minimum = if target.signed() { -upper } else { 0.0 };
+        let lower = minimum - 1.0;
+        // LLVM fptosi/fptoui truncate toward zero. A source is valid when
+        // it is strictly above minimum - 1 and below maximum + 1. If
+        // binary64 cannot represent minimum - 1, minimum itself is the
+        // next representable boundary, and the comparison is inclusive.
+        let predicate = if lower == minimum { "oge" } else { "ogt" };
+        let above = self.value(format!(
+            "fcmp {predicate} double {wide}, 0x{:016X}",
+            lower.to_bits()
+        ));
+        let below = self.value(format!(
+            "fcmp olt double {wide}, 0x{:016X}",
+            upper.to_bits()
+        ));
+        let valid = self.value(format!("and i1 {above}, {below}"));
+        self.guard(&valid, FailureKind::Overflow, span);
+        let instruction = if target.signed() { "fptosi" } else { "fptoui" };
+        self.value(format!("{instruction} double {wide} to i{bits}"))
+    }
+
     fn integer_conversion(
         &mut self,
         input: &str,
@@ -192,7 +224,11 @@ impl Emitter<'_, '_> {
             }
             PrimitiveOp::IntegerConvert(target) => {
                 let source = args[0].ty.scalar().unwrap();
-                self.integer_conversion(&values[0], source, target, expression.span)
+                if source.floating() {
+                    self.float_to_integer(&values[0], source, target, expression.span)
+                } else {
+                    self.integer_conversion(&values[0], source, target, expression.span)
+                }
             }
 
             PrimitiveOp::ArrayRepeat => unreachable!("array repeat operands are not eager"),
@@ -238,25 +274,45 @@ impl Emitter<'_, '_> {
                 ))
             }
             PrimitiveOp::Sqrt => {
-                let bits = args[0].ty.scalar().unwrap().bits();
+                let source = args[0].ty.scalar().unwrap();
+                // A narrow square-root midpoint squared has at most
+                // 2p+2 significant bits (p <= 11). Binary64 precision
+                // distinguishes it from every different narrow input,
+                // so the final narrowing cannot misround the root.
+                let math_type = if source.narrow_float() {
+                    Scalar::Float(64)
+                } else {
+                    source
+                };
+                let bits = math_type.bits();
                 self.globals.primitive_sqrt[(bits.ilog2() - 5) as usize] = true;
                 let (name, format) = sqrt_declaration(bits);
-                let value = self.value(format!("bitcast i{bits} {} to {format}", values[0]));
+                let input = self.float_convert(&values[0], source, math_type);
+                let value = self.value(format!("bitcast i{bits} {input} to {format}"));
                 let root = self.value(format!("call {format} @{name}({format} {value})"));
-                self.value(format!("bitcast {format} {root} to i{bits}"))
+                let result = self.value(format!("bitcast {format} {root} to i{bits}"));
+                self.float_convert(&result, math_type, source)
             }
             PrimitiveOp::FloatMath(op) => {
-                let bits = args[0].ty.scalar().unwrap().bits();
+                let source = args[0].ty.scalar().unwrap();
+                let math_type = if source.narrow_float() {
+                    Scalar::Float(64)
+                } else {
+                    source
+                };
+                let bits = math_type.bits();
                 self.globals.primitive_math.insert((op, bits));
                 let (name, _) = math_symbol(op, bits);
                 let format = scalars::float_type(bits);
                 let mut operands = Vec::with_capacity(values.len());
                 for value in &values {
-                    let converted = self.value(format!("bitcast i{bits} {value} to {format}"));
+                    let input = self.float_convert(value, source, math_type);
+                    let converted = self.value(format!("bitcast i{bits} {input} to {format}"));
                     operands.push(format!("{format} {converted}"));
                 }
                 let result = self.value(format!("call {format} @{name}({})", operands.join(", ")));
-                self.value(format!("bitcast {format} {result} to i{bits}"))
+                let result = self.value(format!("bitcast {format} {result} to i{bits}"));
+                self.float_convert(&result, math_type, source)
             }
             PrimitiveOp::IsNan | PrimitiveOp::IsFinite => {
                 let bits = args[0].ty.scalar().unwrap().bits();

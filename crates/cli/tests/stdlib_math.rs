@@ -31,12 +31,18 @@ fn math_planet_exports_scientific_functions() {
         print((math::ln(math::e()) - 1.0).abs() < 0.000000001f64);
         print(math::pow(2.0, 10.0) == 1024.0f64);
         print(math::hypot(3.0, 4.0) == 5.0f64);
+        print(math::sqrt_f16(9.0f16) == 3.0f16);
+        print(math::sqrt_bf16(9.0bf16) == 3.0bf16);
+        print(math::pow_f16(2.0f16, 8.0f16) == 256.0f16);
+        print(math::pow_bf16(2.0bf16, 8.0bf16) == 256.0bf16);
+        print(math::ln_f32(math::exp_f32(0.0f32)) == 0.0f32);
+        print(math::sqrt_f128(9.0f128) == 3.0f128);
         "#,
     )
     .unwrap();
 
     let vitac = env!("CARGO_BIN_EXE_vitac");
-    let expected = "true\n".repeat(8);
+    let expected = "true\n".repeat(14);
     assert_eq!(
         output(Command::new(vitac).arg("run").arg(&source)).stdout,
         expected.as_bytes()

@@ -544,6 +544,9 @@ fn emit_module(
     }
     primitives::emit_sqrt_declarations(&mut output, globals.primitive_sqrt);
     primitives::emit_math_declarations(&mut output, &globals.primitive_math);
+    if globals.integer_narrow_float {
+        output.push_str(include_str!("integer_narrow_float.ll"));
+    }
     if globals.text_scalar {
         output.push_str(scalars::TEXT);
     }
@@ -831,6 +834,7 @@ struct Globals {
     octet_runtime: bool,
     scalar_result: bool,
     primitive_sqrt: [bool; 3],
+    integer_narrow_float: bool,
     primitive_math: std::collections::BTreeSet<(vita_core::ir::FloatMath, u32)>,
     print_i128: bool,
     print_float: bool,
@@ -3200,6 +3204,42 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
     fn float_convert(&mut self, value: &str, source: Scalar, target: Scalar) -> String {
         if source == target {
             return value.to_owned();
+        }
+        if source.integer() {
+            let bits = source.bits();
+            if target.narrow_float() {
+                self.globals.integer_narrow_float = true;
+                let extension = if source.signed() { "sext" } else { "zext" };
+                let wide = if bits == 128 {
+                    value.to_owned()
+                } else {
+                    self.value(format!("{extension} i{bits} {value} to i128"))
+                };
+                let (magnitude, negative) = if source.signed() {
+                    let negative = self.value(format!("icmp slt i128 {wide}, 0"));
+                    let flipped = self.value(format!("sub i128 0, {wide}"));
+                    let magnitude =
+                        self.value(format!("select i1 {negative}, i128 {flipped}, i128 {wide}"));
+                    (magnitude, negative)
+                } else {
+                    (wide, "false".to_owned())
+                };
+                let (fraction, bias) = if target == Scalar::BFloat16 {
+                    (7, 127)
+                } else {
+                    (10, 15)
+                };
+                return self.value(format!(
+                    "call i16 @__vita_integer_to_narrow(i128 {magnitude}, i1 {negative}, i128 {fraction}, i128 {bias})"
+                ));
+            }
+            let format = scalars::scalar_float_type(target);
+            let instruction = if source.signed() { "sitofp" } else { "uitofp" };
+            let converted = self.value(format!("{instruction} i{bits} {value} to {format}"));
+            return self.value(format!(
+                "bitcast {format} {converted} to i{}",
+                target.bits()
+            ));
         }
         let from = scalars::scalar_float_type(source);
         let to = scalars::scalar_float_type(target);

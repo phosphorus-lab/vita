@@ -40,6 +40,14 @@ pub(super) fn evaluate(
 ) -> Result<Value, RuntimeError> {
     use PrimitiveOp::*;
     if let FloatConvert(target) = op {
+        if let Value::Integer(value) = values[0] {
+            return Ok(match target {
+                ty if ty.narrow_float() => Value::Half(crate::half::from_integer(value, ty)),
+                Scalar::Float(32) => Value::F32(value as f32),
+                Scalar::Float(64) => Value::F64(value as f64),
+                _ => unreachable!("checked float target"),
+            });
+        }
         let wide = match values[0] {
             Value::Half(value) | Value::F32(value) => f64::from(value),
             Value::F64(value) => value,
@@ -53,7 +61,13 @@ pub(super) fn evaluate(
         });
     }
     if let IntegerConvert(scalar) = op {
-        return super::checked(Some(values[0].integer()), scalar, span).map(Value::Integer);
+        let value = match values[0] {
+            Value::Integer(value) => Some(value),
+            Value::Half(value) | Value::F32(value) => float_to_integer(f64::from(value), scalar),
+            Value::F64(value) => float_to_integer(value, scalar),
+            _ => unreachable!("checked integer conversion"),
+        };
+        return super::checked(value, scalar, span).map(Value::Integer);
     }
     if let Octets(op) = op {
         return super::octets::evaluate(op, values, span);
@@ -108,9 +122,24 @@ pub(super) fn evaluate(
         (Abs, [Value::F128(value)]) => Value::F128(value & i128::MAX),
         (Min, [Value::Integer(left), Value::Integer(right)]) => Value::Integer(*left.min(right)),
         (Max, [Value::Integer(left), Value::Integer(right)]) => Value::Integer(*left.max(right)),
+        (Sqrt, [Value::Half(value)]) => Value::Half(crate::half::round(
+            f64::from(*value).sqrt(),
+            args[0].ty.scalar().unwrap(),
+        )),
         (Sqrt, [Value::F32(value)]) => Value::F32(value.sqrt()),
         (Sqrt, [Value::F64(value)]) => Value::F64(value.sqrt()),
         (Sqrt, [Value::F128(value)]) => Value::F128(quad::sqrt(*value)),
+        (FloatMath(op), [Value::Half(value), rest @ ..]) => {
+            let rhs = match rest {
+                [Value::Half(value)] => f64::from(*value),
+                [] => 0.0,
+                _ => unreachable!(),
+            };
+            Value::Half(crate::half::round(
+                float_math!(op, f64::from(*value), rhs),
+                args[0].ty.scalar().unwrap(),
+            ))
+        }
         (FloatMath(op), [Value::F32(value), rest @ ..]) => {
             let rhs = match rest {
                 [Value::F32(v)] => *v,
@@ -334,4 +363,14 @@ fn char_offset(text: &str, index: usize) -> Option<usize> {
         .map(|(offset, _)| offset)
         .chain(std::iter::once(text.len()))
         .nth(index)
+}
+
+// Accept only a representable integer after truncation. In particular,
+// comparing against the exclusive power-of-two upper bound avoids
+// rounding i128::MAX upward when translating that bound to a float.
+fn float_to_integer(value: f64, target: Scalar) -> Option<i128> {
+    let truncated = value.trunc();
+    let upper = 2f64.powi(target.bits() as i32 - i32::from(target.signed()));
+    let lower = if target.signed() { -upper } else { 0.0 };
+    (truncated >= lower && truncated < upper).then_some(truncated as i128)
 }

@@ -33,3 +33,73 @@
 @fn pow(x: f64, y: f64) -> f64 { x.pow(y) }
 @fn atan2(x: f64, y: f64) -> f64 { x.atan2(y) }
 @fn hypot(x: f64, y: f64) -> f64 { x.hypot(y) }
+
+// Explicit precision variants keep the original binary64 functions compatible.
+@fn sqrt_f16(x: f16) -> f16 { x.sqrt() }
+@fn abs_f16(x: f16) -> f16 { x.abs() }
+@fn exp_f16(x: f16) -> f16 { x.exp() }
+@fn ln_f16(x: f16) -> f16 { x.ln() }
+@fn log2_f16(x: f16) -> f16 { x.log2() }
+@fn log10_f16(x: f16) -> f16 { x.log10() }
+@fn sin_f16(x: f16) -> f16 { x.sin() }
+@fn cos_f16(x: f16) -> f16 { x.cos() }
+@fn tan_f16(x: f16) -> f16 { x.tan() }
+@fn asin_f16(x: f16) -> f16 { x.asin() }
+@fn acos_f16(x: f16) -> f16 { x.acos() }
+@fn atan_f16(x: f16) -> f16 { x.atan() }
+@fn sinh_f16(x: f16) -> f16 { x.sinh() }
+@fn cosh_f16(x: f16) -> f16 { x.cosh() }
+@fn tanh_f16(x: f16) -> f16 { x.tanh() }
+@fn floor_f16(x: f16) -> f16 { x.floor() }
+@fn ceil_f16(x: f16) -> f16 { x.ceil() }
+@fn round_f16(x: f16) -> f16 { x.round() }
+@fn trunc_f16(x: f16) -> f16 { x.trunc() }
+@fn pow_f16(x: f16, y: f16) -> f16 { x.pow(y) }
+@fn atan2_f16(x: f16, y: f16) -> f16 { x.atan2(y) }
+@fn hypot_f16(x: f16, y: f16) -> f16 { x.hypot(y) }
+@fn sqrt_bf16(x: bf16) -> bf16 { x.sqrt() }
+@fn abs_bf16(x: bf16) -> bf16 { x.abs() }
+@fn exp_bf16(x: bf16) -> bf16 { x.exp() }
+@fn ln_bf16(x: bf16) -> bf16 { x.ln() }
+@fn log2_bf16(x: bf16) -> bf16 { x.log2() }
+@fn log10_bf16(x: bf16) -> bf16 { x.log10() }
+@fn sin_bf16(x: bf16) -> bf16 { x.sin() }
+@fn cos_bf16(x: bf16) -> bf16 { x.cos() }
+@fn tan_bf16(x: bf16) -> bf16 { x.tan() }
+@fn asin_bf16(x: bf16) -> bf16 { x.asin() }
+@fn acos_bf16(x: bf16) -> bf16 { x.acos() }
+@fn atan_bf16(x: bf16) -> bf16 { x.atan() }
+@fn sinh_bf16(x: bf16) -> bf16 { x.sinh() }
+@fn cosh_bf16(x: bf16) -> bf16 { x.cosh() }
+@fn tanh_bf16(x: bf16) -> bf16 { x.tanh() }
+@fn floor_bf16(x: bf16) -> bf16 { x.floor() }
+@fn ceil_bf16(x: bf16) -> bf16 { x.ceil() }
+@fn round_bf16(x: bf16) -> bf16 { x.round() }
+@fn trunc_bf16(x: bf16) -> bf16 { x.trunc() }
+@fn pow_bf16(x: bf16, y: bf16) -> bf16 { x.pow(y) }
+@fn atan2_bf16(x: bf16, y: bf16) -> bf16 { x.atan2(y) }
+@fn hypot_bf16(x: bf16, y: bf16) -> bf16 { x.hypot(y) }
+@fn sqrt_f32(x: f32) -> f32 { x.sqrt() }
+@fn abs_f32(x: f32) -> f32 { x.abs() }
+@fn exp_f32(x: f32) -> f32 { x.exp() }
+@fn ln_f32(x: f32) -> f32 { x.ln() }
+@fn log2_f32(x: f32) -> f32 { x.log2() }
+@fn log10_f32(x: f32) -> f32 { x.log10() }
+@fn sin_f32(x: f32) -> f32 { x.sin() }
+@fn cos_f32(x: f32) -> f32 { x.cos() }
+@fn tan_f32(x: f32) -> f32 { x.tan() }
+@fn asin_f32(x: f32) -> f32 { x.asin() }
+@fn acos_f32(x: f32) -> f32 { x.acos() }
+@fn atan_f32(x: f32) -> f32 { x.atan() }
+@fn sinh_f32(x: f32) -> f32 { x.sinh() }
+@fn cosh_f32(x: f32) -> f32 { x.cosh() }
+@fn tanh_f32(x: f32) -> f32 { x.tanh() }
+@fn floor_f32(x: f32) -> f32 { x.floor() }
+@fn ceil_f32(x: f32) -> f32 { x.ceil() }
+@fn round_f32(x: f32) -> f32 { x.round() }
+@fn trunc_f32(x: f32) -> f32 { x.trunc() }
+@fn pow_f32(x: f32, y: f32) -> f32 { x.pow(y) }
+@fn atan2_f32(x: f32, y: f32) -> f32 { x.atan2(y) }
+@fn hypot_f32(x: f32, y: f32) -> f32 { x.hypot(y) }
+@fn sqrt_f128(x: f128) -> f128 { x.sqrt() }
+@fn abs_f128(x: f128) -> f128 { x.abs() }
