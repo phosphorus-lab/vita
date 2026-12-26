@@ -85,9 +85,15 @@ fn kind(scalar: Scalar) -> u32 {
     }
 }
 
-pub(super) fn emit_runtime(output: &mut String) {
+pub(super) fn emit_runtime(output: &mut String, quad: bool) {
     static IR: OnceLock<String> = OnceLock::new();
     output.push_str(include_str!("primitive_abi.ll"));
+    if quad {
+        output.push_str(include_str!("primitive_quad_abi.ll"));
+    } else {
+        // No checked primitive in this module has a binary128 argument.
+        output.push_str("\ndefine internal i128 @__vita_raw_parse_quad(ptr %text, ptr %end) {\n  unreachable\n}\ndefine internal i32 @__vita_raw_format_quad(ptr %out, i128 %bits) {\n  unreachable\n}\n");
+    }
     output.push_str(super::host_services::hex_kernel());
     output.push_str(include_str!("hex_native.ll"));
     output.push_str(IR.get_or_init(|| crate::bootstrap::modules::PRIMITIVES.lower()));
@@ -722,6 +728,7 @@ impl Emitter<'_, '_> {
 
     fn primitive_parse(&mut self, text: &str, scalar: Scalar) -> String {
         self.use_primitive_runtime();
+        self.globals.primitive_quad |= scalar == Scalar::Float(128);
         let (low, high) = self.split_primitive(text);
         let slot = self.primitive_slot("i128".into());
         let bits = scalar.bits();
@@ -800,6 +807,9 @@ impl Emitter<'_, '_> {
 
     fn primitive_format(&mut self, args: &[Expression], values: &[String]) -> String {
         self.use_primitive_runtime();
+        self.globals.primitive_quad |= args
+            .iter()
+            .any(|arg| arg.ty.scalar() == Some(Scalar::Float(128)));
         if args.iter().all(|arg| {
             let scalar = arg.ty.scalar().unwrap();
             scalar == Scalar::Str || scalar.integer() && (scalar.bits() <= 64 || scalar.signed())

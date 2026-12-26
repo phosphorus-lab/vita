@@ -526,14 +526,14 @@ fn emit_module(
     if globals.print_float {
         output.push_str(scalars::PRINT_FLOAT);
     }
-    if globals.print_f128 || globals.primitive_runtime {
+    if globals.print_f128 || globals.primitive_quad {
         output.push_str("\ndeclare i32 @strfromf128(ptr, i64, ptr, fp128)\n");
     }
     if globals.print_f128 {
         output.push_str(include_str!("quad.ll"));
     }
     if globals.primitive_runtime {
-        primitives::emit_runtime(&mut output);
+        primitives::emit_runtime(&mut output, globals.primitive_quad);
     }
     if globals.unicode_case {
         output.push_str(include_str!(concat!(env!("OUT_DIR"), "/unicode_case.ll")));
@@ -830,6 +830,7 @@ struct Globals {
     clock_nanosleep: bool,
     read_input: bool,
     primitive_runtime: bool,
+    primitive_quad: bool,
     unicode_case: bool,
     octet_runtime: bool,
     scalar_result: bool,

@@ -2,13 +2,11 @@
 ; boundary provides the target representations and libc IEEE conversions.
 declare float @strtof(ptr, ptr)
 declare double @strtod(ptr, ptr)
-declare fp128 @strtof128(ptr, ptr)
 declare i32 @snprintf(ptr, i64, ptr, ...)
 
 @.vita.primitive.midpoint = private constant [7 x i8] c"%.150f\00"
 @.vita.primitive.f32 = private constant [5 x i8] c"%.8e\00"
 @.vita.primitive.f64 = private constant [6 x i8] c"%.16e\00"
-@.vita.primitive.f128 = private constant [6 x i8] c"%.35e\00"
 
 define internal void @__vita_raw_store_byte(i64 %address, i64 %value) {
   %ptr = inttoptr i64 %address to ptr
@@ -134,8 +132,7 @@ half:
   %half.wide = zext i16 %half.bits to i128
   br label %done
 quad:
-  %quad.value = call fp128 @strtof128(ptr %text, ptr %end)
-  %quad.bits = bitcast fp128 %quad.value to i128
+  %quad.bits = call i128 @__vita_raw_parse_quad(ptr %text, ptr %end)
   br label %done
 done:
   %bits = phi i128 [%single.wide, %single], [%double.wide, %double], [%quad.bits, %quad], [%brain.wide, %brain], [%half.wide, %half]
@@ -162,8 +159,7 @@ double:
   %double.size = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %out, i64 64, ptr @.vita.primitive.f64, double %double.value)
   br label %done
 quad:
-  %quad.value = bitcast i128 %bits to fp128
-  %quad.size = call i32 @strfromf128(ptr %out, i64 64, ptr @.vita.primitive.f128, fp128 %quad.value)
+  %quad.size = call i32 @__vita_raw_format_quad(ptr %out, i128 %bits)
   br label %done
 done:
   %size = phi i32 [%single.size, %single], [%double.size, %double], [%quad.size, %quad]

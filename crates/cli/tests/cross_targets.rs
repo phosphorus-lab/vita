@@ -47,18 +47,41 @@ fn cross_targets_emit_the_requested_object_formats() {
 fn cross_targets_reject_unported_host_operations_before_emission() {
     let scratch = Scratch::new();
     let source = scratch.0.join("main.vita");
-    fs::write(&source, "#stdlib::file; fn main() { print(file::cwd()); }").unwrap();
     let object = scratch.0.join("main.o");
-    let result = Command::new(env!("CARGO_BIN_EXE_vitac"))
-        .args(["--target=aarch64-apple-darwin", "-c"])
-        .arg(&source)
-        .arg("-o")
-        .arg(&object)
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("portable target"));
-    assert!(!object.exists());
+    for (target, program) in [
+        (
+            "aarch64-apple-darwin",
+            r#"#stdlib::file; fn main() { print(file::read("data")); }"#,
+        ),
+        (
+            "aarch64-apple-darwin",
+            "#stdlib::process; print(process::executable());",
+        ),
+        (
+            "x86_64-pc-windows-msvc",
+            "#stdlib::process; print(process::arg(0));",
+        ),
+        (
+            "aarch64-unknown-linux-gnu",
+            r#"#stdlib::process; print(process::run("echo", ["hello"]));"#,
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .args(["--target", target, "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("portable target"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!object.exists());
+    }
 }
 
 #[test]
@@ -132,5 +155,205 @@ fn aarch64_code_executes_checked_arithmetic_under_qemu_when_available() {
         if expected == 70 {
             assert!(String::from_utf8_lossy(&run.stderr).contains("integer overflow"));
         }
+    }
+}
+
+#[test]
+fn portable_text_input_and_selected_services_emit_real_objects() {
+    let scratch = Scratch::new();
+    let source = scratch.0.join("main.vita");
+    let common = r#"
+        #stdlib::{io, process, string, bytes};
+        fn main() {
+            print(str::format("{} {}", 1.25f32, "ไทย".upper()));
+            print(bytes::Buffer::from_utf8("text").to_hex());
+            f16::parse("1.5") => { Ok(v) => print(v), Err(e) => print(e), };
+            io::readln() => { Ok(v) => print(v), Err(e) => print(e), };
+            io::read() => { Ok(v) => print(v), Err(e) => print(e), };
+            process::error("test");
+        }
+    "#;
+    let posix = r#"
+        #stdlib::{file, env, process, time, random};
+        fn main() {
+            print(file::cwd());
+            print(file::absolute("."));
+            print(env::set("VITA_TEST", "value"));
+            print(process::arg(0));
+            print(time::now_ns() > 0);
+            print(time::monotonic_ns() > 0);
+            print(time::sleep_ns(1000));
+            random::secure_hex(3) => { Ok(v) => print(v.byte_len()), Err(e) => print(e), };
+        }
+    "#;
+    for target in [
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ] {
+        let object = scratch.0.join(format!("{target}.o"));
+        let ir = scratch.0.join(format!("{target}.ll"));
+        for (index, program) in [common, posix].into_iter().enumerate() {
+            if target.contains("windows") && index == 1 {
+                continue;
+            }
+            fs::write(&source, program).unwrap();
+            for mode in ["-O0", "-O2"] {
+                let built = Command::new(env!("CARGO_BIN_EXE_vitac"))
+                    .args(["--target", target, "-c", mode])
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&object)
+                    .output()
+                    .unwrap();
+                assert!(
+                    built.status.success(),
+                    "{target}: {}",
+                    String::from_utf8_lossy(&built.stderr)
+                );
+                let emitted = Command::new(env!("CARGO_BIN_EXE_vitac"))
+                    .args(["emit-llvm", "--target", target])
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&ir)
+                    .output()
+                    .unwrap();
+                assert!(
+                    emitted.status.success(),
+                    "{target}: {}",
+                    String::from_utf8_lossy(&emitted.stderr)
+                );
+                assert!(
+                    Command::new("opt")
+                        .args(["-passes=verify", "-disable-output"])
+                        .arg(&ir)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            let ir = fs::read_to_string(&ir).unwrap();
+            assert!(
+                !ir.contains("@posix_spawnp"),
+                "unused application services must not leak through"
+            );
+            if target.contains("windows") {
+                assert!(ir.contains("@__acrt_iob_func"));
+                assert!(ir.contains("@__stdio_common_vsprintf"));
+                assert!(ir.contains("@__vita_binary_streams"));
+                assert!(!ir.contains("declare i64 @getline"));
+            }
+            if target.contains("apple") && index == 1 {
+                assert!(ir.contains("@__vita_clock_gettime"));
+                assert!(ir.contains("@getentropy"));
+                assert!(ir.contains("@__error"));
+            }
+        }
+    }
+}
+
+#[test]
+fn aarch64_hosted_services_execute_against_a_real_glibc_sysroot_when_available() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let Some(sysroot) = std::env::var_os("VITA_AARCH64_SYSROOT") else {
+        return;
+    };
+    let Some(loader_root) = std::env::var_os("VITA_AARCH64_LOADER_ROOT") else {
+        return;
+    };
+    let scratch = Scratch::new();
+    let source = scratch.0.join("hosted.vita");
+    fs::write(&source, r#"
+        #stdlib::{file, env, process, time, random, io, bytes};
+        fn require(ok: bool) { ? !ok { process::exit(3); } }
+        fn status(value: Result<bool, str>) {
+            value => { Ok(ok) => require(ok), Err(reason) => { process::error(reason); process::exit(4); } };
+        }
+        fn recurse(n: i32) -> i32 {
+            ? n == 0 { return 0; }
+            1 + recurse(n - 1)
+        }
+        fn main() {
+            require(process::arg(1) == "hello world");
+            require(env::set("VITA_CROSS_TEST", "ไทย🦀"));
+            env::get("VITA_CROSS_TEST") => { Ok(v) => require(v == "ไทย🦀"), Err(_) => process::exit(5), };
+            require(env::unset("VITA_CROSS_TEST"));
+            require(!env::has("VITA_CROSS_TEST"));
+            require(time::now_ns() > 0);
+            $start = time::monotonic_ns();
+            require(time::sleep_ns(1000000));
+            require(time::monotonic_ns() - start >= 1000000);
+            random::secure_hex(300) => { Ok(v) => require(v.byte_len() == 600), Err(_) => process::exit(6), };
+            require(recurse(20) == 20);
+            require(4.0f128.sqrt() == 2.0f128);
+            f128::parse("1.5") => { Ok(v) => require(v == 1.5f128), Err(_) => process::exit(7), };
+            file::ensure_dir("data");
+            file::create("data/test", "ไทย\0Vita");
+            require(file::is_dir("data"));
+            require(file::is_file("data/test"));
+            require(file::read("data/test") == "ไทย\0Vita");
+            status(file::try_write("data/test", "updated"));
+            require(file::read("data/test") == "updated");
+            status(file::sync("data/test"));
+            status(file::sync_dir("data"));
+            file::list_dir("data") => { Ok(v) => require(v.len() == 1 && v[0] == "test"), Err(_) => process::exit(8), };
+            file::open("data/test", "read") => {
+                Ok(handle) => {
+                    handle.read_to_end() => { Ok(v) => require(v.to_hex() == "75706461746564"), Err(_) => process::exit(9), };
+                    status(handle.close());
+                },
+                Err(_) => process::exit(10),
+            };
+            file::remove_file("data/test");
+            file::remove_dir("data");
+            io::readln() => { Ok(v) => print(v), Err(v) => print(v), };
+            io::read() => { Ok(v) => print(v), Err(v) => print(v), };
+            io::readln() => { Ok(v) => print(v), Err(v) => print(v), };
+            io::readln() => { Ok(v) => print(v), Err(v) => print(v), };
+        }
+    "#).unwrap();
+    for level in ["-O0", "-O2"] {
+        let executable = scratch.0.join(format!("hosted{level}"));
+        let built = Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .args(["--target", "aarch64-unknown-linux-gnu", "--sysroot"])
+            .arg(&sysroot)
+            .arg(level)
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let mut child = Command::new("qemu-aarch64")
+            .arg("-L")
+            .arg(&loader_root)
+            .arg(&executable)
+            .arg("hello world")
+            .current_dir(&scratch.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"first\r\n\x1atail\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"first\n\x1a\ntail\nend of input\n");
     }
 }

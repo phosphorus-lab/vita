@@ -607,12 +607,29 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 optimization.level,
             ]);
             if let Some(path) = sysroot {
-                clang.arg(format!("--sysroot={path}"));
+                if cross_target.is_some_and(CrossTarget::windows) {
+                    // The MSVC driver searches LIB and explicit library
+                    // directories; its Unix --sysroot option does not find
+                    // an extracted Windows SDK.
+                    clang.arg(format!("-L{path}"));
+                    clang.arg(format!("-L{path}/lib"));
+                } else {
+                    clang.arg(format!("--sysroot={path}"));
+                }
+            }
+            if let Some(target) = cross_target.filter(|target| target.mac()) {
+                clang.arg(match target {
+                    CrossTarget::X86Mac => "-mmacosx-version-min=10.15",
+                    _ => "-mmacosx-version-min=11.0",
+                });
             }
             if let Some(option) = stage {
                 clang.arg(option);
             } else if let Some(target) = cross_target {
-                if !target.windows() {
+                clang.arg("-fuse-ld=lld");
+                if target.windows() {
+                    clang.arg("-rtlib=compiler-rt");
+                } else {
                     clang.arg("-lm");
                 }
             } else {

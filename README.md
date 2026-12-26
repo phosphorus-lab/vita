@@ -98,15 +98,42 @@ vitac --target=aarch64-unknown-linux-gnu -c examples/hello.vita -o hello.o
 vitac --target=aarch64-apple-darwin -S examples/hello.vita -o hello.s
 ```
 
-Portable modules use the target's libc ABI for allocation, output and checked
-failure. Executable linking requires a matching target SDK, sysroot and linker
-(choose `--sysroot <path>` for a cross-link). Linux-specific host APIs,
-thread operations, recursive stack guards, binary128, C callbacks and split
-planet builds still require the hosted x86-64 GNU/Linux target. The compiler
-checks the complete generated module for unsupported external ABI dependencies
-before emitting an artifact. Object formats are tested on all five targets;
-AArch64 arithmetic and overflow diagnostics are also exercised under QEMU
-when available.
+Portable modules use the target's libc ABI for allocation, UTF-8 text and bytes,
+numeric parsing and formatting, standard input/output and checked failure.
+The compiler checks the complete reachable runtime closure before emitting
+an artifact; unused functions imported from a planet do not require their
+platform services.
+
+- AArch64 GNU/Linux additionally supports file and directory services,
+  file handles, process arguments and environment, clocks, secure entropy,
+  recursive stack checks and binary128 math/formatting. It uses the AArch64
+  glibc file metadata, flag and pthread layouts.
+- macOS (Intel 10.15+ or Apple Silicon 11+) additionally supports standard
+  streams, cwd and absolute paths, environment variables, process arguments,
+  clocks, sleep and secure entropy. File metadata/read/write interfaces that
+  depend on unported OS layouts and the process executable path remain
+  unavailable.
+- Windows uses UCRT binary streams, a compatible line reader and variadic
+  formatting entry points. The UTF-16 file, environment and process-argument
+  bridges are not implemented.
+
+Cross executable linking uses LLD and requires a matching target SDK and
+compiler runtime. For Linux and macOS, `--sysroot <path>` selects the target
+sysroot. For Windows, configure the MSVC/UCRT toolchain or pass a directory
+containing the target's library files via `--sysroot`; the Clang target
+compiler-rt builtins must also be installed. Process spawning, networking,
+thread workers, split planets and C callbacks remain restricted to the
+hosted x86-64 GNU/Linux target. Binary128 library operations need the
+GNU/Linux runtime.
+
+Object emission and LLVM verification are exercised on all five cross targets.
+AArch64 integer overflow and hosted file, input, environment, time, entropy
+and binary128 operations are exercised under QEMU at both optimization levels
+when a glibc sysroot is available. To enable the hosted test, set
+`VITA_AARCH64_SYSROOT` to its root and `VITA_AARCH64_LOADER_ROOT` to the
+directory that contains the target `lib/ld-linux-aarch64.so.1`.
+Windows and macOS executable runtime testing requires their corresponding
+SDK and execution environment.
 
 ### Self-hosted compiler stages and formatting
 
