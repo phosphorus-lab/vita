@@ -1,3 +1,4 @@
+use crate::cross_target::CrossTarget;
 use crate::interpreter::{self, RuntimeError};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -64,6 +65,8 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         pgo: Pgo::Off,
     };
     let mut stage = None;
+    let mut target = None;
+    let mut sysroot = None;
     let mut fuel = u64::MAX;
     let mut stack_size = 128 * 1024 * 1024;
     let mut proofs = true;
@@ -108,6 +111,45 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                         .ok_or_else(|| problem("missing output path"))?
                         .as_str(),
                 );
+            }
+            option
+                if matches!(command, "build" | "emit-llvm")
+                    && (option == "--target" || option.starts_with("--target=")) =>
+            {
+                if target.is_some() {
+                    return Err(problem("duplicate --target"));
+                }
+                let triple = if let Some(triple) = option.strip_prefix("--target=") {
+                    triple
+                } else {
+                    index += 1;
+                    arguments
+                        .get(index)
+                        .map(String::as_str)
+                        .ok_or_else(|| problem("missing target triple"))?
+                };
+                target = Some(CrossTarget::parse(triple).map_err(problem)?);
+            }
+            option
+                if command == "build"
+                    && (option == "--sysroot" || option.starts_with("--sysroot=")) =>
+            {
+                if sysroot.is_some() {
+                    return Err(problem("duplicate --sysroot"));
+                }
+                let path = if let Some(path) = option.strip_prefix("--sysroot=") {
+                    path
+                } else {
+                    index += 1;
+                    arguments
+                        .get(index)
+                        .map(String::as_str)
+                        .ok_or_else(|| problem("missing sysroot path"))?
+                };
+                if path.is_empty() || path.starts_with('-') {
+                    return Err(problem("missing sysroot path"));
+                }
+                sysroot = Some(path);
             }
             "--lib" if matches!(command, "check" | "build") => library = true,
             "--fuel" if command == "run" => {
@@ -271,6 +313,25 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         index += 1;
     }
     let source_path = source_path.ok_or_else(|| problem("expected a source file"))?;
+    let cross_target = target.flatten();
+    if sysroot.is_some() && cross_target.is_none() {
+        return Err(problem(
+            "--sysroot requires an explicit portable cross target",
+        ));
+    }
+    if cross_target.is_some()
+        && (library
+            || cache_dir.is_some()
+            || optimization.needs_planets()
+            || auto_parallel
+            || c_library_path.is_some()
+            || runpath.is_some()
+            || native_source.is_some())
+    {
+        return Err(problem(
+            "portable target builds do not yet support split planets, LTO, PGO, parallel workers or C libraries",
+        ));
+    }
     if optimization.needs_planets() && stage.is_some() {
         return Err(problem("--lto and PGO require an executable build"));
     }
@@ -325,6 +386,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         default_output = match stage {
             Some("-c") => format!("{stem}.o"),
             Some("-S") => format!("{stem}.s"),
+            _ if cross_target.is_some_and(CrossTarget::windows) => format!("{stem}.exe"),
             _ => stem.to_owned(),
         };
         output = Some(&default_output);
@@ -356,7 +418,8 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     #[cfg(target_os = "linux")]
     let temporary_cache;
     #[cfg(target_os = "linux")]
-    if cache_dir.is_none()
+    if cross_target.is_none()
+        && cache_dir.is_none()
         && command == "build"
         && stage.is_none()
         && (optimization.needs_planets() || crate::incremental::has_bundled_objects())
@@ -426,6 +489,13 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         auto_parallel,
         native_proofs: proofs,
         ..crate::llvm::LoweringOptions::default()
+    };
+    let native_ir = || -> Result<String, (u8, String)> {
+        let ir = crate::llvm::emit_with_lowering_options(native, lowering_options);
+        match cross_target {
+            Some(target) => target.retarget(&ir).map_err(problem),
+            None => Ok(ir),
+        }
     };
     match command {
         "check" => {}
@@ -506,7 +576,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 .map_err(|_| problem("interpreter thread panicked"))?
         })?,
         "emit-llvm" => {
-            let llvm = crate::llvm::emit_with_lowering_options(native, lowering_options);
+            let llvm = native_ir()?;
             if let Some(output) = output {
                 std::fs::write(output, llvm)
                     .map_err(|error| problem(format!("{output}: {error}")))?;
@@ -515,30 +585,40 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             }
         }
         "build" => {
-            if !cfg!(all(
-                target_arch = "x86_64",
-                target_os = "linux",
-                target_pointer_width = "64"
-            )) {
+            if cross_target.is_none()
+                && !cfg!(all(
+                    target_arch = "x86_64",
+                    target_os = "linux",
+                    target_pointer_width = "64"
+                ))
+            {
                 return Err(problem(
                     "native build currently requires an x86_64 Linux host",
                 ));
             }
+            let llvm = native_ir()?;
             let mut clang = Command::new("clang");
             clang.args([
                 "-target",
-                crate::llvm::TARGET,
+                cross_target.map_or(crate::llvm::TARGET, CrossTarget::triple),
                 "-x",
                 "ir",
                 "-",
                 optimization.level,
             ]);
+            if let Some(path) = sysroot {
+                clang.arg(format!("--sysroot={path}"));
+            }
             if let Some(option) = stage {
                 clang.arg(option);
+            } else if let Some(target) = cross_target {
+                if !target.windows() {
+                    clang.arg("-lm");
+                }
             } else {
                 clang.args(["-Wl,--push-state,--as-needed", "-lm", "-Wl,--pop-state"]);
             }
-            if stage.is_none() {
+            if stage.is_none() && cross_target.is_none() {
                 executable_link_options(&mut clang, link_library.as_deref(), runpath)
                     .map_err(problem)?;
             }
@@ -547,9 +627,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 .stdin(Stdio::piped())
                 .spawn()
                 .map_err(|error| problem(format!("cannot start clang: {error}")))?;
-            let write_result = child.stdin.take().unwrap().write_all(
-                crate::llvm::emit_with_lowering_options(native, lowering_options).as_bytes(),
-            );
+            let write_result = child.stdin.take().unwrap().write_all(llvm.as_bytes());
             let status = child
                 .wait()
                 .map_err(|error| problem(format!("cannot wait for clang: {error}")))?;

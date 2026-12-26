@@ -82,6 +82,28 @@ Each parallel loop starts with a chunk count bounded by the trip count and CPU a
 
 The analysis currently handles unit-step `usize` ranges, scalar expressions and local bindings, conditional blocks, and one-dimensional dense integer or managed i32 arrays. Calls with unknown effects, I/O, shared writes, and unrecognized updates to loop-carried scalars keep sequential execution. The specialized counting reductions have their own safety guards and thresholds. See the [range-count benchmark](benchmarks/auto-parallel/README.md) for measurement under a fixed CPU budget.
 
+### Portable cross-compilation
+
+Use `--target <triple>` with `-c`, `-S`, `emit-llvm`, or an executable build.
+The supported portable targets are `aarch64-unknown-linux-gnu`,
+`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`,
+`x86_64-apple-darwin` and `aarch64-apple-darwin`.
+
+```sh
+vitac --target=aarch64-unknown-linux-gnu -c examples/hello.vita -o hello.o
+vitac --target=aarch64-apple-darwin -S examples/hello.vita -o hello.s
+```
+
+Portable modules use the target's libc ABI for allocation, output and checked
+failure. Executable linking requires a matching target SDK, sysroot and linker
+(choose `--sysroot <path>` for a cross-link). Linux-specific host APIs,
+thread operations, recursive stack guards, binary128, C callbacks and split
+planet builds still require the hosted x86-64 GNU/Linux target. The compiler
+checks the complete generated module for unsupported external ABI dependencies
+before emitting an artifact. Object formats are tested on all five targets;
+AArch64 arithmetic and overflow diagnostics are also exercised under QEMU
+when available.
+
 ## Language
 
 Use `//` for a line comment and `/* ... */` for a block comment. Block comments can span lines and nest inside each other.

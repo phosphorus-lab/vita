@@ -4,12 +4,14 @@ use vita::driver;
 
 const HELP: &str = "Usage: vitac [options] <file.vita>
 
-Compile a Vita program for x86-64 GNU/Linux.
+Compile a Vita program for x86-64 GNU/Linux or a portable cross target.
 
 Options:
   -o <file>       Write output to <file>.
   -c              Emit an object file (.o).
   -c --lib        Emit a library planet object without main.
+  --target <triple>  Select a portable target for cross-compilation.
+  --sysroot <path>  Select the target SDK or sysroot when cross-linking.
   -S              Emit an assembly file (.s).
   -O0, -O1, -O2, -O3, -Os
                   Set the native optimization level (default: -O2).
