@@ -1,0 +1,106 @@
+#stdlib::{bytes, collections, string};
+#lexer;
+
+fn infix(piece: str) -> bool {
+    piece => {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "==" | "!=" | "<=" | ">=" => true,
+        "+" | "-" | "/" | "%" | "&&" | "||" | "=>" | "->" => true,
+        _ => false,
+    }
+}
+
+fn space_before(left: str, right: str, left_kind: str, right_kind: str, had_space: bool) -> bool {
+    ? had_space && lexer::joins_token(left, right) { return true; }
+    ? left_kind == "token.comment" || right_kind == "token.comment" { return true; }
+    ? right == "." && left_kind == "token.number" && had_space { return true; }
+    ? right == ")" || right == "]" || right == "," || right == ";" || right == "::" || right == "." || right == "..." { return false; }
+    ? left == "$" || left == "@" || left == "#" || left == "::" || left == "." || left == "(" || left == "[" { return false; }
+    ? right == "(" && (left_kind == "token.name" || left == ")" || left == "]" || left == ">") { return false; }
+    ? right == "[" && (left_kind == "token.name" || left == ")" || left == "]") { return false; }
+    ? left == ".." || right == ".." || left == "..=" || right == "..=" { return false; }
+    ? right == ":" || left == "{" && right == "}" { return false; }
+    ? left == "," || left == ":" || left == ";" || right == "{" || left == "}" || right == "}" { return true; }
+    // Prefix minus and shared markers retain the author's adjacency.
+    ? left == "-" && !had_space { return false; }
+    ? infix(left) || infix(right) { return true; }
+    had_space
+}
+
+fn append_text(output: bytes::Buffer, text: str) {
+    (&output).append(bytes::Bytes::from_utf8(text));
+}
+
+fn line_break(output: bytes::Buffer, depth: usize, blank: bool) {
+    append_text(output, blank ? { "\n\n" }! { "\n" });
+    * i: 0..depth { append_text(output, "    "); }
+}
+
+@fn format(source: str) -> Result<str, str> {
+    $output = bytes::Buffer::with_capacity(source.byte_len());
+    $delimiters = collections::Stack::new([""; 0]);
+    $depth: usize = 0;
+    $paren: usize = 0;
+    $bracket: usize = 0;
+    $at: usize = 0;
+    $previous = "";
+    $previous_kind = "";
+    $previous_block = false;
+    $gap = false;
+    $lines: usize = 0;
+    * at < source.byte_len() {
+        $item = lexer::scan(source, at) => { Ok(value) => value, Err(reason) => { return Err(reason); } };
+        $text = source.slice(at, item.end);
+        at = item.end;
+        ? item.kind == "token.space" {
+            gap = true;
+            * ch: text { ? ch == '\n' { lines += 1; } }
+            continue;
+        }
+
+        $close_block = false;
+        $close_import = false;
+        $open_block = false;
+        ? item.kind == "token.symbol" {
+            text => {
+                "(" => { delimiters.push("("); paren += 1; },
+                "[" => { delimiters.push("["); bracket += 1; },
+                "{" => {
+                    ? previous == "::" { delimiters.push("import"); }
+                    ! { delimiters.push("{"); open_block = true; }
+                },
+                ")" | "]" | "}" => {
+                    $top = delimiters.pop() => { Ok(value) => value, Err(_) => { return Err(str::format("unmatched {text} at byte {}", item.start)); } };
+                    ? text == ")" && top == "(" { paren -= 1; }
+                    !? text == "]" && top == "[" { bracket -= 1; }
+                    !? text == "}" && top == "{" { depth -= 1; close_block = true; }
+                    !? text == "}" && top == "import" { close_import = true; }
+                    ! { return Err(str::format("mismatched {text} at byte {}", item.start)); }
+                },
+                _ => {},
+            };
+        }
+
+        ? previous != "" {
+            $statement_end = previous == ";" && paren == 0 && bracket == 0 && item.kind != "token.comment";
+            $comment_end = previous_kind == "token.comment" && previous.starts("//");
+            $split = lines > 0 || comment_end || statement_end ||
+                previous_block && text != "}" || close_block && previous != "{";
+            ? split { line_break(output, depth, lines > 1); }
+            !? !close_import && space_before(previous, text, previous_kind, item.kind, gap) { append_text(output, " "); }
+        }
+        append_text(output, text);
+        ? open_block { depth += 1; }
+        previous = text;
+        previous_kind = item.kind;
+        previous_block = open_block;
+        gap = false;
+        lines = 0;
+    }
+    ? delimiters.len() != 0 { return Err("unclosed delimiter"); }
+    ? previous != "" { append_text(output, "\n"); }
+    $formatted = output.to_utf8() => { Ok(value) => value, Err(reason) => { return Err(reason); } };
+    lexer::same_tokens(source, formatted) => {
+        Ok(same) => same ? { Ok(formatted) }! { Err("formatting would change the token stream") },
+        Err(reason) => Err(reason),
+    }
+}

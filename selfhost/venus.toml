@@ -1,0 +1,7 @@
+[project]
+name = "vitafmt"
+version = "0.0.2"
+
+[target.vitafmt]
+source_dir = "src"
+entry = "main.vita"

@@ -104,6 +104,14 @@ before emitting an artifact. Object formats are tested on all five targets;
 AArch64 arithmetic and overflow diagnostics are also exercised under QEMU
 when available.
 
+### Self-hosted tools and formatting
+
+The [self-hosting tools](selfhost/README.md) include a lossless Vita lexer
+and a formatter written in Vita. Build `vitafmt` with
+`venus build vitafmt --release` or `vitac -O2 selfhost/src/main.vita -o vitafmt`, then use `vitafmt --write` or
+`vitafmt --check` on source files. `vitafmt --tokens` exposes the same
+lexer as a component for future self-hosted compiler work.
+
 ## Language
 
 Use `//` for a line comment and `/* ... */` for a block comment. Block comments can span lines and nest inside each other.

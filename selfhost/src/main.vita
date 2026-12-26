@@ -1,0 +1,51 @@
+#stdlib::{file, io, process};
+#formatter;
+#lexer;
+
+fn usage() {
+    io::writeln("vitafmt [--write | --check | --tokens] <file.vita>...");
+}
+
+fn fail(message: str) {
+    process::error(message);
+    process::exit(2);
+}
+
+fn tokens(source: str) -> Result<bool, str> {
+    $at: usize = 0;
+    * at < source.byte_len() {
+        $item = lexer::scan(source, at) => { Ok(value) => value, Err(reason) => { return Err(reason); } };
+        io::writeln(str::format("{} {} {}", item.kind, item.start, item.end));
+        at = item.end;
+    }
+    Ok(true)
+}
+
+fn main() {
+    $argc = process::argc();
+    $mode = process::arg(1);
+    ? mode == "--help" || mode == "-h" { usage(); return; }
+    ? mode == "--version" { io::writeln("vitafmt 0.0.2"); return; }
+    $start = 1;
+    ? mode == "--write" || mode == "--check" || mode == "--tokens" { start = 2; }
+    ! { mode = "stdout"; }
+    ? argc <= start { usage(); process::exit(2); }
+    ? (mode == "stdout" || mode == "--tokens") && argc != start + 1 { fail("expected one source file"); }
+    $changed = false;
+    * index: start..argc {
+        $path = process::arg(index);
+        $source = file::try_read(path) => { Ok(value) => value, Err(reason) => { fail(str::format("{path}: {reason}")); "" } };
+        ? mode == "--tokens" {
+            tokens(source) => { Ok(_) => {}, Err(reason) => { fail(str::format("{path}: {reason}")); } };
+            continue;
+        }
+        $formatted = formatter::format(source) => { Ok(value) => value, Err(reason) => { fail(str::format("{path}: {reason}")); "" } };
+        ? mode == "stdout" { io::write(formatted); }
+        !? source != formatted {
+            changed = true;
+            ? mode == "--write" { file::try_write(path, formatted) => { Ok(_) => {}, Err(reason) => { fail(str::format("{path}: {reason}")); } }; }
+            ! { process::error(str::format("{path}: formatting required")); }
+        }
+    }
+    ? mode == "--check" && changed { process::exit(1); }
+}
