@@ -123,6 +123,28 @@ fn portable_function(name: &str) -> bool {
             | "snprintf"
             | "strtof"
             | "strtod"
+    ) || matches!(
+        name.strip_suffix('f').unwrap_or(name),
+        "exp"
+            | "log"
+            | "log2"
+            | "log10"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "floor"
+            | "ceil"
+            | "round"
+            | "trunc"
+            | "pow"
+            | "atan2"
+            | "hypot"
     ) || [
         "llvm.memcpy.",
         "llvm.memmove.",

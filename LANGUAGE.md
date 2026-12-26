@@ -20,9 +20,11 @@ The first version of the redesign has this primitive type set.
 | --- | --- |
 | Signed integers | `i32`, `i64`, `i128` |
 | Unsigned integers | `usize`, `u32`, `u64` |
-| Floating-point numbers | `f32`, `f64`, `f128` |
+| Floating-point numbers | `f16`, `bf16`, `f32`, `f64`, `f128` |
 | Boolean values | `bool` |
 | Text | `char`, `str` |
+
+The two 16-bit floating types use IEEE binary16 (`f16`, 10 fraction bits) and bfloat16 (`bf16`, 7 fraction bits). Decimal literals, parsing, conversions and arithmetic round to nearest with ties to even. Their arithmetic rounds each result to the declared format. Conversions between `f16`, `bf16`, `f32` and `f64` are explicit through `T::from(value)`. See the implemented primitive table in the README for current operations.
 
 ### String storage
 
@@ -464,6 +466,6 @@ When implemented, the examples should agree in the Checked IR interpreter and in
 
 ## Deferred numeric types
 
-Narrow integers and floats, `u128`, and the unsigned floating-point family are candidates for later revisions.
+Narrow integers, floating formats below 16 bits, `u128`, and the unsigned floating-point family are candidates for later revisions.
 
 The earlier unsigned floating-point design gave finite `uf32`, `uf64`, and `uf128` values a nonnegative domain. Its goal for `uf128` was the exponent range of `uf64` with more precision. For finite `uf64` subtraction, it selected `f64` for the nonnegative `f64` representation and `f128` for the representation with an extra fraction bit. Subtraction would convert both operands to the selected result type first. Concrete formats and their remaining arithmetic rules are deferred with these types.

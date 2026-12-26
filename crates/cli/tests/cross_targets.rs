@@ -8,7 +8,7 @@ use redesign_support::Scratch;
 fn cross_targets_emit_the_requested_object_formats() {
     let scratch = Scratch::new();
     let source = scratch.0.join("main.vita");
-    fs::write(&source, r#"fn main() { $a = [1, 2]; $b = a; b[0] += 4; print("hello"); print(a[0]); print(b[0]); }"#).unwrap();
+    fs::write(&source, r#"fn main() { $a = [1, 2]; $b = a; b[0] += 4; print("hello"); print(a[0]); print(b[0]); print(f32::from(1.5f16).exp()); print(f32::from(1.5bf16).cos()); }"#).unwrap();
     for (target, format) in [
         ("aarch64-unknown-linux-gnu", "elf64-littleaarch64"),
         ("x86_64-pc-windows-msvc", "COFF-x86-64"),
