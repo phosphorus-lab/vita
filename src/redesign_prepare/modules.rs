@@ -58,10 +58,10 @@ fn builtin(path: &[String], bundled: bool) -> Option<Exports> {
         ])));
     }
     if bundled && path == ["stdlib", "host"] {
-        return Some(Exports::from(BTreeMap::from([(
-            "text".into(),
-            super::HOST_TEXT.into(),
-        )])));
+        return Some(Exports::from(BTreeMap::from([
+            ("text".into(), super::HOST_TEXT.into()),
+            ("bytes".into(), super::HOST_BYTES.into()),
+        ])));
     }
     if path == ["stdlib", "c"] {
         return Some(Exports::from(BTreeMap::from(ffi_intrinsics())));

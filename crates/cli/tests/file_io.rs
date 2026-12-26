@@ -94,3 +94,82 @@ fn main() {
         fs::remove_dir_all(work.0.join("data")).unwrap();
     }
 }
+
+#[test]
+fn raw_binary_reads_preserve_payload_aliases_and_error_replies() {
+    let work = redesign_support::Scratch::new();
+    let bytes = (0u8..=255).cycle().take(8193).collect::<Vec<_>>();
+    fs::write(work.0.join("raw"), bytes).unwrap();
+    fs::write(work.0.join("empty"), []).unwrap();
+    let source = work.0.join("raw_reads.vita");
+    fs::write(
+        &source,
+        r#"
+#stdlib::file;
+fn main() {
+    $all = file::read_bytes("raw").unwrap();
+    $saved = all;
+    print(all.len());
+    print(all.get(255).unwrap());
+    print(all.get(8192).unwrap());
+    all.set(0, 255).unwrap();
+    print(saved.get(0).unwrap());
+    print(all.get(0).unwrap());
+    $handle = file::open("raw", "read").unwrap();
+    $first = handle.read(4097).unwrap();
+    $rest = handle.read_to_end().unwrap();
+    print(first.len());
+    print(rest.len());
+    print(first.get(4096).unwrap());
+    print(rest.get(0).unwrap());
+    print(handle.read(0).unwrap().len());
+    print(handle.read(1).unwrap().len());
+    handle.close().unwrap();
+    print(handle.read(1) => { Ok(_) => "unexpected", Err(e) => e });
+    print(file::read_bytes("missing") => { Ok(_) => "unexpected", Err(e) => e });
+    print(file::read_bytes("empty").unwrap().len());
+}
+"#,
+    )
+    .unwrap();
+    let compiler = env!("CARGO_BIN_EXE_vitac");
+    let expected = "8193\n255\n0\n0\n255\n4097\n4096\n0\n1\n0\n0\nfile I/O failed (errno 9)\nfile I/O failed (errno 2)\n0\n";
+    for mode in ["run", "-O0", "-O2"] {
+        let mut command = Command::new(compiler);
+        command
+            .current_dir(&work.0)
+            .args([mode, source.to_str().unwrap()]);
+        let run = if mode == "run" {
+            command.output().unwrap()
+        } else {
+            let binary = work.0.join("raw-program");
+            let build = command.arg("-o").arg(&binary).output().unwrap();
+            assert!(
+                build.status.success(),
+                "{}",
+                String::from_utf8_lossy(&build.stderr)
+            );
+            Command::new(binary).current_dir(&work.0).output().unwrap()
+        };
+        assert!(
+            run.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), expected, "{mode}");
+    }
+    let ir = Command::new(compiler)
+        .arg("emit-llvm")
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        ir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ir.stderr)
+    );
+    let body = String::from_utf8(ir.stdout).unwrap();
+    assert!(body.contains("call i1 @__vita_host_take_binary"));
+    assert!(body.contains("@__vita_std_file_read_bytes_raw"));
+    assert!(body.contains("@__vita_std_file_handle_read_raw"));
+}

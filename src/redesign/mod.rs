@@ -1980,12 +1980,15 @@ impl<'a, 'b> Checker<'a, 'b> {
                 if let [name] = path.as_slice()
                     && matches!(
                         name.as_str(),
-                        crate::redesign_prepare::C_TEXT | crate::redesign_prepare::HOST_TEXT
+                        crate::redesign_prepare::C_TEXT
+                            | crate::redesign_prepare::HOST_TEXT
+                            | crate::redesign_prepare::HOST_BYTES
                     )
                 {
                     return self.c_text_call(
                         arguments,
-                        name == crate::redesign_prepare::HOST_TEXT,
+                        name != crate::redesign_prepare::C_TEXT,
+                        name == crate::redesign_prepare::HOST_BYTES,
                         span,
                     );
                 }

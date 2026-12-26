@@ -26,6 +26,7 @@ pub(crate) const CLOCK_NANOSLEEP: &str = "runtime::time_abi::clock_nanosleep";
 pub(crate) const CLOCK_REQUIRE_READING: &str = "runtime::time_abi::require_reading";
 pub(crate) const CLOCK_REQUIRE_RANGE: &str = "runtime::time_abi::require_range";
 pub(crate) const HOST_TEXT: &str = "stdlib::host::text";
+pub(crate) const HOST_BYTES: &str = "stdlib::host::bytes";
 pub(crate) const C_TEXT: &str = "stdlib::c::text";
 pub(crate) const READ_BUFFER: &str = "stdlib::c::read_buffer";
 pub(crate) const WRITE_BUFFER: &str = "stdlib::c::write_buffer";

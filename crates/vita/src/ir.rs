@@ -684,7 +684,7 @@ pub enum ExpressionKind {
     /// An integer or character constant, or the bit pattern of an IEEE float.
     Integer(i128),
     Text(String),
-    /// Invoke a hosted C adapter and copy its borrowed UTF-8 result.
+    /// Invoke a C adapter, returning checked UTF-8 or a private hosted octet reply.
     CTextCall {
         symbol: String,
         value: Box<Expression>,

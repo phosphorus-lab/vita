@@ -3575,7 +3575,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         ))
     }
 
-    fn c_text(&mut self, symbol: &str, input: &str, span: Span) -> String {
+    fn c_text(&mut self, symbol: &str, input: &str, binary: bool, span: Span) -> String {
         assert!(
             !self.globals.freestanding,
             "checked C text requires a hosted target"
@@ -3621,6 +3621,16 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         let fits = self.value(format!("icmp ule i64 {size}, {}", i64::MAX - 8));
         let valid = self.value(format!("and i1 {nonnull}, {fits}"));
         self.guard(&valid, FailureKind::InvalidCText, span);
+        if binary {
+            let taken = self.value(format!("call i1 @__vita_host_take_binary(ptr {output})"));
+            self.guard(&taken, FailureKind::InvalidCText, span);
+            let address = self.value(format!("ptrtoint ptr {output} to i64"));
+            let result = self.value(format!(
+                "call i128 @__vita_raw_make_text(i64 {address}, i64 {size})"
+            ));
+            self.release_text(input);
+            return result;
+        }
         let utf8 = self.value(format!(
             "call i1 @__vita_valid_utf8(ptr {output}, i64 {size})"
         ));
@@ -3832,7 +3842,12 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             ExpressionKind::Text(value) => self.text_literal(value),
             ExpressionKind::CTextCall { symbol, value } => {
                 let input = self.expression(value)?;
-                self.c_text(symbol, &input, expression.span)
+                self.c_text(
+                    symbol,
+                    &input,
+                    expression.ty == Type::Scalar(Scalar::Octets),
+                    expression.span,
+                )
             }
             ExpressionKind::Time { op, args } => self.time(*op, args, expression.span)?,
             ExpressionKind::Sync { args } => self.sync(args)?,

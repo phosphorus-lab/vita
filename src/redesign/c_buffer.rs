@@ -5,6 +5,7 @@ impl Checker<'_, '_> {
         &mut self,
         arguments: &[Expr],
         hosted: bool,
+        binary: bool,
         span: Span,
     ) -> Result<Expression, Diagnostic> {
         let [name, argument] = arguments else {
@@ -14,10 +15,17 @@ impl Checker<'_, '_> {
             ));
         };
         let name = c_symbol_name(name, "text", span)?;
+        let raw = matches!(name, "file_read_bytes_raw" | "file_handle_read_raw");
+        if hosted && binary != raw {
+            return Err(Diagnostic::new(
+                span,
+                "incorrect host reply type for this operation",
+            ));
+        }
         self.worker_effect(name);
         let value = self.scalar(argument, Some(Scalar::Str))?;
         Ok(expression(
-            Type::Scalar(Scalar::Str),
+            Type::Scalar(if binary { Scalar::Octets } else { Scalar::Str }),
             IrExpr::CTextCall {
                 symbol: if hosted {
                     format!("{}{name}", ir::HOST_TEXT_PREFIX)

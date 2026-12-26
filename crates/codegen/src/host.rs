@@ -108,6 +108,14 @@ pub(super) fn emit(output: &mut String, callbacks: &[String], split_entry: Optio
         .map(String::as_str)
         .filter(|symbol| provides(symbol))
         .collect();
+    if needed.iter().any(|symbol| {
+        matches!(
+            *symbol,
+            "__vita_std_file_read_bytes_raw" | "__vita_std_file_handle_read_raw"
+        )
+    }) {
+        needed.push("__vita_host_take_binary");
+    }
     if !needed.is_empty() {
         needed.push("__vita_host_release");
     }

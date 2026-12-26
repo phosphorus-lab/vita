@@ -575,8 +575,8 @@ fn process_exit(input: usize, length: usize, out: usize) -> usize {
 }
 
 
-// File replies start with 1 for success or 0 for an error. Binary payloads
-// travel as hex so the text bridge never receives invalid UTF-8.
+// Text replies start with 1 or 0. Raw binary replies put their status byte
+// after the payload and reserve the managed octet allocation header.
 fn io_error(error: i32, out: usize) -> usize {
     ? error == -1 {
         $message = cstr("0file data or directory name is not valid UTF-8");
@@ -671,10 +671,27 @@ fn file_append(input: usize, length: usize, out: usize) -> usize {
     io_status(write_file(fd, input + offset + 1, length - offset - 1), out)
 }
 
-fn read_result(fd: i32, limit: usize, text: bool, close: bool, out: usize) -> usize {
+fn read_error(error: i32, out: usize, raw: bool) -> usize {
+    ? !raw { return io_error(error, out); }
+    $base = host_allocate(72);
+    $body = base + 8;
+    $prefix = cstr("file I/O failed (errno ");
+    $start = cstr_length(prefix);
+    copy_bytes(body, prefix, start);
+    $digits = format_errno(body + start, error);
+    write_byte(body + start + digits, 41);
+    write_byte(body + start + digits + 1, 48);
+    retain_buffer(base);
+    reply(body, start + digits + 2, out)
+}
+
+fn read_result(fd: i32, limit: usize, text: bool, close: bool, raw: bool, out: usize) -> usize {
     $capacity: usize = 4096;
     ? limit < capacity { capacity = limit; }
-    $address = host_allocate(capacity + 1);
+    $prefix: usize = 1;
+    $overhead: usize = 1;
+    ? raw { prefix = 8; overhead = 9; }
+    $address = host_allocate(capacity + overhead);
     $total: usize = 0;
     $failure: i32 = 0;
     * total < limit && failure == 0 {
@@ -682,12 +699,12 @@ fn read_result(fd: i32, limit: usize, text: bool, close: bool, out: usize) -> us
             ? capacity >= 4611686018427387903 { failure = 27; break; }
             $next = capacity * 2;
             ? next > limit { next = limit; }
-            $grown = reallocate(address, next + 1);
+            $grown = reallocate(address, next + overhead);
             ? grown == 0 { failure = 12; break; }
             capacity = next;
             address = grown;
         }
-        $count = read_bytes(fd, address + 1 + total, capacity - total);
+        $count = read_bytes(fd, address + prefix + total, capacity - total);
         ? count == 0 { break; }
         ? count < 0 {
             $error = last_error();
@@ -699,10 +716,15 @@ fn read_result(fd: i32, limit: usize, text: bool, close: bool, out: usize) -> us
     ? close {
         ? close_file(fd) < 0 && failure == 0 { failure = last_error(); }
     }
-    ? failure == 0 && text && !valid_utf8(address + 1, total) { failure = -1; }
+    ? failure == 0 && text && !valid_utf8(address + prefix, total) { failure = -1; }
     ? failure != 0 {
         deallocate(address);
-        return io_error(failure, out);
+        return read_error(failure, out, raw);
+    }
+    ? raw {
+        write_byte(address + prefix + total, 49);
+        retain_buffer(address);
+        return reply(address + prefix, total + 1, out);
     }
     ? text {
         write_byte(address, 49);
@@ -713,21 +735,25 @@ fn read_result(fd: i32, limit: usize, text: bool, close: bool, out: usize) -> us
     response
 }
 
-fn read_path(input: usize, length: usize, out: usize, text: bool) -> usize {
+fn read_path(input: usize, length: usize, out: usize, text: bool, raw: bool) -> usize {
     $path = io_path(input, length);
-    ? path == 0 { return io_error(22, out); }
+    ? path == 0 { return read_error(22, out, raw); }
     $fd = open_regular(path, 526336);
     deallocate(path);
-    ? fd < 0 { return io_error(0 - fd, out); }
-    read_result(fd, 9223372036854775807, text, true, out)
+    ? fd < 0 { return read_error(0 - fd, out, raw); }
+    read_result(fd, 9223372036854775807, text, true, raw, out)
 }
 
 fn file_try_read(input: usize, length: usize, out: usize) -> usize {
-    read_path(input, length, out, true)
+    read_path(input, length, out, true, false)
 }
 
 fn file_read_bytes(input: usize, length: usize, out: usize) -> usize {
-    read_path(input, length, out, false)
+    read_path(input, length, out, false, false)
+}
+
+fn file_read_bytes_raw(input: usize, length: usize, out: usize) -> usize {
+    read_path(input, length, out, false, true)
 }
 
 fn file_list_dir(input: usize, length: usize, out: usize) -> usize {
@@ -824,14 +850,22 @@ fn file_open(input: usize, length: usize, out: usize) -> usize {
     io_number(signed_word(handle), out)
 }
 
-fn file_handle_read(input: usize, length: usize, out: usize) -> usize {
+fn read_handle(input: usize, length: usize, out: usize, raw: bool) -> usize {
     $offset = separator(input, length);
     $entry = file_load(file_link(as_word(parse_int(input, offset))));
-    ? entry == 0 { return io_error(9, out); }
+    ? entry == 0 { return read_error(9, out, raw); }
     $count = parse_int(input + offset + 1, length - offset - 1);
     $limit: usize = 9223372036854775807;
     ? count >= 0 { limit = as_word(count); }
-    read_result(file_fd(entry), limit, false, false, out)
+    read_result(file_fd(entry), limit, false, false, raw, out)
+}
+
+fn file_handle_read(input: usize, length: usize, out: usize) -> usize {
+    read_handle(input, length, out, false)
+}
+
+fn file_handle_read_raw(input: usize, length: usize, out: usize) -> usize {
+    read_handle(input, length, out, true)
 }
 
 fn file_handle_write(input: usize, length: usize, out: usize) -> usize {

@@ -1286,6 +1286,16 @@ impl Interpreter<'_, '_> {
                 };
                 let error = |message| RuntimeError::CText { message, span };
                 if symbol.starts_with(crate::ir::HOST_TEXT_PREFIX) {
+                    if expression.ty == Type::Scalar(Scalar::Octets) {
+                        if let Some(host) = self.cli_host
+                            && let Some(bytes) = host.bytes(symbol, &input).map_err(error)?
+                        {
+                            return Ok(Value::Octets(bytes));
+                        }
+                        return Err(
+                            error("operation requires the hosted standard library".into()).into(),
+                        );
+                    }
                     if let Some(host) = self.cli_host
                         && let Some(text) = host.text(symbol, &input).map_err(error)?
                     {

@@ -385,6 +385,23 @@ inspect:
   ret i32 %mode
 }
 
+; Binary replies reserve the standard owned-octet header in their allocation.
+; Transfer the retained allocation into the managed descriptor without copying.
+define internal i1 @__vita_host_take_binary(ptr %data) {
+  %base = load ptr, ptr @__vita_host_retained, align 8
+  %present = icmp ne ptr %base, null
+  %expected = getelementptr i8, ptr %base, i64 8
+  %matches = icmp eq ptr %expected, %data
+  %valid = and i1 %present, %matches
+  br i1 %valid, label %take, label %failure
+take:
+  store i64 1, ptr %base, align 8
+  store ptr null, ptr @__vita_host_retained, align 8
+  ret i1 true
+failure:
+  ret i1 false
+}
+
 define internal void @__vita_host_release() {
   %pointer = load ptr, ptr @__vita_host_retained, align 8
   call void @free(ptr %pointer)

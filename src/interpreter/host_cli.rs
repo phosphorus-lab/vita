@@ -93,10 +93,40 @@ impl Host {
         }
     }
 
+    pub(super) fn bytes(&self, symbol: &str, input: &str) -> Result<Option<Rc<[u8]>>, String> {
+        #[cfg(vita_host_stdlib)]
+        {
+            platform::reply(
+                symbol,
+                input,
+                &self.args,
+                &self.sockets,
+                &self.files,
+                |data| Ok(Rc::from(data)),
+            )
+        }
+        #[cfg(not(vita_host_stdlib))]
+        {
+            let _ = (symbol, input);
+            Ok(None)
+        }
+    }
+
     pub(super) fn text(&self, symbol: &str, input: &str) -> Result<Option<Rc<str>>, String> {
         #[cfg(vita_host_stdlib)]
         {
-            platform::text(symbol, input, &self.args, &self.sockets, &self.files)
+            platform::reply(
+                symbol,
+                input,
+                &self.args,
+                &self.sockets,
+                &self.files,
+                |data| {
+                    std::str::from_utf8(data)
+                        .map(Rc::from)
+                        .map_err(|_| "invalid text returned by hosted standard library".into())
+                },
+            )
         }
         #[cfg(not(vita_host_stdlib))]
         {
@@ -109,7 +139,6 @@ impl Host {
 #[cfg(vita_host_stdlib)]
 mod platform {
     use std::ffi::{CString, c_char, c_int, c_void};
-    use std::rc::Rc;
     use std::sync::Mutex;
 
     #[repr(C)]
@@ -214,12 +243,14 @@ mod platform {
         __vita_std_try_replace,
         __vita_std_file_try_read,
         __vita_std_file_read_bytes,
+        __vita_std_file_read_bytes_raw,
         __vita_std_file_sync,
         __vita_std_file_sync_dir,
         __vita_std_file_append,
         __vita_std_file_list_dir,
         __vita_std_file_open,
         __vita_std_file_handle_read,
+        __vita_std_file_handle_read_raw,
         __vita_std_file_handle_write,
         __vita_std_file_handle_seek,
         __vita_std_file_handle_sync,
@@ -331,13 +362,14 @@ mod platform {
     // Worker synchronization uses its own registry.
     static LOCK: Mutex<()> = Mutex::new(());
 
-    pub(super) fn text(
+    pub(super) fn reply<T>(
         symbol: &str,
         input: &str,
         args: &[CString],
         sockets: &Mutex<SocketRegistry>,
         files: &Mutex<FileRegistry>,
-    ) -> Result<Option<Rc<str>>, String> {
+        decode: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
         let Some(call) = binding(symbol) else {
             return Ok(None);
         };
@@ -384,9 +416,7 @@ mod platform {
             if let Some((owner, previous)) = registry.as_mut().zip(previous_registry) {
                 owner.0 = __vita_net_swap(previous);
             }
-            let result = std::str::from_utf8(std::slice::from_raw_parts(pointer.cast(), length))
-                .map(Rc::from)
-                .map_err(|_| "invalid text returned by hosted standard library".into());
+            let result = decode(std::slice::from_raw_parts(pointer.cast(), length));
             __vita_host_release();
             if argv.is_some() {
                 __vita_host_argc = 0;
