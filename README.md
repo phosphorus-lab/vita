@@ -109,10 +109,11 @@ platform services.
   recursive stack checks and binary128 math/formatting. It uses the AArch64
   glibc file metadata, flag and pthread layouts.
 - macOS (Intel 10.15+ or Apple Silicon 11+) additionally supports standard
-  streams, cwd and absolute paths, environment variables, process arguments,
-  clocks, sleep and secure entropy. File metadata/read/write interfaces that
-  depend on unported OS layouts and the process executable path remain
-  unavailable.
+  streams, file and directory services, file handles, cwd and absolute paths,
+  environment variables, process arguments and executable path, clocks, sleep
+  and secure entropy. File metadata uses the Darwin inode64 layout and native
+  open flags; exclusive directory/file publication uses the Darwin no-replace
+  rename operation.
 - Windows uses UCRT binary streams, a compatible line reader and variadic
   formatting entry points. The UTF-16 file, environment and process-argument
   bridges are not implemented.
@@ -133,7 +134,8 @@ when a glibc sysroot is available. To enable the hosted test, set
 `VITA_AARCH64_SYSROOT` to its root and `VITA_AARCH64_LOADER_ROOT` to the
 directory that contains the target `lib/ld-linux-aarch64.so.1`.
 Windows and macOS executable runtime testing requires their corresponding
-SDK and execution environment.
+SDK and execution environment. Set `VITA_MACOS_SYSROOT` to a macOS SDK to
+add Darwin executable linking to the cross-target file test.
 
 ### Self-hosted compiler stages and formatting
 

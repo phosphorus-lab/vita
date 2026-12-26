@@ -65,11 +65,6 @@ impl CrossTarget {
                 && ir_symbol(line) == Some("__vita_std_arg")
             {
                 return Err(self.unsupported("UTF-16 process arguments"));
-            } else if self.mac()
-                && line.starts_with("define ")
-                && ir_symbol(line) == Some("__vita_std_executable")
-            {
-                return Err(self.unsupported("process executable path"));
             } else if line.starts_with('@')
                 && line.contains(" = external ")
                 && ![
@@ -115,6 +110,14 @@ impl CrossTarget {
                     );
             }
             result = result.replace("@__errno_location()", "@__error()");
+            result = mac_file_abi(result, self == Self::X86Mac);
+            if result.contains("define internal i64 @__vita_raw_executable_path()") {
+                result = replace_function(result, "__vita_raw_executable_path", MAC_EXECUTABLE);
+                ensure_declaration(&mut result, "declare i32 @_NSGetExecutablePath(ptr, ptr)");
+                ensure_declaration(&mut result, "declare ptr @__error()");
+                ensure_declaration(&mut result, "declare ptr @malloc(i64)");
+                ensure_declaration(&mut result, "declare void @free(ptr)");
+            }
             if result.contains("declare i32 @clock_gettime(i32, ptr)") {
                 result = result
                     .replace(
@@ -219,6 +222,13 @@ impl CrossTarget {
                 ARM64_OPEN,
             );
         }
+        let result = reachable_module(&result);
+        if self.mac()
+            && (result.contains("call i32 @pthread_mutex_lock(")
+                || result.contains("call i32 @pthread_mutex_unlock("))
+        {
+            return Err(self.unsupported("pthread synchronization outside the file registry"));
+        }
         Ok(result)
     }
 
@@ -296,6 +306,25 @@ impl CrossTarget {
                     | "chmod"
                     | "rmdir"
                     | "unlink"
+                    | "close"
+                    | "stat"
+                    | "lstat"
+                    | "fstat"
+                    | "open"
+                    | "read"
+                    | "rename"
+                    | "renameat2"
+                    | "fchmod"
+                    | "mkdir"
+                    | "flock"
+                    | "fsync"
+                    | "lseek"
+                    | "access"
+                    | "opendir"
+                    | "readdir"
+                    | "closedir"
+                    | "pthread_mutex_lock"
+                    | "pthread_mutex_unlock"
             );
         }
         // Windows path/argument/environment APIs need a UTF-16 bridge.
@@ -579,3 +608,156 @@ define internal i32 @snprintf(ptr %buffer, i64 %size, ptr %format, ...) {
   call void @llvm.va_end(ptr %arguments)
   ret i32 %written
 }"#;
+
+/// Replace exactly one complete generated function, keeping its symbol and ABI.
+fn replace_function(mut ir: String, symbol: &str, replacement: &str) -> String {
+    let start = ir
+        .split_inclusive('\n')
+        .scan(0, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start, line))
+        })
+        .find_map(|(start, line)| {
+            (line.starts_with("define ") && ir_symbol(line) == Some(symbol)).then_some(start)
+        });
+    if let Some(start) = start {
+        let end = start
+            + ir[start..]
+                .find("\n}\n")
+                .expect("complete emitted function")
+            + 3;
+        ir.replace_range(start..end, replacement);
+    }
+    ir
+}
+
+fn ensure_declaration(ir: &mut String, declaration: &str) {
+    if !ir
+        .lines()
+        .any(|line| line.starts_with("declare ") && ir_symbol(line) == ir_symbol(declaration))
+    {
+        ir.push('\n');
+        ir.push_str(declaration);
+        ir.push('\n');
+    }
+}
+
+fn mac_file_abi(mut ir: String, intel: bool) -> String {
+    // The inode64 format is the default ABI on both supported macOS
+    // architectures. Intel uses symbol aliases; Apple Silicon uses the
+    // unsuffixed names. The 144-byte stat has uint16_t st_mode at offset 4.
+    if intel {
+        for symbol in ["stat", "lstat", "fstat", "readdir"] {
+            ir = ir.replace(&format!("@{symbol}("), &format!("@{symbol}$INODE64("));
+        }
+    }
+    ir = ir.replace("%mode_address = getelementptr i8, ptr %stat, i64 24", "%mode_address = getelementptr i8, ptr %stat, i64 4")
+        .replace("%mode = load i32, ptr %mode_address, align 4", "%mode.short = load i16, ptr %mode_address, align 2\n  %mode = zext i16 %mode.short to i32")
+        .replace("%address = getelementptr i8, ptr %metadata, i64 24", "%address = getelementptr i8, ptr %metadata, i64 4")
+        .replace("%mode = load i32, ptr %address, align 4", "%mode.short = load i16, ptr %address, align 2\n  %mode = zext i16 %mode.short to i32")
+        .replace("%name = getelementptr i8, ptr %entry, i64 19", "%name = getelementptr i8, ptr %entry, i64 21")
+        .replace("declare i32 @fchmod(i32, i32)", "declare i32 @fchmod(i32, i16 zeroext)")
+        .replace("%status = call i32 @fchmod(i32 %descriptor, i32 %mode)", "%mode.short = trunc i32 %mode to i16\n  %status = call i32 @fchmod(i32 %descriptor, i16 zeroext %mode.short)")
+        .replace("declare i32 @chmod(ptr, i32)", "declare i32 @chmod(ptr, i16 zeroext)")
+        .replace("call i32 @chmod(ptr %path, i32 448)", "call i32 @chmod(ptr %path, i16 zeroext 448)")
+        .replace("declare i32 @mkdir(ptr, i32)", "declare i32 @mkdir(ptr, i16 zeroext)")
+        .replace("call i32 @mkdir(ptr %b0, i32 511)", "call i32 @mkdir(ptr %b0, i16 zeroext 511)")
+        .replace("%value = call i32 (ptr, i32, ...) @open(ptr %b0, i32 %a1, i32 %a2)", MAC_OPEN)
+        .replace("declare i32 @renameat2(i32, ptr, i32, ptr, i32)", "declare i32 @renamex_np(ptr, ptr, i32)")
+        .replace("call i32 @renameat2(i32 -100, ptr %from, i32 -100, ptr %to, i32 1)", "call i32 @renamex_np(ptr %from, ptr %to, i32 4)");
+    file_registry_abi(ir)
+}
+
+// Use a private acquire/release spin lock for the self-contained file registry.
+// No Windows or Darwin pthread object layout assumptions are needed.
+fn file_registry_abi(mut ir: String) -> String {
+    if ir.contains("@__vita_file_mutex = internal global") {
+        ir = ir.replace(
+            "@__vita_file_mutex = internal global [5 x i64] zeroinitializer, align 8",
+            "@__vita_file_mutex = internal global i8 0, align 1",
+        );
+        ir = replace_function(ir, "__vita_file_lock", FILE_SPIN_LOCK);
+        ir = replace_function(ir, "__vita_file_unlock", FILE_SPIN_UNLOCK);
+    }
+    ir
+}
+
+const FILE_SPIN_LOCK: &str = r#"define internal void @__vita_file_lock() {
+entry:
+  br label %lock
+lock:
+  %old = atomicrmw xchg ptr @__vita_file_mutex, i8 1 acquire
+  %ready = icmp eq i8 %old, 0
+  br i1 %ready, label %done, label %lock
+done:
+  ret void
+}
+"#;
+
+const FILE_SPIN_UNLOCK: &str = r#"define internal void @__vita_file_unlock() {
+  store atomic i8 0, ptr @__vita_file_mutex release, align 1
+  ret void
+}
+"#;
+
+const MAC_OPEN: &str = r#"%access.mode = and i32 %a1, 3
+  %create = and i32 %a1, 64
+  %create.native = shl i32 %create, 3
+  %exclusive = and i32 %a1, 128
+  %exclusive.native = shl i32 %exclusive, 4
+  %truncate = and i32 %a1, 512
+  %truncate.native = shl i32 %truncate, 1
+  %append = and i32 %a1, 1024
+  %append.native = lshr i32 %append, 7
+  %nonblock = and i32 %a1, 2048
+  %nonblock.native = lshr i32 %nonblock, 9
+  %directory = and i32 %a1, 65536
+  %directory.native = shl i32 %directory, 4
+  %nofollow = and i32 %a1, 131072
+  %nofollow.native = lshr i32 %nofollow, 9
+  %cloexec = and i32 %a1, 524288
+  %cloexec.native = shl i32 %cloexec, 5
+  %flags.0 = or i32 %access.mode, %create.native
+  %flags.1 = or i32 %flags.0, %exclusive.native
+  %flags.2 = or i32 %flags.1, %truncate.native
+  %flags.3 = or i32 %flags.2, %append.native
+  %flags.4 = or i32 %flags.3, %nonblock.native
+  %flags.5 = or i32 %flags.4, %directory.native
+  %flags.6 = or i32 %flags.5, %nofollow.native
+  %native.flags = or i32 %flags.6, %cloexec.native
+  %value = call i32 (ptr, i32, ...) @open(ptr %b0, i32 %native.flags, i32 %a2)"#;
+
+const MAC_EXECUTABLE: &str = r#"define internal i64 @__vita_raw_executable_path() {
+entry:
+  %size = alloca i32, align 4
+  store i32 0, ptr %size, align 4
+  call i32 @_NSGetExecutablePath(ptr null, ptr %size)
+  %required = load i32, ptr %size, align 4
+  %valid = icmp ne i32 %required, 0
+  br i1 %valid, label %allocate, label %error
+allocate:
+  %bytes = zext i32 %required to i64
+  %buffer = call ptr @malloc(i64 %bytes)
+  %missing = icmp eq ptr %buffer, null
+  br i1 %missing, label %failed, label %path
+path:
+  %status = call i32 @_NSGetExecutablePath(ptr %buffer, ptr %size)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %resolve, label %release
+resolve:
+  %resolved = call ptr @realpath(ptr %buffer, ptr null)
+  call void @free(ptr %buffer)
+  %address = ptrtoint ptr %resolved to i64
+  ret i64 %address
+release:
+  call void @free(ptr %buffer)
+  br label %error
+error:
+  %errno = call ptr @__error()
+  store i32 63, ptr %errno, align 4
+  ret i64 0
+failed:
+  ret i64 0
+}
+"#;

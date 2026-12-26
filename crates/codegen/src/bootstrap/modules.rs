@@ -152,6 +152,7 @@ pub(crate) static HOST_SERVICES: Module = Module {
         ("cstr_length", &[WORD], Type::Scalar(WORD)),
         ("current_directory", &[], Type::Scalar(WORD)),
         ("resolve_path", &[WORD], Type::Scalar(WORD)),
+        ("executable_path", &[], Type::Scalar(WORD)),
         ("stat_mode", &[WORD], Type::Scalar(I32)),
         ("fstat_mode", &[I32], Type::Scalar(I32)),
         ("mkdir_os", &[WORD], Type::Scalar(I32)),

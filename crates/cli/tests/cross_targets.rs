@@ -51,11 +51,11 @@ fn cross_targets_reject_unported_host_operations_before_emission() {
     for (target, program) in [
         (
             "aarch64-apple-darwin",
-            r#"#stdlib::file; fn main() { print(file::read("data")); }"#,
+            r#"#stdlib::process; print(process::run("echo", ["hello"]));"#,
         ),
         (
             "aarch64-apple-darwin",
-            "#stdlib::process; print(process::executable());",
+            r#"#stdlib::net; net::resolve("localhost");"#,
         ),
         (
             "x86_64-pc-windows-msvc",
@@ -355,5 +355,131 @@ fn aarch64_hosted_services_execute_against_a_real_glibc_sysroot_when_available()
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"first\n\x1a\ntail\nend of input\n");
+    }
+}
+
+#[test]
+fn darwin_file_services_use_inode64_layout_and_portable_native_flags() {
+    let scratch = Scratch::new();
+    let source = scratch.0.join("file.vita");
+    fs::write(
+        &source,
+        r#"
+        #stdlib::{file, process, bytes};
+        fn show(value: Result<bool, str>) { value => { Ok(v) => print(v), Err(e) => print(e), }; }
+        fn main() {
+            print(process::executable());
+            print(file::cwd());
+            file::ensure_dir("data");
+            file::create("data/test", "ไทย\0Vita");
+            print(file::read("data/test"));
+            print(file::exists("data/test"));
+            print(file::is_file("data/test"));
+            print(file::is_dir("data"));
+            show(file::try_write("data/test", "updated"));
+            show(file::try_append("data/test", "!"));
+            show(file::sync("data/test"));
+            show(file::sync_dir("data"));
+            file::list_dir("data") => { Ok(v) => print(v.len()), Err(e) => print(e), };
+            file::open("data/test", "read") => {
+                Ok(handle) => {
+                    handle.read_to_end() => { Ok(v) => print(v.to_hex()), Err(e) => print(e), };
+                    show(handle.close());
+                },
+                Err(e) => print(e),
+            };
+            $temporary = file::temp_dir("data");
+            file::remove_dir(temporary);
+            file::move_file("data/test", "data/moved");
+            file::remove_file("data/moved");
+            file::remove_dir("data");
+        }
+    "#,
+    )
+    .unwrap();
+    for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+        let object = scratch.0.join(format!("{target}.o"));
+        let ir = scratch.0.join(format!("{target}.ll"));
+        let emitted = Command::new(env!("CARGO_BIN_EXE_vitac"))
+            .args(["emit-llvm", "--target", target])
+            .arg(&source)
+            .arg("-o")
+            .arg(&ir)
+            .output()
+            .unwrap();
+        assert!(
+            emitted.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&emitted.stderr)
+        );
+        let text = fs::read_to_string(&ir).unwrap();
+        assert!(text.contains("%mode_address = getelementptr i8, ptr %stat, i64 4"));
+        assert!(text.contains("%address = getelementptr i8, ptr %metadata, i64 4"));
+        assert!(text.contains("%mode.short = load i16"));
+        assert!(text.contains("%name = getelementptr i8, ptr %entry, i64 21"));
+        assert!(text.contains("@renamex_np(ptr %from, ptr %to, i32 4)"));
+        assert!(text.contains("%nofollow.native = lshr i32 %nofollow, 9"));
+        assert!(text.contains("%cloexec.native = shl i32 %cloexec, 5"));
+        assert!(text.contains("@_NSGetExecutablePath"));
+        assert!(text.contains("atomicrmw xchg ptr @__vita_file_mutex"));
+        assert!(!text.contains("@pthread_mutex_lock"));
+        assert!(!text.contains("@renameat2"));
+        if target.starts_with("x86_64") {
+            assert!(text.contains("@stat$INODE64"));
+            assert!(text.contains("@readdir$INODE64"));
+        } else {
+            assert!(text.contains("@stat("));
+            assert!(text.contains("@readdir("));
+            assert!(!text.contains("$INODE64"));
+        }
+        assert!(
+            Command::new("opt")
+                .args(["-passes=verify", "-disable-output"])
+                .arg(&ir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for level in ["-O0", "-O2"] {
+            let built = Command::new(env!("CARGO_BIN_EXE_vitac"))
+                .args(["--target", target, "-c", level])
+                .arg(&source)
+                .arg("-o")
+                .arg(&object)
+                .output()
+                .unwrap();
+            assert!(
+                built.status.success(),
+                "{target}: {}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            let symbols = Command::new("llvm-nm")
+                .arg("--undefined-only")
+                .arg(&object)
+                .output()
+                .unwrap();
+            assert!(symbols.status.success());
+            let symbols = String::from_utf8_lossy(&symbols.stdout);
+            assert!(symbols.contains("__NSGetExecutablePath"));
+            assert!(symbols.contains("_renamex_np"));
+            assert!(!symbols.contains("_pthread_mutex_lock"));
+            if let Some(sdk) = std::env::var_os("VITA_MACOS_SYSROOT") {
+                let executable = scratch.0.join(format!("{target}-{level}"));
+                let linked = Command::new(env!("CARGO_BIN_EXE_vitac"))
+                    .args(["--target", target, "--sysroot"])
+                    .arg(sdk)
+                    .arg(level)
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&executable)
+                    .output()
+                    .unwrap();
+                assert!(
+                    linked.status.success(),
+                    "{target}: {}",
+                    String::from_utf8_lossy(&linked.stderr)
+                );
+            }
+        }
     }
 }

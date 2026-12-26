@@ -138,6 +138,13 @@ define internal i64 @__vita_raw_current_directory() {
   ret i64 %converted
 }
 
+@.vita.host_proc_exe_path = private constant [15 x i8] c"/proc/self/exe\00"
+define internal i64 @__vita_raw_executable_path() {
+  %value = call ptr @realpath(ptr @.vita.host_proc_exe_path, ptr null)
+  %address = ptrtoint ptr %value to i64
+  ret i64 %address
+}
+
 define internal i64 @__vita_raw_resolve_path(i64 %a0) {
   %b0 = inttoptr i64 %a0 to ptr
   %value = call ptr @realpath(ptr %b0, ptr null)
@@ -243,6 +250,7 @@ declare i32 @dprintf(i32, ptr, ...)
 declare i32 @snprintf(ptr, i64, ptr, ...)
 declare ptr @strerror(i32)
 
+@.vita.host_utf8_reason = private constant [14 x i8] c"invalid UTF-8\00"
 @.vita.host_error_format = private constant [19 x i8] c"vita: %s '%s': %s\0A\00"
 @.vita.host_fail_format = private constant [10 x i8] c"vita: %s\0A\00"
 @.vita.host_number_format = private constant [4 x i8] c"%ld\00"
@@ -327,7 +335,9 @@ define internal void @__vita_raw_host_report(i64 %message, i64 %target, i32 %err
   call i32 @fflush(ptr null)
   %operation = inttoptr i64 %message to ptr
   %path = inttoptr i64 %target to ptr
-  %reason = call ptr @strerror(i32 %error)
+  %os.reason = call ptr @strerror(i32 %error)
+  %utf8 = icmp eq i32 %error, -1
+  %reason = select i1 %utf8, ptr @.vita.host_utf8_reason, ptr %os.reason
   call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.vita.host_error_format, ptr %operation, ptr %path, ptr %reason)
   ret void
 }

@@ -245,7 +245,7 @@ fn read(input: usize, length: usize, out: usize) -> usize {
         }
     }
     ? close_file(fd) < 0 { host_error(cstr("cannot close"), path, last_error()); }
-    ? !valid_utf8(address, total) { host_error(cstr("file is not valid UTF-8"), path, 84); }
+    ? !valid_utf8(address, total) { host_error(cstr("file is not valid UTF-8"), path, -1); }
     deallocate(path);
     keep(address, total, out)
 }
@@ -434,8 +434,8 @@ fn env(input: usize, length: usize, out: usize) -> usize {
 }
 
 fn executable(input: usize, length: usize, out: usize) -> usize {
-    $source = cstr("/proc/self/exe");
-    $result = resolve_path(source);
+    $source = cstr("executable");
+    $result = executable_path();
     ? result == 0 { host_error(cstr("cannot resolve executable"), source, last_error()); }
     path_result(result, cstr("executable path is not valid UTF-8"), out)
 }
@@ -578,7 +578,7 @@ fn process_exit(input: usize, length: usize, out: usize) -> usize {
 // File replies start with 1 for success or 0 for an error. Binary payloads
 // travel as hex so the text bridge never receives invalid UTF-8.
 fn io_error(error: i32, out: usize) -> usize {
-    ? error == 84 {
+    ? error == -1 {
         $message = cstr("0file data or directory name is not valid UTF-8");
         return reply(message, cstr_length(message), out);
     }
@@ -699,7 +699,7 @@ fn read_result(fd: i32, limit: usize, text: bool, close: bool, out: usize) -> us
     ? close {
         ? close_file(fd) < 0 && failure == 0 { failure = last_error(); }
     }
-    ? failure == 0 && text && !valid_utf8(address + 1, total) { failure = 84; }
+    ? failure == 0 && text && !valid_utf8(address + 1, total) { failure = -1; }
     ? failure != 0 {
         deallocate(address);
         return io_error(failure, out);
@@ -751,7 +751,7 @@ fn file_list_dir(input: usize, length: usize, out: usize) -> usize {
         ? first == 46 && (width == 1 || (width == 2 && read_byte(entry + 1) == 46)) {
             continue;
         }
-        ? !valid_utf8(entry, width) { failure = 84; break; }
+        ? !valid_utf8(entry, width) { failure = -1; break; }
         $required = size + width + 1;
         ? required > capacity {
             ? capacity >= 4611686018427387903 { failure = 27; break; }
