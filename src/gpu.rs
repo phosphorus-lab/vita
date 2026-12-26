@@ -529,6 +529,7 @@ fn compile_device(ir: &str, target: Target, arch: &str, output: &Path) -> Result
     let status = Command::new("llc")
         .args([
             "-O2",
+            "-fp-contract=off",
             &format!("-mcpu={arch}"),
             if target == Target::Amd {
                 "-filetype=obj"

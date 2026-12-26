@@ -153,7 +153,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 sysroot = Some(path);
             }
             "--lib" if matches!(command, "check" | "build") => library = true,
-            "--experimental-auto-gpu" if command == "run" => {
+            "--experimental-auto-gpu" if matches!(command, "run" | "build" | "emit-llvm") => {
                 if auto_gpu.is_some() {
                     return Err(problem("duplicate GPU offload configuration"));
                 }
@@ -351,6 +351,19 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
             "--experimental-auto-parallel requires a hosted program with proofs enabled",
         ));
     }
+    if auto_gpu.is_some()
+        && command != "run"
+        && (cross_target.is_some()
+            || library
+            || cache_dir.is_some()
+            || optimization.needs_planets()
+            || stage.is_some()
+            || !proofs)
+    {
+        return Err(problem(
+            "native GPU offload requires a regular hosted executable or LLVM emission with proofs enabled",
+        ));
+    }
     if command == "build" && library && stage != Some("-c") {
         return Err(problem("use -c --lib to emit a library object"));
     }
@@ -502,7 +515,15 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
         ..crate::llvm::LoweringOptions::default()
     };
     let native_ir = || -> Result<String, (u8, String)> {
-        let ir = crate::llvm::emit_with_lowering_options(native, lowering_options);
+        let ir = if let Some(gpu) = &auto_gpu {
+            crate::llvm::emit_with_gpu_artifacts(
+                native,
+                lowering_options,
+                gpu.native_artifacts(native),
+            )
+        } else {
+            crate::llvm::emit_with_lowering_options(native, lowering_options)
+        };
         match cross_target {
             Some(target) => target.retarget(&ir).map_err(problem),
             None => Ok(ir),
@@ -648,6 +669,9 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 clang.args(["-Wl,--push-state,--as-needed", "-lm", "-Wl,--pop-state"]);
             }
             if stage.is_none() && cross_target.is_none() {
+                if auto_gpu.is_some() {
+                    clang.arg("-ldl");
+                }
                 executable_link_options(&mut clang, link_library.as_deref(), runpath)
                     .map_err(problem)?;
             }

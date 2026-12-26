@@ -19,6 +19,7 @@ mod parallel_region;
 mod path_reuse;
 pub mod process;
 pub use buffer::ffi_object_ir;
+pub mod gpu_pointwise;
 mod host;
 mod host_services;
 pub mod network;
@@ -151,6 +152,14 @@ pub fn emit_with_options(program: &Program, freestanding: bool, auto_parallel: b
 }
 
 pub fn emit_with_lowering_options(program: &Program, options: LoweringOptions) -> String {
+    emit_with_gpu_artifacts(program, options, gpu_pointwise::Artifacts::new())
+}
+
+pub fn emit_with_gpu_artifacts(
+    program: &Program,
+    options: LoweringOptions,
+    artifacts: gpu_pointwise::Artifacts,
+) -> String {
     let symbols: Vec<_> = (0..program.functions.len())
         .map(|index| format!("@__vita_function_{index}"))
         .collect();
@@ -161,6 +170,7 @@ pub fn emit_with_lowering_options(program: &Program, options: LoweringOptions) -
         true,
         None,
         options,
+        artifacts,
     )
 }
 
@@ -220,6 +230,7 @@ pub fn emit_units_with_lowering_options(
                 owner == &owners[program.entry],
                 Some((owner, owners)),
                 options,
+                gpu_pointwise::Artifacts::new(),
             );
             (owner.clone(), output)
         })
@@ -260,6 +271,7 @@ pub fn emit_library_unit_with_options(
         false,
         Some((owner, owners)),
         options,
+        gpu_pointwise::Artifacts::new(),
     );
     (owner.clone(), output)
 }
@@ -305,6 +317,7 @@ fn emit_module(
     has_entry: bool,
     unit: Option<(&str, &[String])>,
     options: LoweringOptions,
+    gpu_artifacts: gpu_pointwise::Artifacts,
 ) -> String {
     let LoweringOptions {
         freestanding,
@@ -329,6 +342,11 @@ fn emit_module(
             && unit.is_some_and(|(_, owners)| compact_boundary::entry_is_isolated(program, owners));
     let mut globals = Globals {
         freestanding,
+        gpu_artifacts: if freestanding {
+            gpu_pointwise::Artifacts::new()
+        } else {
+            gpu_artifacts
+        },
         auto_parallel: auto_parallel && !freestanding,
         native_proofs,
         recursive: if freestanding {
@@ -449,6 +467,24 @@ fn emit_module(
     }
     // The scoped thread runtime also uses the raw allocation and word primitives.
     let needs_workers = globals.threads || !globals.count_workers.is_empty();
+    if !globals.gpu_images.is_empty() {
+        if !globals.cells && !globals.cell_arrays && !globals.text_storage && !needs_workers {
+            output.push_str("declare ptr @malloc(i64)\ndeclare void @free(ptr)\n");
+        }
+        for (index, image) in globals.gpu_images.iter().enumerate() {
+            let encoded = image
+                .iter()
+                .map(|byte| format!("\\{byte:02X}"))
+                .collect::<String>();
+            writeln!(
+                output,
+                "@.vita.gpu.image.{index} = private constant [{} x i8] c\"{encoded}\", align 8",
+                image.len()
+            )
+            .unwrap();
+        }
+        gpu_pointwise::emit_runtime(&mut output);
+    }
     if globals.cells || globals.cell_arrays || globals.text_storage || needs_workers {
         output.push_str(TEXT_STORAGE);
         output.push_str(bootstrap::text_storage());
@@ -811,6 +847,8 @@ fn ty(ty: &Type) -> String {
 #[derive(Default)]
 struct Globals {
     recursive: Vec<bool>,
+    gpu_artifacts: gpu_pointwise::Artifacts,
+    gpu_images: Vec<Vec<u8>>,
     stack_guard: bool,
     auto_parallel: bool,
     native_proofs: bool,
@@ -2461,7 +2499,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 statements = &statements[2..];
                 continue;
             }
-            let (count, joined) = match dense_loops::emit(self, statements) {
+            let gpu_joined = gpu_pointwise::emit(self, &statements[0]);
+            let cpu_statements = if gpu_joined.is_some() {
+                &statements[..1]
+            } else {
+                statements
+            };
+            let (count, joined) = match dense_loops::emit(self, cpu_statements) {
                 Some((count, joined)) => (count, Some(joined)),
                 None => (1, None),
             };
@@ -2479,6 +2523,11 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
             if let Some(joined) = joined {
                 self.branch(&joined);
                 self.label(&joined);
+            }
+            if let Some(joined) = gpu_joined {
+                self.branch(&joined);
+                self.label(&joined);
+                self.path_reuse.reset();
             }
             statements = remaining;
         }

@@ -28,6 +28,9 @@ fn scalar_kernel_uses_checked_worker_and_bounds_guard() {
         assert!(ir.contains("fmul float"));
         assert!(ir.contains("fadd float"));
         assert!(!ir.contains(" fast "));
+        assert!(!ir.contains(" contract "));
+        assert!(ir.contains("\"denormal-fp-math\"=\"ieee,ieee\""));
+        assert!(ir.contains("\"denormal-fp-math-f32\"=\"ieee,ieee\""));
         let ll = scratch.0.join("kernel.ll");
         std::fs::write(&ll, ir).unwrap();
         assert!(
@@ -90,9 +93,45 @@ fn native_artifacts_for_installed_llvm_gpu_targets() {
             let ptx = String::from_utf8(bytes).unwrap();
             assert!(ptx.contains(".target sm_80"));
             assert!(ptx.contains(".entry vita_kernel"));
+            assert!(ptx.contains("mul.rn.f32") && ptx.contains("add.rn.f32"));
+            assert!(!ptx.contains("fma.") && !ptx.contains(".ftz"));
         } else {
             assert_eq!(&bytes[..4], b"\x7fELF");
             assert_eq!(&bytes[16..20], &[3, 0, 224, 0]); // ET_DYN, EM_AMDGPU
+            let source_ir = scratch.0.join("device.ll");
+            let assembly = scratch.0.join("device.s");
+            let mut emit_args = args.clone().to_vec();
+            emit_args[4] = source_ir.to_str().unwrap().to_owned();
+            emit_args.push("--emit-llvm".into());
+            gpu::command(&emit_args).unwrap();
+            assert!(
+                Command::new("llc")
+                    .args([
+                        "-O2",
+                        "-fp-contract=off",
+                        "-mcpu=gfx1100",
+                        "-filetype=asm",
+                        "-o"
+                    ])
+                    .arg(&assembly)
+                    .arg(&source_ir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let text = std::fs::read_to_string(assembly).unwrap();
+            assert!(text.contains("v_mul_f32") && text.contains("v_add_f32"));
+            assert!(!text.contains("v_fma_f32") && !text.contains("v_fmac_f32"));
+            // AMD's mode 3 keeps denormal inputs and results, mode 0 rounds to nearest.
+            assert!(text.lines().any(
+                |line| line.trim().starts_with(".amdhsa_float_denorm_mode_32")
+                    && line.split_whitespace().nth(1) == Some("3")
+            ));
+            assert!(text.lines().any(
+                |line| line.trim().starts_with(".amdhsa_float_round_mode_32")
+                    && line.split_whitespace().nth(1) == Some("0")
+            ));
+
             assert!(
                 bytes
                     .windows(b"vita_kernel.kd".len())

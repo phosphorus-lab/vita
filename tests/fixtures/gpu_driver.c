@@ -70,8 +70,15 @@ static int launch(void *kernel, unsigned gx, unsigned gy, unsigned gz,
                 for (uint64_t k = 0; k < inner; ++k) sum += a[i * inner + k] * b[k * columns + j];
                 out[i * columns + j] = sum;
             }
+        } else if (getenv("VITA_MOCK_GPU_F64")) {
+            double *wide_out = device_address(args[0], cuda);
+            const double *wide_a = device_address(args[2], cuda);
+            const double *wide_b = device_address(args[3], cuda);
+            for (uint64_t i = 0; i < count; ++i)
+                wide_out[i] = getenv("VITA_MOCK_GPU_ADD") ? wide_a[i] + wide_b[i] : wide_a[i] * wide_b[i] + 1.0;
         } else {
-            for (uint64_t i = 0; i < count; ++i) out[i] = a[i] * b[i] + 1.0f;
+            for (uint64_t i = 0; i < count; ++i)
+                out[i] = getenv("VITA_MOCK_GPU_ADD") ? a[i] + b[i] : a[i] * b[i] + 1.0f;
         }
     }
     pending = 1;
@@ -98,6 +105,10 @@ int cuCtxDestroy_v2(void *ctx) {
     return 0;
 }
 int cuModuleLoad(void **module, const char *path) { return load(module, path); }
+int cuModuleLoadData(void **module, const void *image) {
+    if (!image || !strstr((const char *)image, ".entry vita_kernel")) return 19;
+    return load(module, "embedded PTX");
+}
 int cuModuleUnload(void *module) { return unload(module); }
 int cuModuleGetFunction(void **kernel, void *module, const char *name) { return function(kernel, module, name); }
 int cuMemAlloc_v2(uint64_t *address, size_t size) {
@@ -108,7 +119,7 @@ int cuMemAlloc_v2(uint64_t *address, size_t size) {
 }
 int cuMemFree_v2(uint64_t address) { return release((void *)(uintptr_t)address); }
 int cuMemcpyHtoD_v2(uint64_t address, const void *host, size_t size) {
-    if (fail_upload) return 13;
+    if (fail_upload || getenv("VITA_MOCK_GPU_FAIL_UPLOAD")) return 13;
     memcpy((void *)(uintptr_t)address, host, size);
     return 0;
 }
@@ -126,13 +137,18 @@ int cuCtxSynchronize(void) { return synchronize(); }
 
 int hipInit(unsigned flags) { return flags ? 15 : 0; }
 int hipSetDevice(int ordinal) { return ordinal ? 16 : 0; }
+int hipGetDevice(int *ordinal) { *ordinal = 0; return 0; }
 int hipModuleLoad(void **module, const char *path) { return load(module, path); }
+int hipModuleLoadData(void **module, const void *image) {
+    if (!image || memcmp(image, "\177ELF", 4)) return 20;
+    return load(module, "embedded HSA code object");
+}
 int hipModuleUnload(void *module) { return unload(module); }
 int hipModuleGetFunction(void **kernel, void *module, const char *name) { return function(kernel, module, name); }
 int hipMalloc(void **pointer, size_t size) { return allocate(pointer, size); }
 int hipFree(void *pointer) { return release(pointer); }
 int hipMemcpy(void *destination, const void *source, size_t size, int kind) {
-    if ((kind == 1 && fail_upload) || (kind == 2 && pending)) return 17;
+    if ((kind == 1 && (fail_upload || getenv("VITA_MOCK_GPU_FAIL_UPLOAD"))) || (kind == 2 && pending)) return 17;
     if (kind != 1 && kind != 2) return 18;
     memcpy(destination, source, size);
     return 0;
@@ -143,3 +159,12 @@ int hipModuleLaunchKernel(void *kernel, unsigned gx, unsigned gy, unsigned gz,
     return launch(kernel, gx, gy, gz, bx, by, bz, shared, stream, args, extra, 0);
 }
 int hipDeviceSynchronize(void) { return synchronize(); }
+
+/* The native adapter closes its dynamically loaded driver after every launch. */
+__attribute__((destructor)) static void mock_cleanup_log(void) {
+    const char *log = getenv("VITA_MOCK_GPU_CLEANUP_LOG");
+    if (log) {
+        FILE *file = fopen(log, "a");
+        if (file) { fprintf(file, "%d\n", mock_resources()); fclose(file); }
+    }
+}

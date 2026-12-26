@@ -16,7 +16,7 @@ vitac gpu examples/gpu_affine.vita affine amd gfx1100 affine.hsaco
 vitac gpu examples/gpu_affine.vita affine amd gfx1100 affine.ll --emit-llvm
 ```
 
-Use an architecture supported by your GPU and LLVM. Artifact emission requires Linux and LLVM `llc` with the appropriate target enabled. AMD also requires `ld.lld`. The `--emit-llvm` option produces inspectable target-specific LLVM IR without those tools. Except for LLVM's own instruction selection, floating-point arithmetic keeps source operation order, uses no fast-math flags and requests IEEE denormal behavior.
+Use an architecture supported by your GPU and LLVM. Artifact emission requires Linux and LLVM `llc` with the appropriate target enabled. AMD also requires `ld.lld`. The `--emit-llvm` option produces inspectable target-specific LLVM IR without those tools. Except for LLVM's own instruction selection, floating-point arithmetic keeps source operation order, disables contraction of separate floating operations, uses no fast-math flags and requests IEEE denormal behavior.
 
 ## Run from the command line
 
@@ -58,7 +58,7 @@ Each output element is computed independently, with its reduction traversed in i
 
 ## Automatic offload of checked Vita loops
 
-Use the experimental interpreter option to automatically consider ordinary pointwise loops for GPU execution. No GPU-specific operations are required in the source loop.
+Use the experimental interpreter or native compiler option to automatically consider ordinary pointwise loops for GPU execution. No GPU-specific operations are required in the source loop.
 
 ```vita
 $a = [2.0; 65536];
@@ -76,11 +76,19 @@ print(out[0]);
 vitac run main.vita --experimental-auto-gpu nvidia:sm_80
 # or
 vitac run main.vita --experimental-auto-gpu amd:gfx1100
+
+# Compile a hosted executable with embedded device kernels.
+vitac build main.vita --experimental-auto-gpu nvidia:sm_80 -O2 -o main
+./main
+# Or build for the chosen AMD architecture.
+vitac build main.vita --experimental-auto-gpu amd:gfx1100 -O2 -o main-amd
 ```
 
-A replayable `gpu-pointwise/v1` certificate is derived from Checked IR. It accepts an ordinary unit-step `usize` while loop with one indexed float assignment or compound update and an ordinary increment. The destination and any array reads must use the current index. The value expression may contain finite literals, scalar captures, array reads, negation, addition, subtraction, and multiplication of `f32` or `f64`. Each input buffer is snapshotted before the launch. The result is staged separately and committed through the interpreter's ordinary copy-on-write path only after the complete launch and readback succeed. The induction value and interpreter fuel are advanced by the same amounts as the original checked loop. Shared grants, unsupported expressions, short buffers, insufficient fuel/stack space, exceptional floating-point values, or driver/tool failures take the ordinary interpreter path, preserving effects and binding identity. Compiled worker artifacts are cached for the execution; after a driver/compiler failure, subsequent candidates remain on the CPU.
+A replayable `gpu-pointwise/v1` certificate is derived from Checked IR and shared by the interpreter and native compiler. It accepts an ordinary unit-step `usize` while loop with one indexed float assignment or compound update and an ordinary increment. The destination and any array reads must use the current index. The value expression may contain finite literals, scalar captures, array reads, negation, addition, subtraction, and multiplication of `f32` or `f64`. Each input buffer is snapshotted before the launch. The result is staged separately and committed through the ordinary copy-on-write path only after the complete launch, readback, and driver cleanup succeed. This preserves shared binding and cell identities. In the interpreter, the induction value and fuel advance by the same amounts as the original checked loop. Its compiled worker artifacts are cached for the execution; after a driver/compiler failure, subsequent candidates remain on the CPU.
 
-The current dispatch threshold is 65,536 iterations. The option is experimental and applies to `vitac run`; ordinary native executables continue using their existing CPU code generation. Tensor shapes for the explicit tensor launcher are supplied separately rather than inferred from arbitrary nested Vita programs.
+In a native build, the selected GPU architecture's device images are compiled during `vitac build` and embedded in the executable. A hosted LLVM driver adapter dynamically loads CUDA or HIP, transfers staged buffers, and invokes the in-memory kernel image. No CUDA or ROCm SDK is required to build the compiler or link the native executable, and the executable needs neither `vitac` nor the LLVM device tools at runtime. It uses the installed GPU driver when available. Native code replays the existing CPU lowering following a failed guard or dispatch. Shared write grants, unsupported expressions, short buffers, allocation failures in staging, exceptional floating-point values, insufficient interpreter fuel/stack space, and driver/tool failures all retain checked CPU execution. The cutoff is currently 65,536 iterations. Native build-time device compilation failures leave the CPU implementation available.
+
+Automatic offload currently applies to these pointwise statement loops in interpreted programs and regular hosted native executables. The native option requires proofs enabled and does not yet apply to cross-target builds, split/incremental objects, LTO/PGO, or `-c`/`-S`. Use `emit-llvm --experimental-auto-gpu <target:arch>` to inspect the corresponding whole-program LLVM module; link it with the usual native libraries and `-ldl` if compiling that IR separately. Tensor shapes for the explicit tensor launcher are supplied separately rather than inferred from arbitrary nested Vita programs.
 
 ## Launch contract
 
@@ -128,4 +136,4 @@ In an application, check every driver return code and release the loaded module 
 
 The selected function must have at least one parameter, with each parameter and the result being a scalar `f16`, `bf16`, `f32`, or `f64`. The backend accepts straight-line local initialization and updates, numeric literals, local reads, negation, addition, subtraction, multiplication and division after scalar ABI lowering. It rejects managed cells, externally observable shared mutation, indirect or direct function calls, control flow, integer arithmetic that requires overflow diagnostics, arrays inside the worker, and other runtime operations. Rejected functions still work through the ordinary compiler where supported by Vita.
 
-The GPU paths currently produce loadable device artifacts, support explicit synchronous elementwise/tensor execution, and provide guarded automatic pointwise offload during interpreter execution. GPU device memory and synchronization are owned by the launcher. A general Vita language API for persistent device-resident values, asynchronous execution, and automatic GPU dispatch from native executables is future work. GPU execution requires a compatible CUDA or ROCm driver and hardware.
+The GPU paths currently produce loadable device artifacts, support explicit synchronous elementwise/tensor execution, and provide guarded automatic pointwise offload during interpreter and native execution. GPU device memory and synchronization are owned by the launcher. A general Vita language API for persistent device-resident values, asynchronous execution, and automatic recognition of tensor reductions in arbitrary nested source loops is future work. GPU execution requires a compatible CUDA or ROCm driver and hardware. Regression coverage includes LLVM verification, device artifact generation, native and interpreted mock-driver launches, cleanup, CPU fallback, and separate arithmetic/denormal-mode checks. These tests exercise the driver ABI with host-backed mocks; they do not establish execution or performance on physical GPU hardware.

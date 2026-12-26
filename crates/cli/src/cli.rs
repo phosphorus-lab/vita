@@ -22,6 +22,8 @@ Options:
   --build-log[=<label>]  Report completed units and cache hits, optionally naming the target.
   --color=auto|always|never  Color build-log status words (default: auto).
   --native-source <file>  Include a C companion in an incremental build.
+  --experimental-auto-gpu <target:arch>
+                  Automatically offload verified floating-point loops with CPU fallback.
   --experimental-auto-parallel
                   Split verified independent loop iterations across up to eight CPUs when available.
   --no-proofs     Disable verified Vita optimizations.

@@ -42,7 +42,7 @@ Native builds can elide overflow checks on integer addition, subtraction and mul
 
 ### Experimental GPU kernels
 
-Use `vitac gpu` to compile independent floating-point Vita functions to NVIDIA PTX or AMDGPU HSA code objects and `vitac gpu-run` to launch them. `vitac gpu-tensor` supports shaped matrix multiplication and row reductions in `f16`, `bf16`, `f32`, and `f64`. `vitac run --experimental-auto-gpu nvidia:sm_80` (or `amd:gfx1100`) automatically offloads sufficiently large, checked pointwise float array loops. It stages snapshots, preserves ordinary copy-on-write identities, and falls back to checked CPU execution on unsupported operations or launch failure. See [GPU kernel compilation and launch contract](docs/gpu.md) for supported operations, examples and hardware requirements.
+Use `vitac gpu` to compile independent floating-point Vita functions to NVIDIA PTX or AMDGPU HSA code objects and `vitac gpu-run` to launch them. `vitac gpu-tensor` supports shaped matrix multiplication and row reductions in `f16`, `bf16`, `f32`, and `f64`. `vitac run` and regular hosted `vitac build` with `--experimental-auto-gpu nvidia:sm_80` (or `amd:gfx1100`) automatically offload sufficiently large, checked pointwise float array loops. Native builds embed verified device images and require only the optional GPU driver at runtime. It stages snapshots, preserves ordinary copy-on-write identities, and falls back to checked CPU execution on unsupported operations or launch failure. See [GPU kernel compilation and launch contract](docs/gpu.md) for supported operations, examples and hardware requirements.
 
 ### Native storage and calls
 
