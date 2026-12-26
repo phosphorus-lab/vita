@@ -4,6 +4,7 @@ mod editor;
 mod incremental;
 pub use vita_core::{diagnostic, ir};
 pub mod driver;
+pub mod gpu;
 pub mod interpreter;
 pub use vita_codegen as llvm;
 mod half;

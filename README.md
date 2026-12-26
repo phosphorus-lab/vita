@@ -40,6 +40,10 @@ Both runs print `20`, `25`, and `65` on separate lines. The example passes an ar
 
 Native builds can elide overflow checks on integer addition, subtraction and multiplication when argument ranges and earlier conditions prove the operation safe. The proof uses return ranges from direct calls within the same native unit, including recursive calls. For eligible recursive calls, Vita can also generate a guarded by-value variant. It checks the argument ranges at entry and uses the ordinary checked function outside those ranges. Run `vitac proofs <file>` to inspect `integer-range/v1` and `guarded-range/v1` certificates. Use `--no-proofs` with `build` or `emit-llvm` to compare the checked baseline.
 
+### Experimental GPU kernels
+
+Use `vitac gpu` to compile independent floating-point Vita functions to NVIDIA PTX or AMDGPU HSA code objects. The device entry transforms one element per GPU thread and can be launched using CUDA or HIP. See [GPU kernel compilation and launch contract](docs/gpu.md) for supported Checked IR operations, examples and hardware requirements.
+
 ### Native storage and calls
 
 Private records with up to eight unmanaged scalar fields can use a stack slot that LLVM can split into registers. Same-unit calls can pass those fields by value when every use in the call group only reads or forwards the record. For managed arrays, enums and nested records, the compiler can pass an existing reference to a read-only call and skip a redundant retain/release pair. Bindings that share the same cell continue to observe shared writes. Direct calls on a local captureless closure can also pass eligible scalars by value when the receiver is unused. A call can pass an integer by value alongside a managed floating-point array, or a float alongside an integer array, when the other parameters also exclude an alias. These decisions account for recursive calls, aliasing and argument evaluation order.

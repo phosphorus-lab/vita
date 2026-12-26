@@ -40,6 +40,8 @@ Additional commands:
   vitac lex '<source>'               Print tokens.
   vitac ir <file>                    Print Checked IR.
   vitac emit-llvm <file> [-o <file>] Emit LLVM IR.
+  vitac gpu <file> <function> <nvidia|amd> <architecture> <output> [--emit-llvm]
+                                     Compile a device-resident elementwise GPU kernel.
   vitac proofs <file>                Show verified optimizations.
   vitac build <file> [options]       Compile a program.";
 
@@ -61,6 +63,13 @@ fn main() -> ExitCode {
             println!("vitac {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        [command, rest @ ..] if command == "gpu" => match vita::gpu::command(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            }
+        },
         [command, source] if command == "lex" => tokens(source),
         [command, ..]
             if matches!(
