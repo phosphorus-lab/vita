@@ -113,6 +113,13 @@ def stamp(name, new):
             if count != 1:
                 raise ValueError("Unexpected formatter version string")
             formatter_main.write_text(s)
+            stage1_main = Path("selfhost/src/compiler_main.vita")
+            if stage1_main.exists():
+                s, count = re.subn(r'"vitac-stage1 [0-9]+\.[0-9]+\.[0-9]+"', f'"vitac-stage1 {new}"',
+                                   stage1_main.read_text())
+                if count != 1:
+                    raise ValueError("Unexpected stage-one compiler version string")
+                stage1_main.write_text(s)
         if new != old:
             run("cargo", "generate-lockfile", "--offline")
     else:

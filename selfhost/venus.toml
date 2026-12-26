@@ -5,3 +5,7 @@ version = "0.0.2"
 [target.vitafmt]
 source_dir = "src"
 entry = "main.vita"
+
+[target.vitac-stage1]
+source_dir = "src"
+entry = "compiler_main.vita"

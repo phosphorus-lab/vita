@@ -1,9 +1,10 @@
 #stdlib::{file, io, process};
 #formatter;
 #lexer;
+#tree;
 
 fn usage() {
-    io::writeln("vitafmt [--write | --check | --tokens] <file.vita>...");
+    io::writeln("vitafmt [--write | --check | --tokens | --tree] <file.vita>...");
 }
 
 fn fail(message: str) {
@@ -21,20 +22,34 @@ fn tokens(source: str) -> Result<bool, str> {
     Ok(true)
 }
 
+fn show_tree(source: str) -> Result<bool, str> {
+    $layout = tree::parse(source) => { Ok(value) => value, Err(reason) => { return Err(reason); } };
+    * index: 0..(layout.tokens.len() - 1) {
+        $token = layout.tokens[index];
+        $role = (layout.roles[index] == "") ? { "token" }! { layout.roles[index] };
+        io::writeln(str::format("{index} {role} {} {} parent={} pair={}", token.start, token.end, layout.parent[index], layout.pair[index]));
+    }
+    Ok(true)
+}
+
 fn main() {
     $argc = process::argc();
     $mode = process::arg(1);
     ? mode == "--help" || mode == "-h" { usage(); return; }
     ? mode == "--version" { io::writeln("vitafmt 0.0.2"); return; }
     $start = 1;
-    ? mode == "--write" || mode == "--check" || mode == "--tokens" { start = 2; }
+    ? mode == "--write" || mode == "--check" || mode == "--tokens" || mode == "--tree" { start = 2; }
     ! { mode = "stdout"; }
     ? argc <= start { usage(); process::exit(2); }
-    ? (mode == "stdout" || mode == "--tokens") && argc != start + 1 { fail("expected one source file"); }
+    ? (mode == "stdout" || mode == "--tokens" || mode == "--tree") && argc != start + 1 { fail("expected one source file"); }
     $changed = false;
     * index: start..argc {
         $path = process::arg(index);
         $source = file::try_read(path) => { Ok(value) => value, Err(reason) => { fail(str::format("{path}: {reason}")); "" } };
+        ? mode == "--tree" {
+            show_tree(source) => { Ok(_) => {}, Err(reason) => { fail(str::format("{path}: {reason}")); } };
+            continue;
+        }
         ? mode == "--tokens" {
             tokens(source) => { Ok(_) => {}, Err(reason) => { fail(str::format("{path}: {reason}")); } };
             continue;

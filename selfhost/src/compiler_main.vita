@@ -1,0 +1,71 @@
+#stdlib::{file, io, path, process, string};
+#syntax;
+#checker;
+#codegen;
+
+fn usage() { io::writeln("vitac-stage1 [check|ast|ir|emit-llvm|build] <file.vita> [-O0|-O2] [-o <file>]"); }
+fn fail(reason: str) { process::error(str::format("vita-stage1: {reason}")); process::exit(2); }
+fn dump(program: syntax::Program) {
+    * id: 1..program.used {
+        $node = program.nodes[id];
+        io::writeln(str::format("{id} {} '{}' : {} @{} left={} right={} extra={} next={} slot={}", node.kind, node.text, node.ty, node.start, node.left, node.right, node.extra, node.next, node.slot));
+    }
+}
+fn write(pathname: str, text: str) {
+    file::try_write(pathname, text) => { Ok(_) => {}, Err(reason) => { fail(reason); } };
+}
+fn cleanup(directory: str, ir: str, binary: str) {
+    ? file::is_file(ir) { file::remove_file(ir); }
+    ? file::is_file(binary) { file::remove_file(binary); }
+    file::remove_dir(directory);
+}
+fn build(text: str, output: str, optimization: str) {
+    $relative_parent = path::parent(output);
+    $parent = (relative_parent == "") ? { file::cwd() }! { file::absolute(relative_parent) };
+    // Allocate the link output in the destination directory. Rename only on
+    // successful compilation, so a failed stage cannot clobber the old executable.
+    ? !file::is_dir(parent) { fail("output directory does not exist"); }
+    $directory = file::temp_dir(parent);
+    $ir = str::format("{directory}/input.ll");
+    $binary = str::format("{directory}/program");
+    write(ir, text);
+    $status = process::run("clang", ["-target", "x86_64-unknown-linux-gnu", "-x", "ir", optimization, ir, "-pthread", "-o", binary]);
+    ? status != 0 { cleanup(directory, ir, binary); process::exit(status); }
+    file::move_file(binary, output);
+    cleanup(directory, ir, binary);
+}
+fn main() {
+    $count = process::argc();
+    $first = process::arg(1);
+    ? first == "--help" || first == "-h" { usage(); return; }
+    ? first == "--version" { io::writeln("vitac-stage1 0.0.2"); return; }
+    $mode = "build";
+    $at = 1;
+    ? first == "check" || first == "ast" || first == "ir" || first == "emit-llvm" || first == "build" { mode = first; at += 1; }
+    $input = "";
+    $output = "";
+    $optimization = "-O2";
+    * at < count {
+        $arg = process::arg(at);
+        ? arg == "-o" && output == "" { at += 1; ? at >= count { fail("missing output path"); } output = process::arg(at); }
+        !? arg == "-O0" || arg == "-O2" { optimization = arg; }
+        !? !arg.starts("-") && input == "" { input = arg; }
+        ! { fail(str::format("unsupported argument {arg}")); }
+        at += 1;
+    }
+    ? input == "" { usage(); process::exit(2); }
+    $source = file::try_read(input) => { Ok(value) => value, Err(reason) => { fail(reason); "" } };
+    $parsed = syntax::parse(source) => { Ok(value) => value, Err(reason) => { fail(str::format("{input}:{reason}")); syntax::parse("").unwrap() } };
+    ? mode == "ast" { dump(parsed); return; }
+    $checked = checker::check(parsed) => { Ok(value) => value, Err(reason) => { fail(str::format("{input}:{reason}")); parsed } };
+    ? mode == "check" { return; }
+    ? mode == "ir" { dump(checked); return; }
+    ? output == "" && mode == "build" { output = path::stem(input); }
+    ? output != "" && file::exists(output) && file::absolute(output) == file::absolute(input) { fail("refusing to overwrite source file"); }
+    $ir = codegen::emit(checked, input);
+    ? mode == "emit-llvm" {
+        ? output == "" { io::write(ir); }! { write(output, ir); }
+        return;
+    }
+    build(ir, output, optimization);
+}

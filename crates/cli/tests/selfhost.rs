@@ -92,6 +92,26 @@ fn vita_formatter_preserves_tokens_and_is_idempotent() {
     }
     assert_eq!(end, canonical.len());
 
+    let complex = "struct Pair<T>{left:T,right:T} fn twice(x:i32)->i32{$n=x*-2; ? n<0{return -n;}!{return n+1;}} fn main(){print(twice(5));}";
+    fs::write(&input, complex).unwrap();
+    let structured = String::from_utf8(success(Command::new(&binary).arg(&input))).unwrap();
+    assert!(structured.contains("struct Pair<T> {\n    left: T,\n    right: T\n}"));
+    assert!(structured.contains("x * -2"));
+    assert!(structured.contains("n < 0"));
+    assert_eq!(
+        vita_parser::lex(complex).unwrap(),
+        vita_parser::lex(&structured).unwrap()
+    );
+    fs::write(&input, &structured).unwrap();
+    assert_eq!(
+        success(Command::new(&binary).arg(&input)),
+        structured.as_bytes()
+    );
+    let tree = String::from_utf8(success(Command::new(&binary).arg("--tree").arg(&input))).unwrap();
+    assert!(tree.contains("generic-open"));
+    assert!(tree.contains("record-open"));
+    assert!(tree.contains("prefix"));
+
     for bad in [
         "fn main() {",
         "fn main(){ /* unterminated",

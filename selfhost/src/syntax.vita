@@ -1,0 +1,301 @@
+// Arena-based syntax tree for the first self-hosted compiler stage.
+#stdlib::string;
+#lexer;
+
+@struct Token { kind: str, text: str, start: usize, end: usize }
+@struct Node {
+    kind: str, text: str, ty: str, start: usize,
+    left: usize, right: usize, extra: usize, next: usize, slot: usize
+}
+@struct Program { source: str, nodes: Node[], root: usize, used: usize }
+
+fn empty_token() -> Token { .{ kind = "eof", text = "", start = 0, end = 0 } }
+fn empty_node() -> Node {
+    .{ kind = "", text = "", ty = "", start = 0, left = 0, right = 0, extra = 0, next = 0, slot = 0 }
+}
+
+@fn lex(source: str, trivia: bool) -> Result<Token[], str> {
+    // Two passes allocate one dense token array of the exact length.
+    $count: usize = 1;
+    $at: usize = 0;
+    * at < source.byte_len() {
+        $item = lexer::scan(source, at) => { Ok(value) => value, Err(reason) => { return Err(reason); } };
+        ? trivia || item.kind != "token.space" && item.kind != "token.comment" { count += 1; }
+        at = item.end;
+    }
+    $tokens = [empty_token(); count];
+    $index: usize = 0;
+    at = 0;
+    * at < source.byte_len() {
+        $item = lexer::scan(source, at).unwrap();
+        ? trivia || item.kind != "token.space" && item.kind != "token.comment" {
+            tokens[index] = Token { kind = item.kind, text = source.slice(item.start, item.end), start = item.start, end = item.end };
+            index += 1;
+        }
+        at = item.end;
+    }
+    tokens[index] = Token { kind = "eof", text = "", start = at, end = at };
+    Ok(tokens)
+}
+
+@fn location(source: str, offset: usize) -> str {
+    $line: usize = 1;
+    $column: usize = 1;
+    $at: usize = 0;
+    * at < offset && at < source.byte_len() {
+        $byte = source.byte_at(at);
+        ? byte == 10 { line += 1; column = 1; }
+        ! { column += 1; }
+        at += 1;
+    }
+    str::format("{line}:{column}")
+}
+
+struct Parser { tokens: Token[], at: usize, nodes: Node[], used: usize, error: str, source: str }
+
+impl Parser {
+    fn peek() -> Token { .tokens[.at] }
+    fn text() -> str { .tokens[.at].text }
+    fn following() -> str { ? .at + 1 >= .tokens.len() { return ""; } .tokens[.at + 1].text }
+    fn eof() -> bool { .tokens[.at].kind == "eof" }
+    fn take() -> Token {
+        $token = .peek();
+        ? !.eof() { .at += 1; }
+        token
+    }
+    fn fail(message: str) {
+        ? .error == "" {
+            $position = location(.source, .peek().start);
+            .error = str::format("{position}: {message}");
+        }
+    }
+    fn expect(text: str) -> bool {
+        ? .text() == text { .take(); return true; }
+        $found = .text();
+        .fail(str::format("expected '{text}', found '{found}'"));
+        false
+    }
+    fn accept(text: str) -> bool {
+        ? .text() != text { return false; }
+        .take(); true
+    }
+    fn identifier() -> Token {
+        $token = .peek();
+        ? token.kind != "token.name" { .fail("expected identifier"); return token; }
+        .take()
+    }
+    fn node(kind: str, text: str, start: usize, left: usize, right: usize, extra: usize) -> usize {
+        ? .error != "" { return 0; }
+        $index = .used;
+        ? index >= .nodes.len() { .fail("syntax arena exhausted"); return 0; }
+        .nodes[index] = Node { kind = kind, text = text, ty = "", start = start, left = left, right = right, extra = extra, next = 0, slot = 0 };
+        .used += 1;
+        index
+    }
+    fn type_name() -> str {
+        ? .accept("(") { .expect(")"); return "()"; }
+        $name = .identifier().text;
+        name
+    }
+    fn append(tail: usize, item: usize) { ? tail != 0 && item != 0 { .nodes[tail].next = item; } }
+
+    fn primary() -> usize {
+        ? .error != "" { return 0; }
+        $token = .take();
+        ? token.kind == "token.number" { return .node("literal", token.text, token.start, 0, 0, 0); }
+        ? token.kind == "token.string" { return .node("string", token.text, token.start, 0, 0, 0); }
+        ? token.text == "true" || token.text == "false" { return .node("literal", token.text, token.start, 0, 0, 0); }
+        ? token.text == "(" {
+            $inner = .expression(1);
+            .expect(")");
+            return inner;
+        }
+        ? token.text == "-" || token.text == "!" {
+            $value = .primary();
+            return .node("unary", token.text, token.start, value, 0, 0);
+        }
+        ? token.kind != "token.name" { .fail(str::format("unsupported expression '{}'", token.text)); return 0; }
+        $name = token.text;
+        ? .accept("::") { $member = .identifier().text; name = str::format("{name}::{member}"); }
+        ? !.accept("(") { return .node("name", name, token.start, 0, 0, 0); }
+        $head: usize = 0;
+        $tail: usize = 0;
+        * !.eof() && .error == "" && .text() != ")" {
+            $item = .expression(1);
+            ? head == 0 { head = item; }
+            .append(tail, item);
+            tail = item;
+            ? !.accept(",") { break; }
+        }
+        .expect(")");
+        .node("call", name, token.start, head, 0, 0)
+    }
+
+    fn expression(minimum: i32) -> usize {
+        $left = .primary();
+        * .error == "" && !.eof() {
+            $operator = .peek();
+            $priority = precedence(operator.text);
+            ? priority < minimum { break; }
+            .take();
+            $right = .expression(priority + 1);
+            left = .node("binary", operator.text, operator.start, left, right, 0);
+        }
+        ? minimum == 1 && .error == "" && .text() == "?" {
+            $start = .take().start;
+            .expect("{");
+            $yes = .expression(1);
+            .expect("}"); .expect("!"); .expect("{");
+            $no = .expression(1);
+            .expect("}");
+            left = .node("conditional", "", start, left, yes, no);
+        }
+        left
+    }
+
+    fn block() -> usize {
+        $start = .peek().start;
+        .expect("{");
+        $head: usize = 0;
+        $tail: usize = 0;
+        * !.eof() && .error == "" && .text() != "}" {
+            $item = .statement();
+            ? head == 0 { head = item; }
+            .append(tail, item);
+            tail = item;
+        }
+        .expect("}");
+        .node("block", "", start, head, 0, 0)
+    }
+
+    fn branch(start: usize) -> usize {
+        $condition = .expression(1);
+        $yes = .block();
+        $no: usize = 0;
+        ? .accept("!?") { no = .branch(.peek().start); }
+        !? .accept("!") { no = .block(); }
+        .node("if", "", start, condition, yes, no)
+    }
+
+    fn statement() -> usize {
+        ? .error != "" { return 0; }
+        $token = .peek();
+        ? .accept("$") {
+            $name = .identifier().text;
+            $annotation = "";
+            ? .accept(":") { annotation = .type_name(); }
+            .expect("=");
+            $value = .expression(1);
+            .expect(";");
+            $node = .node("bind", name, token.start, value, 0, 0);
+            ? node != 0 { .nodes[node].ty = annotation; }
+            return node;
+        }
+        ? .accept("return") {
+            $value: usize = 0;
+            ? .text() != ";" { value = .expression(1); }
+            .expect(";");
+            return .node("return", "", token.start, value, 0, 0);
+        }
+        ? .accept("?") { return .branch(token.start); }
+        ? .accept("*") {
+            ? .peek().kind == "token.name" && .following() == ":" {
+                $name = .identifier().text;
+                .expect(":");
+                $first = .expression(1);
+                $kind = "for";
+                ? .accept("..=") { kind = "for_inclusive"; }
+                ! { .expect(".."); }
+                $last = .expression(1);
+                $body = .block();
+                return .node(kind, name, token.start, first, last, body);
+            }
+            $condition: usize = 0;
+            ? .text() != "{" { condition = .expression(1); }
+            $body = .block();
+            return .node("while", "", token.start, condition, body, 0);
+        }
+        ? token.text == "break" || token.text == "continue" {
+            .take(); .expect(";"); return .node(token.text, "", token.start, 0, 0, 0);
+        }
+        ? token.text == "{" { return .block(); }
+        $value = .expression(1);
+        $operator = .text();
+        ? assignment(operator) {
+            .take();
+            $right = .expression(1);
+            .expect(";");
+            return .node("assign", operator, token.start, value, right, 0);
+        }
+        ? .accept(";") { return .node("evaluate", "", token.start, value, 0, 0); }
+        ? .text() == "}" || .eof() { return .node("tail", "", token.start, value, 0, 0); }
+        .fail("expected ';' after expression");
+        0
+    }
+
+    fn function() -> usize {
+        $start = .peek().start;
+        .expect("fn");
+        $name = .identifier().text;
+        .expect("(");
+        $head: usize = 0;
+        $tail: usize = 0;
+        * !.eof() && .error == "" && .text() != ")" {
+            $parameter = .identifier();
+            .expect(":");
+            $ty = .type_name();
+            $item = .node("parameter", parameter.text, parameter.start, 0, 0, 0);
+            ? item != 0 { .nodes[item].ty = ty; }
+            ? head == 0 { head = item; }
+            .append(tail, item);
+            tail = item;
+            ? !.accept(",") { break; }
+        }
+        .expect(")");
+        $result = "()";
+        ? .accept("->") { result = .type_name(); }
+        $body = .block();
+        $function = .node("function", name, start, head, body, 0);
+        ? function != 0 { .nodes[function].ty = result; }
+        function
+    }
+
+    fn import_io() {
+        // The stage has only the hosted scalar output capability; other
+        // imports need the full module/type system.
+        .expect("#"); .expect("stdlib"); .expect("::"); .expect("io"); .expect(";");
+    }
+
+    fn parse() -> usize {
+        $head: usize = 0;
+        $tail: usize = 0;
+        * !.eof() && .error == "" {
+            ? .text() == "#" { .import_io(); continue; }
+            $item = .function();
+            ? head == 0 { head = item; }
+            .append(tail, item);
+            tail = item;
+        }
+        head
+    }
+}
+
+fn precedence(operator: str) -> i32 {
+    operator => {
+        "||" => 1, "&&" => 2, "|" => 3, "&" => 4,
+        "==" | "!=" => 5, "<" | "<=" | ">" | ">=" => 6,
+        "+" | "-" => 7, "*" | "/" | "%" => 8,
+        _ => 0,
+    }
+}
+fn assignment(operator: str) -> bool {
+    operator == "=" || operator == "+=" || operator == "-=" || operator == "*=" || operator == "/=" || operator == "%="
+}
+
+@fn parse(source: str) -> Result<Program, str> {
+    $tokens = lex(source, false) => { Ok(value) => value, Err(reason) => { return Err(reason); } };
+    $parser: Parser = .{ tokens = tokens, at = 0, nodes = [empty_node(); tokens.len() * 2 + 4], used = 1, error = "", source = source };
+    $root = parser.parse();
+    ? parser.error != "" { return Err(parser.error); }
+    Ok(Program { source = source, nodes = parser.nodes, root = root, used = parser.used })
+}

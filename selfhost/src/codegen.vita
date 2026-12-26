@@ -1,0 +1,445 @@
+// Checked scalar AST -> portable LLVM IR. No call to the Rust compiler.
+#stdlib::{bytes, string};
+#syntax;
+#checker;
+
+fn append(output: bytes::Buffer, text: str) { (&output).append(bytes::Bytes::from_utf8(text)); }
+fn llvm_type(ty: str) -> str {
+    ty => { "bool" => "i1", "i32" | "u32" => "i32", "i64" | "u64" | "usize" => "i64", "str" => "{ ptr, i64 }", "f32" => "float", "f64" => "double", _ => "void" }
+}
+fn slot(number: usize) -> str { str::format("%local.{number}") }
+fn symbol(id: usize) -> str { str::format("@vita_fn_{id}") }
+fn minimum(ty: str) -> str { (ty == "i32") ? { "-2147483648" }! { "-9223372036854775808" } }
+fn escaped(text: str) -> str {
+    $hex = bytes::Bytes::from_utf8(text).to_hex();
+    $out = bytes::Buffer::with_capacity(text.byte_len() * 3);
+    $i: usize = 0;
+    * i < hex.byte_len() {
+        append(out, str::format("\\{}", hex.slice(i, i + 2)));
+        i += 2;
+    }
+    out.to_utf8().unwrap()
+}
+
+struct Emitter {
+    program: syntax::Program, filename: str, body: bytes::Buffer, globals: bytes::Buffer,
+    counter: usize, global_count: usize, current: str, terminated: bool,
+    break_label: str, continue_label: str
+}
+
+impl Emitter {
+    fn line(text: str) { append(.body, str::format("{text}\n")); }
+    fn fresh(prefix: str) -> str {
+        $name = str::format("{prefix}.{}", .counter);
+        .counter += 1;
+        name
+    }
+    fn value(operation: str) -> str {
+        $name = str::format("%{}", .fresh("v"));
+        .line(str::format("  {name} = {operation}"));
+        name
+    }
+    fn label(name: str) {
+        .line(str::format("{name}:"));
+        .current = name;
+        .terminated = false;
+    }
+    fn branch(name: str) {
+        .line(str::format("  br label %{name}"));
+        .terminated = true;
+    }
+    fn conditional(value: str, yes: str, no: str) {
+        .line(str::format("  br i1 {value}, label %{yes}, label %{no}"));
+        .terminated = true;
+    }
+    fn node(id: usize) -> syntax::Node { .program.nodes[id] }
+    fn error_global(id: usize, reason: str) -> str {
+        $message = str::format("vita: {reason} at {}:{}\n", .filename, syntax::location(.program.source, .node(id).start));
+        $name = str::format("@.error.{}", .global_count);
+        .global_count += 1;
+        append(.globals, str::format("{name} = private unnamed_addr constant [{} x i8] c\"{}\"\n", message.byte_len(), escaped(message)));
+        str::format("ptr {name}, i64 {}", message.byte_len())
+    }
+    fn guard(id: usize, bad: str, reason: str) {
+        $failure = .fresh("failure");
+        $okay = .fresh("checked");
+        .conditional(bad, failure, okay);
+        .label(failure);
+        $message = .error_global(id, reason);
+        .line(str::format("  call void @vita_fail({message})"));
+        .line("  unreachable");
+        .label(okay);
+    }
+
+    fn arithmetic(id: usize, operator: str, ty: str, left: str, right: str) -> str {
+        $kind = llvm_type(ty);
+        ? checker::floating(ty) {
+            $op = operator => { "+" => "fadd", "-" => "fsub", "*" => "fmul", _ => "fdiv" };
+            return .value(str::format("{op} {kind} {left}, {right}"));
+        }
+        ? operator == "+" || operator == "-" || operator == "*" {
+            $op = operator => { "+" => "add", "-" => "sub", _ => "mul" };
+            $sign = checker::signed(ty) ? { "s" }! { "u" };
+            $pair = .value(str::format("call {{ {kind}, i1 }} @llvm.{sign}{op}.with.overflow.{kind}({kind} {left}, {kind} {right})"));
+            $value = .value(str::format("extractvalue {{ {kind}, i1 }} {pair}, 0"));
+            $bad = .value(str::format("extractvalue {{ {kind}, i1 }} {pair}, 1"));
+            .guard(id, bad, "integer overflow");
+            return value;
+        }
+        ? operator == "/" || operator == "%" {
+            $zero = .value(str::format("icmp eq {kind} {right}, 0"));
+            .guard(id, zero, "division by zero");
+            ? checker::signed(ty) {
+                $is_min = .value(str::format("icmp eq {kind} {left}, {}", minimum(ty)));
+                $is_negative = .value(str::format("icmp eq {kind} {right}, -1"));
+                $overflow = .value(str::format("and i1 {is_min}, {is_negative}"));
+                .guard(id, overflow, "integer overflow");
+            }
+            $sign = checker::signed(ty) ? { "s" }! { "u" };
+            $op = (operator == "/") ? { "div" }! { "rem" };
+            return .value(str::format("{sign}{op} {kind} {left}, {right}"));
+        }
+        $op = (operator == "&") ? { "and" }! { "or" };
+        .value(str::format("{op} {kind} {left}, {right}"))
+    }
+    fn compare(operator: str, ty: str, left: str, right: str) -> str {
+        ? ty == "str" {
+            $equal = .value(str::format("call i1 @vita_str_eq({{ ptr, i64 }} {left}, {{ ptr, i64 }} {right})"));
+            ? operator == "!=" { return .value(str::format("xor i1 {equal}, true")); }
+            return equal;
+        }
+        ? checker::floating(ty) {
+            $fp = operator => { "==" => "oeq", "!=" => "une", "<" => "olt", "<=" => "ole", ">" => "ogt", _ => "oge" };
+            return .value(str::format("fcmp {fp} {} {left}, {right}", llvm_type(ty)));
+        }
+        $predicate = operator => {
+            "==" => "eq", "!=" => "ne", "<" => "lt", "<=" => "le", ">" => "gt", _ => "ge",
+        };
+        ? operator != "==" && operator != "!=" {
+            $sign = checker::signed(ty) ? { "s" }! { "u" };
+            predicate = str::format("{sign}{predicate}");
+        }
+        .value(str::format("icmp {predicate} {} {left}, {right}", llvm_type(ty)))
+    }
+    fn logical(node: syntax::Node) -> str {
+        $left = .expression(node.left);
+        $left_label = .current;
+        $rhs = .fresh("logical.rhs");
+        $done = .fresh("logical.done");
+        ? node.text == "&&" { .conditional(left, rhs, done); }
+        ! { .conditional(left, done, rhs); }
+        .label(rhs);
+        $right = .expression(node.right);
+        $right_label = .current;
+        .branch(done);
+        .label(done);
+        $short = (node.text == "&&") ? { "false" }! { "true" };
+        .value(str::format("phi i1 [ {short}, %{left_label} ], [ {right}, %{right_label} ]"))
+    }
+    fn conditional_value(node: syntax::Node) -> str {
+        $condition = .expression(node.left);
+        $yes_label = .fresh("value.yes");
+        $no_label = .fresh("value.no");
+        $done = .fresh("value.done");
+        .conditional(condition, yes_label, no_label);
+        .label(yes_label);
+        $yes = .expression(node.right);
+        $yes_end = .current;
+        .branch(done);
+        .label(no_label);
+        $no = .expression(node.extra);
+        $no_end = .current;
+        .branch(done);
+        .label(done);
+        ? node.ty == "()" { return ""; }
+        .value(str::format("phi {} [ {yes}, %{yes_end} ], [ {no}, %{no_end} ]", llvm_type(node.ty)))
+    }
+    fn string_value(text: str) -> str {
+        $name = str::format("@.string.{}", .global_count);
+        .global_count += 1;
+        // The descriptor length excludes the trailing byte. Adding a byte
+        // makes even an empty string a valid address for libc's zero-length I/O.
+        append(.globals, str::format("{name} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n", text.byte_len() + 1, escaped(text)));
+        str::format("{{ ptr {name}, i64 {} }}", text.byte_len())
+    }
+    fn output(node: syntax::Node) {
+        ? node.left != 0 {
+            $argument = .node(node.left);
+            $value = .expression(node.left);
+            ? argument.ty == "bool" {
+                $word = .value(str::format("select i1 {value}, ptr @.true, ptr @.false"));
+                .line(str::format("  call i32 (ptr, ...) @printf(ptr @.fmt.text, ptr {word})"));
+            } !? checker::floating(argument.ty) {
+                $wide = value;
+                ? argument.ty == "f32" { wide = .value(str::format("fpext float {value} to double")); }
+                $format = (argument.ty == "f32") ? { "@.fmt.f32" }! { "@.fmt.f64" };
+                .line(str::format("  call i32 (ptr, ...) @printf(ptr {format}, double {wide})"));
+            } !? argument.ty == "str" {
+                $data = .value(str::format("extractvalue {{ ptr, i64 }} {value}, 0"));
+                $length = .value(str::format("extractvalue {{ ptr, i64 }} {value}, 1"));
+                $stream = .value("load ptr, ptr @stdout");
+                .line(str::format("  call i64 @fwrite(ptr {data}, i64 1, i64 {length}, ptr {stream})"));
+            } ! {
+                $wide = value;
+                ? llvm_type(argument.ty) == "i32" {
+                    $ext = checker::signed(argument.ty) ? { "sext" }! { "zext" };
+                    wide = .value(str::format("{ext} i32 {value} to i64"));
+                }
+                $format = checker::signed(argument.ty) ? { "@.fmt.signed" }! { "@.fmt.unsigned" };
+                .line(str::format("  call i32 (ptr, ...) @printf(ptr {format}, i64 {wide})"));
+            }
+        }
+        ? node.text != "io::write" { .line("  call i32 @putchar(i32 10)"); }
+    }
+    fn call(node: syntax::Node) -> str {
+        ? node.text == "print" || node.text == "io::writeln" || node.text == "io::write" { .output(node); return ""; }
+        $arguments = "";
+        $id = node.left;
+        * id != 0 {
+            $arg = .node(id);
+            $operand = .expression(id);
+            ? arguments != "" { arguments = str::format("{arguments}, "); }
+            arguments = str::format("{arguments} {} {operand}", llvm_type(arg.ty));
+            id = arg.next;
+        }
+        $callee = symbol(node.slot);
+        $operation = str::format("call {} {callee}({arguments})", llvm_type(node.ty));
+        ? node.ty == "()" { .line(str::format("  {operation}")); return ""; }
+        .value(operation)
+    }
+    fn expression(id: usize) -> str {
+        $node = .node(id);
+        node.kind => {
+            "literal" => {
+                ? node.ty == "f32" { return str::format("bitcast (i32 {} to float)", node.text); }
+                ? node.ty == "f64" { return str::format("bitcast (i64 {} to double)", node.text); }
+                node.text
+            },
+            "string" => .string_value(node.text),
+            "conditional" => .conditional_value(node),
+            "name" => .value(str::format("load {}, ptr {}", llvm_type(node.ty), slot(node.slot))),
+            "call" => .call(node),
+            "unary" => {
+                $value = .expression(node.left);
+                ? checker::floating(node.ty) { return .value(str::format("fneg {} {value}", llvm_type(node.ty))); }
+                (node.text == "!") ? { .value(str::format("xor i1 {value}, true")) }! { .arithmetic(id, "-", node.ty, "0", value) }
+            },
+            "binary" => {
+                ? node.text == "&&" || node.text == "||" { return .logical(node); }
+                $left = .expression(node.left);
+                $right = .expression(node.right);
+                (node.ty == "bool") ? { .compare(node.text, .node(node.left).ty, left, right) }! { .arithmetic(id, node.text, node.ty, left, right) }
+            },
+            _ => "",
+        }
+    }
+    fn store(node: syntax::Node, value: str) {
+        .line(str::format("  store {} {value}, ptr {}", llvm_type(node.ty), slot(node.slot)));
+    }
+    fn ret(id: usize) {
+        ? id == 0 { .line("  ret void"); }
+        ! {
+            $value = .expression(id);
+            $ty = .node(id).ty;
+            ? ty == "()" { .line("  ret void"); }
+            ! { .line(str::format("  ret {} {value}", llvm_type(ty))); }
+        }
+        .terminated = true;
+    }
+    fn block(id: usize) {
+        $child = .node(id).left;
+        * child != 0 && !.terminated {
+            .statement(child);
+            child = .node(child).next;
+        }
+    }
+    fn branch_statement(node: syntax::Node) {
+        $condition = .expression(node.left);
+        $yes = .fresh("if.yes");
+        $no = .fresh("if.no");
+        $done = .fresh("if.done");
+        .conditional(condition, yes, no);
+        .label(yes);
+        .block(node.right);
+        $yes_ends = .terminated;
+        ? !yes_ends { .branch(done); }
+        .label(no);
+        ? node.extra != 0 {
+            ? .node(node.extra).kind == "block" { .block(node.extra); }
+            ! { .statement(node.extra); }
+        }
+        $no_ends = .terminated;
+        ? !no_ends { .branch(done); }
+        ? !yes_ends || !no_ends { .label(done); }
+    }
+    fn loop_statement(node: syntax::Node) {
+        $check = .fresh("loop.check");
+        $body = .fresh("loop.body");
+        $done = .fresh("loop.done");
+        $old_break = .break_label;
+        $old_continue = .continue_label;
+        .break_label = done;
+        .continue_label = check;
+        .branch(check);
+        .label(check);
+        ? node.left == 0 { .branch(body); }
+        ! { $condition = .expression(node.left); .conditional(condition, body, done); }
+        .label(body);
+        .block(node.right);
+        ? !.terminated { .branch(check); }
+        .label(done);
+        .break_label = old_break;
+        .continue_label = old_continue;
+    }
+    fn range_statement(id: usize, node: syntax::Node) {
+        $first = .expression(node.left);
+        $last = .expression(node.right);
+        .store(node, first);
+        $check = .fresh("range.check");
+        $body = .fresh("range.body");
+        $step = .fresh("range.step");
+        $done = .fresh("range.done");
+        $old_break = .break_label;
+        $old_continue = .continue_label;
+        .break_label = done;
+        .continue_label = step;
+        .branch(check);
+        .label(check);
+        $current = .value(str::format("load {}, ptr {}", llvm_type(node.ty), slot(node.slot)));
+        $comparison = (node.kind == "for_inclusive") ? { "<=" }! { "<" };
+        $valid = .compare(comparison, node.ty, current, last);
+        .conditional(valid, body, done);
+        .label(body);
+        .block(node.extra);
+        ? !.terminated { .branch(step); }
+        .label(step);
+        $before = .value(str::format("load {}, ptr {}", llvm_type(node.ty), slot(node.slot)));
+        ? node.kind == "for_inclusive" {
+            $finished = .compare("==", node.ty, before, last);
+            $advance = .fresh("range.advance");
+            .conditional(finished, done, advance);
+            .label(advance);
+        }
+        $after = .arithmetic(id, "+", node.ty, before, "1");
+        .store(node, after);
+        .branch(check);
+        .label(done);
+        .break_label = old_break;
+        .continue_label = old_continue;
+    }
+    fn statement(id: usize) {
+        $node = .node(id);
+        node.kind => {
+            "bind" => { $value = .expression(node.left); .store(node, value); },
+            "assign" => {
+                $target = .node(node.left);
+                ? node.text == "=" { $value = .expression(node.right); .store(target, value); }
+                ! {
+                    $left = .expression(node.left);
+                    $right = .expression(node.right);
+                    $operation = node.text.slice(0, 1);
+                    $value = .arithmetic(id, operation, target.ty, left, right);
+                    .store(target, value);
+                }
+            },
+            "evaluate" => { .expression(node.left); },
+            "tail" => { ? node.extra == 1 { .ret(node.left); }! { .expression(node.left); } },
+            "return" => .ret(node.left),
+            "block" => .block(id),
+            "if" => .branch_statement(node),
+            "while" => .loop_statement(node),
+            "for" | "for_inclusive" => .range_statement(id, node),
+            "break" => .branch(.break_label),
+            "continue" => .branch(.continue_label),
+            _ => {},
+        };
+    }
+    fn allocate(id: usize) {
+        $node = .node(id);
+        .line(str::format("  {} = alloca {}", slot(node.slot), llvm_type(node.ty)));
+    }
+    fn allocate_statement(id: usize) {
+        $node = .node(id);
+        node.kind => {
+            "bind" => .allocate(id),
+            "block" => {
+                $child = node.left;
+                * child != 0 {
+                    .allocate_statement(child);
+                    child = .node(child).next;
+                }
+            },
+            "if" => {
+                .allocate_statement(node.right);
+                ? node.extra != 0 { .allocate_statement(node.extra); }
+            },
+            "while" => .allocate_statement(node.right),
+            "for" | "for_inclusive" => { .allocate(id); .allocate_statement(node.extra); },
+            _ => {},
+        };
+    }
+    fn function(id: usize) {
+        $node = .node(id);
+        .counter = 0;
+        $signature = "";
+        $param = node.left;
+        * param != 0 {
+            $parameter = .node(param);
+            ? signature != "" { signature = str::format("{signature}, "); }
+            signature = str::format("{signature} {} %arg.{}", llvm_type(parameter.ty), parameter.slot);
+            param = parameter.next;
+        }
+        .line(str::format("define internal {} {}({signature}) {{", llvm_type(node.ty), symbol(id)));
+        .label("entry");
+        $stack_message = .error_global(id, "stack exhausted");
+        .line(str::format("  call void @vita_check_stack({stack_message})"));
+        param = node.left;
+        * param != 0 {
+            .allocate(param);
+            $parameter = .node(param);
+            .store(parameter, str::format("%arg.{}", parameter.slot));
+            param = parameter.next;
+        }
+        .allocate_statement(node.right);
+        .block(node.right);
+        ? !.terminated { .ret(0); }
+        .line("}");
+    }
+    fn generate() -> str {
+        $entry: usize = 0;
+        $id = .program.root;
+        * id != 0 {
+            ? .node(id).text == "main" { entry = id; }
+            .function(id);
+            id = .node(id).next;
+        }
+        .line("define i32 @main() {");
+        .line(str::format("  call void {}()", symbol(entry)));
+        .line("  ret i32 0\n}");
+        str::format("{}{}{}", header(), .globals.to_utf8().unwrap(), .body.to_utf8().unwrap())
+    }
+}
+
+fn header() -> str {
+    $out = bytes::Buffer::with_capacity(4096);
+    append(out, "target triple = \"x86_64-unknown-linux-gnu\"\n");
+    append(out, "declare i32 @printf(ptr, ...)\ndeclare i32 @putchar(i32)\ndeclare i32 @fflush(ptr)\ndeclare i64 @write(i32, ptr, i64)\ndeclare void @exit(i32) noreturn\n");
+    append(out, "@.fmt.signed = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n@.fmt.unsigned = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n@.fmt.text = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n@.true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n@.false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
+    append(out, "@.fmt.f32 = private unnamed_addr constant [5 x i8] c\"%.8e\\00\"\n@.fmt.f64 = private unnamed_addr constant [6 x i8] c\"%.16e\\00\"\n");
+    * ty: ["i32", "i64"] {
+        * op: ["sadd", "uadd", "ssub", "usub", "smul", "umul"] {
+            append(out, str::format("declare {{ {ty}, i1 }} @llvm.{op}.with.overflow.{ty}({ty}, {ty})\n"));
+        }
+    }
+    append(out, "@stdout = external global ptr\ndeclare i64 @fwrite(ptr, i64, i64, ptr)\ndeclare i32 @memcmp(ptr, ptr, i64)\n");
+    append(out, "define internal i1 @vita_str_eq({ ptr, i64 } %left, { ptr, i64 } %right) {\nentry:\n  %n = extractvalue { ptr, i64 } %left, 1\n  %m = extractvalue { ptr, i64 } %right, 1\n  %same = icmp eq i64 %n, %m\n  br i1 %same, label %compare, label %different\ncompare:\n  %a = extractvalue { ptr, i64 } %left, 0\n  %b = extractvalue { ptr, i64 } %right, 0\n  %order = call i32 @memcmp(ptr %a, ptr %b, i64 %n)\n  %equal = icmp eq i32 %order, 0\n  ret i1 %equal\ndifferent:\n  ret i1 false\n}\n");
+    append(out, "@.stack.limit = internal global i64 0\ndeclare ptr @llvm.stacksave.p0()\ndeclare i64 @pthread_self()\ndeclare i32 @pthread_getattr_np(i64, ptr)\ndeclare i32 @pthread_attr_getstack(ptr, ptr, ptr)\ndeclare i32 @pthread_attr_destroy(ptr)\n");
+    append(out, "define internal void @vita_check_stack(ptr %message, i64 %length) {\nentry:\n  %limit = load i64, ptr @.stack.limit\n  %known = icmp ne i64 %limit, 0\n  br i1 %known, label %check, label %initialize\ninitialize:\n  %attr = alloca [56 x i8], align 8\n  %base = alloca ptr, align 8\n  %size = alloca i64, align 8\n  %thread = call i64 @pthread_self()\n  %status = call i32 @pthread_getattr_np(i64 %thread, ptr %attr)\n  %valid_attr = icmp eq i32 %status, 0\n  br i1 %valid_attr, label %bounds, label %fail\nbounds:\n  %read = call i32 @pthread_attr_getstack(ptr %attr, ptr %base, ptr %size)\n  call i32 @pthread_attr_destroy(ptr %attr)\n  %valid_bounds = icmp eq i32 %read, 0\n  br i1 %valid_bounds, label %save, label %fail\nsave:\n  %capacity = load i64, ptr %size\n  %enough = icmp ugt i64 %capacity, 262144\n  br i1 %enough, label %commit, label %fail\ncommit:\n  %bottom = load ptr, ptr %base\n  %numeric = ptrtoint ptr %bottom to i64\n  %bound = add i64 %numeric, 262144\n  store i64 %bound, ptr @.stack.limit\n  br label %check\ncheck:\n  %boundary = phi i64 [ %limit, %entry ], [ %bound, %commit ]\n  %stack = call ptr @llvm.stacksave.p0()\n  %pointer = ptrtoint ptr %stack to i64\n  %valid = icmp uge i64 %pointer, %boundary\n  br i1 %valid, label %ok, label %fail\nfail:\n  call void @vita_fail(ptr %message, i64 %length)\n  unreachable\nok:\n  ret void\n}\n");
+    append(out, "define internal void @vita_fail(ptr %message, i64 %length) noreturn {\nentry:\n  call i32 @fflush(ptr null)\n  call i64 @write(i32 2, ptr %message, i64 %length)\n  call void @exit(i32 70)\n  unreachable\n}\n");
+    out.to_utf8().unwrap()
+}
+
+@fn emit(program: syntax::Program, filename: str) -> str {
+    $emitter: Emitter = .{ program = program, filename = filename, body = bytes::Buffer::with_capacity(4096), globals = bytes::Buffer::with_capacity(1024), counter = 0, global_count = 0, current = "", terminated = false, break_label = "", continue_label = "" };
+    emitter.generate()
+}

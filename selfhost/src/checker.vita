@@ -1,0 +1,395 @@
+// Scalar type checking and name resolution for the stage-one compiler.
+#stdlib::{string, bytes};
+#syntax;
+#stdlib::bytes::endian;
+
+struct Binding { name: str, ty: str, slot: usize, writable: bool }
+fn empty_binding() -> Binding { .{ name = "", ty = "", slot = 0, writable = false } }
+
+@fn integer(ty: str) -> bool { ty == "i32" || ty == "i64" || ty == "u32" || ty == "u64" || ty == "usize" }
+@fn signed(ty: str) -> bool { ty == "i32" || ty == "i64" }
+@fn floating(ty: str) -> bool { ty == "f32" || ty == "f64" }
+fn valid_type(ty: str) -> bool { integer(ty) || floating(ty) || ty == "bool" || ty == "str" || ty == "()" }
+fn suffix(text: str) -> str {
+    * name: ["usize", "i32", "i64", "u32", "u64", "f32", "f64"] { ? text.ends(name) { return name; } }
+    ""
+}
+fn digits(text: str) -> str {
+    $kind = suffix(text);
+    $end = text.byte_len() - kind.byte_len();
+    text.slice(0, end).replace("_", "")
+}
+fn float_spelling(text: str) -> bool {
+    floating(suffix(text)) || text.contains(".") || text.contains("e") || text.contains("E")
+}
+fn decimal(text: str, ty: str) -> Result<str, str> {
+    ty => {
+        "i32" => i32::parse(text) => { Ok(n) => Ok(str::format("{n}")), Err(_) => Err("invalid i32 literal") },
+        "i64" => i64::parse(text) => { Ok(n) => Ok(str::format("{n}")), Err(_) => Err("invalid i64 literal") },
+        "u32" => u32::parse(text) => { Ok(n) => Ok(str::format("{n}")), Err(_) => Err("invalid u32 literal") },
+        "u64" => u64::parse(text) => { Ok(n) => Ok(str::format("{n}")), Err(_) => Err("invalid u64 literal") },
+        "usize" => usize::parse(text) => { Ok(n) => Ok(str::format("{n}")), Err(_) => Err("invalid usize literal") },
+        "f32" => f32::parse(text) => {
+            Ok(n) => Ok(str::format("{}", endian::decode_u32_le(endian::encode_f32_le(n).unwrap()).unwrap())),
+            Err(_) => Err("invalid f32 literal"),
+        },
+        "f64" => f64::parse(text) => {
+            Ok(n) => Ok(str::format("{}", endian::decode_u64_le(endian::encode_f64_le(n).unwrap()).unwrap())),
+            Err(_) => Err("invalid f64 literal"),
+        },
+        _ => Err("unsupported literal type"),
+    }
+}
+// The lossless lexer has already validated the escape spellings and UTF-8.
+fn decode_string(text: str) -> str {
+    $output = bytes::Buffer::with_capacity(text.byte_len());
+    $index: usize = 1;
+    * index + 1 < text.byte_len() {
+        $byte = text.byte_at(index);
+        ? byte == 92 {
+            index += 1;
+            byte = text.byte_at(index) => { 110usize => 10usize, 114usize => 13usize, 116usize => 9usize, 48usize => 0usize, _ => text.byte_at(index) };
+        }
+        output.push(u64::from(byte)).unwrap();
+        index += 1;
+    }
+    output.to_utf8().unwrap()
+}
+fn arithmetic(operation: str) -> bool {
+    operation == "+" || operation == "-" || operation == "*" || operation == "/" || operation == "%" || operation == "&" || operation == "|"
+}
+fn equality(operation: str) -> bool { operation == "==" || operation == "!=" }
+fn comparison(operation: str) -> bool { equality(operation) || operation == "<" || operation == "<=" || operation == ">" || operation == ">=" }
+fn print_name(name: str) -> bool { name == "print" || name == "io::write" || name == "io::writeln" }
+
+struct Checker {
+    program: syntax::Program, bindings: Binding[], count: usize, slots: usize,
+    result: str, loops: usize, error: str
+}
+
+impl Checker {
+    fn node(id: usize) -> syntax::Node { .program.nodes[id] }
+    fn fail(id: usize, message: str) {
+        ? .error == "" {
+            $position = syntax::location(.program.source, .node(id).start);
+            .error = str::format("{position}: {message}");
+        }
+    }
+    fn find(name: str) -> Binding {
+        $at = .count;
+        * at > 0 {
+            at -= 1;
+            ? .bindings[at].name == name { return .bindings[at]; }
+        }
+        empty_binding()
+    }
+    fn function(name: str) -> usize {
+        $id = .program.root;
+        * id != 0 {
+            ? .node(id).text == name { return id; }
+            id = .node(id).next;
+        }
+        0
+    }
+    fn declare(id: usize, name: str, ty: str, base: usize) {
+        ? !valid_type(ty) || ty == "()" { .fail(id, str::format("unsupported binding type {ty}")); return; }
+        * i: base..(.count) {
+            ? .bindings[i].name == name { .fail(id, str::format("duplicate binding '{name}'")); return; }
+        }
+        $slot = .slots;
+        .slots += 1;
+        .bindings[.count] = Binding { name = name, ty = ty, slot = slot, writable = true };
+        .count += 1;
+        .program.nodes[id].slot = slot;
+        .program.nodes[id].ty = ty;
+    }
+    fn typed(id: usize, actual: str, expected: str) -> str {
+        ? expected != "" && actual != expected { .fail(id, str::format("expected {expected}, got {actual}")); }
+        .program.nodes[id].ty = actual;
+        actual
+    }
+    fn hint(id: usize) -> str {
+        ? id == 0 { return ""; }
+        $node = .node(id);
+        node.kind => {
+            "literal" => {
+                (node.text == "true" || node.text == "false") ? { "bool" }! { suffix(node.text) }
+            },
+            "string" => "str",
+            "conditional" => {
+                $yes = .hint(node.right);
+                (yes != "") ? { yes }! { .hint(node.extra) }
+            },
+            "name" => .find(node.text).ty,
+            "call" => {
+                ? print_name(node.text) { return "()"; }
+                $function = .function(node.text);
+                (function == 0) ? { "" }! { .node(function).ty }
+            },
+            "unary" => { (node.text == "!") ? { "bool" }! { .hint(node.left) } },
+            "binary" => {
+                ? comparison(node.text) || node.text == "&&" || node.text == "||" { return "bool"; }
+                $left = .hint(node.left);
+                (left != "") ? { left }! { .hint(node.right) }
+            },
+            _ => "",
+        }
+    }
+    fn chosen_integer(id: usize, expected: str) -> str {
+        ? integer(expected) { return expected; }
+        $hint = .hint(id);
+        integer(hint) ? { hint }! { "i32" }
+    }
+    fn literal(id: usize, expected: str) -> str {
+        $node = .node(id);
+        ? node.text == "true" || node.text == "false" { return .typed(id, "bool", expected); }
+        $ty = suffix(node.text);
+        ? ty == "" {
+            ? float_spelling(node.text) { ty = floating(expected) ? { expected }! { "f32" }; }
+            ! { ty = .chosen_integer(id, expected); }
+        }
+        $value = decimal(digits(node.text), ty) => {
+            Ok(value) => value,
+            Err(reason) => { .fail(id, reason); "0" },
+        };
+        .program.nodes[id].text = value;
+        .typed(id, ty, expected)
+    }
+    fn name(id: usize, expected: str) -> str {
+        $node = .node(id);
+        $binding = .find(node.text);
+        ? binding.ty == "" { .fail(id, str::format("unknown binding '{}'", node.text)); return "i32"; }
+        .program.nodes[id].slot = binding.slot;
+        .typed(id, binding.ty, expected)
+    }
+    fn call(id: usize, expected: str) -> str {
+        $node = .node(id);
+        ? print_name(node.text) {
+            ? node.left == 0 {
+                ? node.text != "io::writeln" { .fail(id, "output requires one scalar argument"); }
+            } ! {
+                $ty = .expression(node.left, "");
+                ? !integer(ty) && !floating(ty) && ty != "bool" && ty != "str" { .fail(id, "output requires a scalar argument"); }
+                ? .node(node.left).next != 0 { .fail(id, "output takes one argument"); }
+            }
+            return .typed(id, "()", expected);
+        }
+        $function = .function(node.text);
+        ? function == 0 { .fail(id, str::format("unknown function '{}'", node.text)); return "()"; }
+        $param = .node(function).left;
+        $arg = node.left;
+        * param != 0 && arg != 0 && .error == "" {
+            .expression(arg, .node(param).ty);
+            param = .node(param).next;
+            arg = .node(arg).next;
+        }
+        ? param != 0 || arg != 0 { .fail(id, "argument count mismatch"); }
+        .program.nodes[id].slot = function;
+        .typed(id, .node(function).ty, expected)
+    }
+    fn unary(id: usize, expected: str) -> str {
+        $node = .node(id);
+        ? node.text == "!" {
+            .expression(node.left, "bool");
+            return .typed(id, "bool", expected);
+        }
+        $child = .node(node.left);
+        $ty = .hint(node.left);
+        ? floating(expected) || integer(expected) { ty = expected; }
+        ? ty == "" { ty = (child.kind == "literal" && float_spelling(child.text)) ? { "f32" }! { "i32" }; }
+        ? !signed(ty) && !floating(ty) { .fail(id, "negation requires a signed number"); }
+        // A signed minimum literal is representable although its positive
+        // magnitude is not. Parse the complete signed spelling directly.
+        ? child.kind == "literal" && child.text != "true" && child.text != "false" && signed(ty) {
+            $explicit = suffix(child.text);
+            ? explicit != "" && explicit != ty { .fail(id, "incompatible integer literal type"); }
+            $value = decimal(str::format("-{}", digits(child.text)), ty) => {
+                Ok(value) => value,
+                Err(reason) => { .fail(id, reason); "0" },
+            };
+            .program.nodes[id].kind = "literal";
+            .program.nodes[id].text = value;
+            return .typed(id, ty, expected);
+        }
+        .expression(node.left, ty);
+        .typed(id, ty, expected)
+    }
+    fn binary(id: usize, expected: str) -> str {
+        $node = .node(id);
+        ? node.text == "&&" || node.text == "||" {
+            .expression(node.left, "bool");
+            .expression(node.right, "bool");
+            return .typed(id, "bool", expected);
+        }
+        $ty = .hint(node.left);
+        ? ty == "" { ty = .hint(node.right); }
+        ? ty == "" {
+            $a = .node(node.left);
+            $b = .node(node.right);
+            ty = ((a.kind == "literal" && float_spelling(a.text)) || (b.kind == "literal" && float_spelling(b.text))) ? { "f32" }! { "i32" };
+        }
+        ? !comparison(node.text) && (integer(expected) || floating(expected)) { ty = expected; }
+        ? !integer(ty) && !floating(ty) && !(equality(node.text) && (ty == "bool" || ty == "str")) { .fail(id, "operator requires compatible scalars"); }
+        ? floating(ty) && (node.text == "%" || node.text == "&" || node.text == "|") { .fail(id, "operator requires integers"); }
+        ? !comparison(node.text) && !arithmetic(node.text) { .fail(id, "unsupported binary operator"); }
+        .expression(node.left, ty);
+        .expression(node.right, ty);
+        .typed(id, comparison(node.text) ? { "bool" }! { ty }, expected)
+    }
+    fn expression(id: usize, expected: str) -> str {
+        ? .error != "" || id == 0 { return "()"; }
+        $node = .node(id);
+        node.kind => {
+            "literal" => .literal(id, expected),
+            "string" => {
+                .program.nodes[id].text = decode_string(node.text);
+                .typed(id, "str", expected)
+            },
+            "conditional" => {
+                .expression(node.left, "bool");
+                $ty = expected;
+                ? ty == "" { ty = .hint(node.right); }
+                ? ty == "" { ty = .hint(node.extra); }
+                $yes = .expression(node.right, ty);
+                .expression(node.extra, yes);
+                .typed(id, yes, expected)
+            },
+            "name" => .name(id, expected),
+            "call" => .call(id, expected),
+            "unary" => .unary(id, expected),
+            "binary" => .binary(id, expected),
+            _ => { .fail(id, "unsupported expression"); "()" },
+        }
+    }
+
+    // True means the block cannot continue normally (return, break or continue).
+    fn block(id: usize, nested: bool, function_tail: bool) -> bool {
+        $saved = .count;
+        $base = nested ? { saved }! { 0usize };
+        $child = .node(id).left;
+        $terminated = false;
+        * child != 0 && .error == "" {
+            ? terminated { .fail(child, "unreachable statement"); break; }
+            $next = .node(child).next;
+            terminated = .statement(child, base, function_tail && next == 0);
+            child = next;
+        }
+        ? nested { .count = saved; }
+        terminated
+    }
+    fn statement(id: usize, base: usize, function_tail: bool) -> bool {
+        $node = .node(id);
+        node.kind => {
+            "bind" => {
+                $ty = .expression(node.left, node.ty);
+                .declare(id, node.text, ty, base);
+                false
+            },
+            "assign" => {
+                ? .node(node.left).kind != "name" { .fail(id, "assignment target must be a scalar binding"); return false; }
+                $ty = .name(node.left, "");
+                ? !.find(.node(node.left).text).writable { .fail(id, "cannot change stage-one range induction variable"); }
+                ? node.text != "=" && !integer(ty) && !floating(ty) { .fail(id, "compound assignment requires a numeric value"); }
+                ? floating(ty) && node.text == "%=" { .fail(id, "floating remainder is unsupported"); }
+                .expression(node.right, ty);
+                .program.nodes[id].ty = ty;
+                false
+            },
+            "evaluate" => { .expression(node.left, ""); false },
+            "tail" => {
+                ? function_tail { .expression(node.left, .result); .program.nodes[id].extra = 1; return true; }
+                .expression(node.left, ""); false
+            },
+            "return" => {
+                ? node.left == 0 {
+                    ? .result != "()" { .fail(id, "return requires a value"); }
+                } ! { .expression(node.left, .result); }
+                true
+            },
+            "block" => .block(id, true, false),
+            "if" => {
+                .expression(node.left, "bool");
+                $yes = .block(node.right, true, false);
+                $no = false;
+                ? node.extra != 0 {
+                    ? .node(node.extra).kind == "block" { no = .block(node.extra, true, false); }
+                    ! { no = .statement(node.extra, base, false); }
+                }
+                yes && no
+            },
+            "for" | "for_inclusive" => {
+                $ty = .hint(node.left);
+                ? ty == "" { ty = .hint(node.right); }
+                ? ty == "" { ty = "i32"; }
+                ? !integer(ty) { .fail(id, "range endpoints must be integers"); }
+                .expression(node.left, ty);
+                .expression(node.right, ty);
+                $saved = .count;
+                .declare(id, node.text, ty, saved);
+                ? .error == "" {
+                    .bindings[.count - 1].writable = false;
+                    .loops += 1;
+                    .block(node.extra, true, false);
+                    .loops -= 1;
+                    .count = saved;
+                }
+                false
+            },
+            "while" => {
+                ? node.left != 0 { .expression(node.left, "bool"); }
+                .loops += 1;
+                .block(node.right, true, false);
+                .loops -= 1;
+                false
+            },
+            "break" | "continue" => {
+                ? .loops == 0 { .fail(id, "loop control outside a loop"); }
+                true
+            },
+            _ => { .fail(id, "unsupported statement"); false },
+        }
+    }
+    fn check() {
+        $id = .program.root;
+        * id != 0 && .error == "" {
+            $node = .node(id);
+            ? .function(node.text) != id || print_name(node.text) { .fail(id, "duplicate or reserved function name"); }
+            ? !valid_type(node.ty) { .fail(id, str::format("unsupported result type {}", node.ty)); }
+            $param = node.left;
+            * param != 0 && .error == "" {
+                ? !valid_type(.node(param).ty) || .node(param).ty == "()" { .fail(param, "unsupported parameter type"); }
+                param = .node(param).next;
+            }
+            id = node.next;
+        }
+        $entry = .function("main");
+        ? entry == 0 { .fail(0, "expected fn main()"); }
+        !? .node(entry).ty != "()" || .node(entry).left != 0 { .fail(entry, "stage-one main takes no arguments and returns ()"); }
+        id = .program.root;
+        * id != 0 && .error == "" {
+            $function = .node(id);
+            .result = function.ty;
+            .count = 0;
+            .slots = 0;
+            .loops = 0;
+            $param = function.left;
+            * param != 0 && .error == "" {
+                $node = .node(param);
+                .declare(param, node.text, node.ty, 0);
+                param = node.next;
+            }
+            $returned = .block(function.right, false, true);
+            ? .result != "()" && !returned { .fail(id, "function must return a value on every continuing path"); }
+            ? .slots > 4096 { .fail(id, "stage-one function exceeds scalar frame limit"); }
+            .program.nodes[id].extra = .slots;
+            id = function.next;
+        }
+    }
+}
+
+@fn check(program: syntax::Program) -> Result<syntax::Program, str> {
+    $state: Checker = .{ program = program, bindings = [empty_binding(); program.used], count = 0, slots = 0, result = "", loops = 0, error = "" };
+    state.check();
+    ? state.error != "" { return Err(state.error); }
+    Ok(state.program)
+}

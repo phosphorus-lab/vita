@@ -1,5 +1,6 @@
 #stdlib::{bytes, collections, string};
 #lexer;
+#tree;
 
 fn infix(piece: str) -> bool {
     piece => {
@@ -9,9 +10,13 @@ fn infix(piece: str) -> bool {
     }
 }
 
-fn space_before(left: str, right: str, left_kind: str, right_kind: str, had_space: bool) -> bool {
+fn space_before(left: str, right: str, left_kind: str, right_kind: str, left_role: str, right_role: str, had_space: bool) -> bool {
     ? had_space && lexer::joins_token(left, right) { return true; }
     ? left_kind == "token.comment" || right_kind == "token.comment" { return true; }
+    ? left_role == "prefix" || left_role == "closure-open" || right_role == "closure-close" { return false; }
+    ? right_role == "generic-open" || right_role == "generic-close" || left_role == "generic-open" { return false; }
+    ? left_role == "closure-close" || left_role == "loop" || left_role == "branch" { return true; }
+    ? left_role == "infix" || right_role == "infix" { return true; }
     ? right == "." && left_kind == "token.number" && had_space { return true; }
     ? right == ")" || right == "]" || right == "," || right == ";" || right == "::" || right == "." || right == "..." { return false; }
     ? left == "$" || left == "@" || left == "#" || left == "::" || left == "." || left == "(" || left == "[" { return false; }
@@ -37,20 +42,22 @@ fn line_break(output: bytes::Buffer, depth: usize, blank: bool) {
 
 @fn format(source: str) -> Result<str, str> {
     $output = bytes::Buffer::with_capacity(source.byte_len());
+    $layout = tree::parse(source) => { Ok(value) => value, Err(reason) => { return Err(reason); } };
     $delimiters = collections::Stack::new([""; 0]);
     $depth: usize = 0;
     $paren: usize = 0;
     $bracket: usize = 0;
-    $at: usize = 0;
     $previous = "";
+    $previous_role = "";
+    $previous_index: usize = 0;
     $previous_kind = "";
     $previous_block = false;
     $gap = false;
     $lines: usize = 0;
-    * at < source.byte_len() {
-        $item = lexer::scan(source, at) => { Ok(value) => value, Err(reason) => { return Err(reason); } };
-        $text = source.slice(at, item.end);
-        at = item.end;
+    * index: 0..(layout.tokens.len() - 1) {
+        $item = layout.tokens[index];
+        $text = item.text;
+        $role = layout.roles[index];
         ? item.kind == "token.space" {
             gap = true;
             * ch: text { ? ch == '\n' { lines += 1; } }
@@ -83,14 +90,19 @@ fn line_break(output: bytes::Buffer, depth: usize, blank: bool) {
         ? previous != "" {
             $statement_end = previous == ";" && paren == 0 && bracket == 0 && item.kind != "token.comment";
             $comment_end = previous_kind == "token.comment" && previous.starts("//");
-            $split = lines > 0 || comment_end || statement_end ||
+            $parent = layout.parent[previous_index];
+            $record_comma = previous == "," && parent != 0 &&
+                (layout.roles[parent - 1] == "record-open" || layout.roles[parent - 1] == "match-open") && item.kind != "token.comment";
+            $split = lines > 0 || comment_end || statement_end || record_comma ||
                 previous_block && text != "}" || close_block && previous != "{";
             ? split { line_break(output, depth, lines > 1); }
-            !? !close_import && space_before(previous, text, previous_kind, item.kind, gap) { append_text(output, " "); }
+            !? !close_import && space_before(previous, text, previous_kind, item.kind, previous_role, role, gap) { append_text(output, " "); }
         }
         append_text(output, text);
         ? open_block { depth += 1; }
         previous = text;
+        previous_role = role;
+        previous_index = index;
         previous_kind = item.kind;
         previous_block = open_block;
         gap = false;

@@ -1,0 +1,163 @@
+// Lossless concrete syntax tree: groups link opening/closing tokens and
+// each token retains its containing group. The scalar AST adds operator roles
+// when the complete input belongs to the stage-one grammar.
+#stdlib::{collections, string};
+#syntax;
+
+@struct Tree { tokens: syntax::Token[], roles: str[], parent: usize[], pair: usize[] }
+fn trivia(token: syntax::Token) -> bool { token.kind == "token.space" || token.kind == "token.comment" }
+fn previous(tokens: syntax::Token[], index: usize) -> usize {
+    $at = index;
+    * at > 0 {
+        at -= 1;
+        ? !trivia(tokens[at]) { return at + 1; }
+    }
+    0
+}
+fn next(tokens: syntax::Token[], index: usize) -> usize {
+    $at = index + 1;
+    * at < tokens.len() {
+        ? !trivia(tokens[at]) { return at; }
+        at += 1;
+    }
+    tokens.len() - 1
+}
+fn expects_value(text: str) -> bool {
+    text == "" || text == "(" || text == "[" || text == "{" || text == "," || text == ";" ||
+    text == "=" || text == "+=" || text == "-=" || text == "*=" || text == "/=" || text == "%=" ||
+    text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == "&" || text == "|" ||
+    text == "==" || text == "!=" || text == "<=" || text == ">=" || text == "&&" || text == "||" ||
+    text == "=>" || text == "return" || text == "?" || text == "!?" || text == "!"
+}
+fn begins_statement(text: str) -> bool { text == "" || text == "{" || text == "}" || text == ";" }
+fn is_record_declaration(tokens: syntax::Token[], index: usize) -> bool {
+    $at = previous(tokens, index);
+    * at != 0 {
+        $token = tokens[at - 1];
+        ? token.text == "struct" || token.text == "enum" { return true; }
+        ? token.text == "fn" || token.text == "impl" || token.text == "class" || token.text == "?" || token.text == "*" || begins_statement(token.text) { return false; }
+        at = previous(tokens, at - 1);
+    }
+    false
+}
+fn group_role(tokens: syntax::Token[], index: usize, before: str) -> str {
+    ? before == "::" { return "import"; }
+    ? before == "." || is_record_declaration(tokens, index) { return "record"; }
+    ? before == "=>" { return "match"; }
+    "block"
+}
+fn generic_suffix(text: str) -> bool {
+    text == "(" || text == ")" || text == ">" || text == "," || text == ";" || text == ":" ||
+    text == "::" || text == "{" || text == "=" || text == "[" || text == "]" || text == "" || text == "->"
+}
+fn generic_end(tokens: syntax::Token[], open: usize) -> usize {
+    $depth: usize = 1;
+    $at = next(tokens, open);
+    * at < tokens.len() - 1 {
+        $token = tokens[at];
+        ? token.text == "<" { depth += 1; }
+        !? token.text == ">" {
+            depth -= 1;
+            ? depth == 0 {
+                ? generic_suffix(tokens[next(tokens, at)].text) { return at; }
+                return 0;
+            }
+        } !? token.kind != "token.name" && token.kind != "token.number" && token.text != "," && token.text != ":" && token.text != "::" && token.text != "[" && token.text != "]" && token.text != ";" && token.text != "..." { return 0; }
+        at = next(tokens, at);
+    }
+    0
+}
+fn token_at(tokens: syntax::Token[], offset: usize) -> usize {
+    $low: usize = 0;
+    $high = tokens.len();
+    * low < high {
+        $mid = low + (high - low) / 2;
+        ? tokens[mid].start < offset { low = mid + 1; }
+        ! { high = mid; }
+    }
+    low
+}
+
+@fn parse(source: str) -> Result<Tree, str> {
+    $tokens = syntax::lex(source, true) => { Ok(value) => value, Err(reason) => { return Err(reason); } };
+    $roles: str[] = [""; tokens.len()];
+    $parent: usize[] = [0usize; tokens.len()];
+    $pair: usize[] = [0usize; tokens.len()];
+    $stack = collections::Stack::new([0usize; 0]);
+    $before = "";
+    $closure = false;
+    * index: 0..tokens.len() {
+        $token = tokens[index];
+        $top = stack.peek() => { Ok(value) => value + 1, Err(_) => 0usize };
+        parent[index] = top;
+        ? token.kind != "token.symbol" {
+            ? !trivia(token) { before = token.text; }
+            continue;
+        }
+        $text = token.text;
+        text => {
+            "(" | "[" | "{" => {
+                $kind = (text == "(") ? { "paren" }! { (text == "[") ? { "bracket" }! { group_role(tokens, index, before) } };
+                roles[index] = str::format("{kind}-open");
+                stack.push(index);
+            },
+            ")" | "]" | "}" => {
+                $open = stack.pop() => { Ok(value) => value, Err(_) => { return Err(str::format("unmatched {text} at byte {}", token.start)); } };
+                $expected = (text == ")") ? { "(" }! { (text == "]") ? { "[" }! { "{" } };
+                ? tokens[open].text != expected { return Err(str::format("mismatched {text} at byte {}", token.start)); }
+                pair[index] = open + 1;
+                pair[open] = index + 1;
+                roles[index] = str::format("{}-close", string::before(roles[open], "-"));
+            },
+            "-" | "&" | "!" => {
+                roles[index] = expects_value(before) ? { "prefix" }! { ((text == "!") && before == "}") ? { "branch" }! { "infix" } };
+            },
+            "*" => { roles[index] = begins_statement(before) ? { "loop" }! { "infix" }; },
+            "?" | "!?" => { roles[index] = "branch"; },
+            "<" | ">" => { roles[index] = "infix"; },
+            "|" => {
+                ? closure { roles[index] = "closure-close"; closure = false; }
+                !? expects_value(before) { roles[index] = "closure-open"; closure = true; }
+                ! { roles[index] = "infix"; }
+            },
+            _ => {},
+        };
+        before = text;
+    }
+    ? stack.len() != 0 { return Err("unclosed delimiter"); }
+
+    $index: usize = 0;
+    * index < tokens.len() {
+        ? tokens[index].text == "<" {
+            $prev = previous(tokens, index);
+            ? prev != 0 && tokens[prev - 1].kind == "token.name" {
+                $end = generic_end(tokens, index);
+                ? end != 0 {
+                    * i: index..=end {
+                        ? tokens[i].text == "<" { roles[i] = "generic-open"; }
+                        !? tokens[i].text == ">" { roles[i] = "generic-close"; }
+                    }
+                    index = end;
+                }
+            }
+        }
+        index += 1;
+    }
+
+    syntax::parse(source) => {
+        Ok(ast) => {
+            * id: 1..ast.used {
+                $node = ast.nodes[id];
+                $index = token_at(tokens, node.start);
+                ? index < tokens.len() && tokens[index].start == node.start {
+                    ? node.kind == "unary" { roles[index] = "prefix"; }
+                    !? node.kind == "binary" { roles[index] = "infix"; }
+                    !? node.kind == "while" || node.kind == "for" || node.kind == "for_inclusive" { roles[index] = "loop"; }
+                    !? node.kind == "if" { roles[index] = "branch"; }
+                }
+            }
+        },
+        Err(_) => {},
+    };
+    Ok(Tree { tokens = tokens, roles = roles, parent = parent, pair = pair })
+}

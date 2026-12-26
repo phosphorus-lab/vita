@@ -108,13 +108,23 @@ before emitting an artifact. Object formats are tested on all five targets;
 AArch64 arithmetic and overflow diagnostics are also exercised under QEMU
 when available.
 
-### Self-hosted tools and formatting
+### Self-hosted compiler stages and formatting
 
-The [self-hosting tools](selfhost/README.md) include a lossless Vita lexer
-and a formatter written in Vita. Build `vitafmt` with
-`venus build vitafmt --release` or `vitac -O2 selfhost/src/main.vita -o vitafmt`, then use `vitafmt --write` or
-`vitafmt --check` on source files. `vitafmt --tokens` exposes the same
-lexer as a component for future self-hosted compiler work.
+The [self-hosting tools](selfhost/README.md) include a lossless Vita lexer,
+structural syntax tree, scalar parser, type checker, LLVM emitter and
+formatter, written in Vita. Build `vitac-stage1` with
+`vitac -O2 selfhost/src/compiler_main.vita -o vitac-stage1`; it can check,
+display AST/checked IR, emit LLVM and build supported scalar Vita programs
+without invoking the Rust compiler. The subset includes checked integer and
+IEEE floating-point operations, immutable strings, functions/recursion,
+branches, loops, ranges and basic output. It still requires the production
+compiler to bootstrap its own source and explicitly rejects unsupported
+managed aggregates and shared mutation.
+
+Build `vitafmt` with `venus build vitafmt --release` or
+`vitac -O2 selfhost/src/main.vita -o vitafmt`. `vitafmt --write`, `--check`,
+`--tokens` and `--tree` expose formatting, the lossless lexer and syntax
+layout roles. The formatter checks token preservation before writing files.
 
 ## Language
 

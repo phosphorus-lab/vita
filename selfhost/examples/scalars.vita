@@ -1,0 +1,15 @@
+#stdlib::io;
+
+fn fibonacci(n: i32) -> i32 {
+    ? n < 2 { return n; }
+    fibonacci(n - 1) + fibonacci(n - 2)
+}
+
+fn main() {
+    $sum = 0;
+    * i: 1..=5 { sum += i; }
+    io::writeln(sum);
+    io::writeln(fibonacci(10));
+    $label = sum == 15 ? { "checked" }! { "unexpected" };
+    io::writeln(label);
+}
