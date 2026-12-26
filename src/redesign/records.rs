@@ -487,7 +487,10 @@ impl Records {
                         Some(index) => &text[index..],
                         None => "i32",
                     },
-                    Literal::Float(text) => text.find('f').map_or("f32", |index| &text[index..]),
+                    Literal::Float(text) => ["bf16", "f16", "f32", "f64", "f128"]
+                        .into_iter()
+                        .find(|suffix| text.ends_with(suffix))
+                        .unwrap_or("f32"),
                     Literal::Bool(_) => "bool",
                     Literal::Char(_) => "char",
                     Literal::String(_) => "str",

@@ -862,6 +862,14 @@ struct Globals {
 impl Globals {
     fn scalar_printer(&mut self, scalar: Scalar) -> Option<&'static str> {
         match scalar {
+            Scalar::Float(16) => {
+                self.print_float = true;
+                Some("@__vita_print_f16")
+            }
+            Scalar::BFloat16 => {
+                self.print_float = true;
+                Some("@__vita_print_bf16")
+            }
             Scalar::Float(32) => {
                 self.print_float = true;
                 Some("@__vita_print_f32")
@@ -3189,6 +3197,26 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         Some(())
     }
 
+    fn float_convert(&mut self, value: &str, source: Scalar, target: Scalar) -> String {
+        if source == target {
+            return value.to_owned();
+        }
+        let from = scalars::scalar_float_type(source);
+        let to = scalars::scalar_float_type(target);
+        let source_bits = source.bits();
+        let target_bits = target.bits();
+        let input = self.value(format!("bitcast i{source_bits} {value} to {from}"));
+        let output = if source_bits < target_bits {
+            self.value(format!("fpext {from} {input} to {to}"))
+        } else if source_bits > target_bits {
+            self.value(format!("fptrunc {from} {input} to {to}"))
+        } else {
+            let wide = self.value(format!("fpext {from} {input} to double"));
+            self.value(format!("fptrunc double {wide} to {to}"))
+        };
+        self.value(format!("bitcast {to} {output} to i{target_bits}"))
+    }
+
     fn arithmetic(
         &mut self,
         operation: Binary,
@@ -3198,6 +3226,13 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         span: Span,
     ) -> String {
         let bits = scalar.bits();
+        if scalar.narrow_float() {
+            let wide = Scalar::Float(64);
+            let left = self.float_convert(left, scalar, wide);
+            let right = self.float_convert(right, scalar, wide);
+            let result = self.arithmetic(operation, &left, &right, wide, span);
+            return self.float_convert(&result, wide, scalar);
+        }
         if scalar.floating() {
             let float = scalars::float_type(bits);
             let left = self.value(format!("bitcast i{bits} {left} to {float}"));
@@ -4139,7 +4174,7 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let right_value = self.expression(right)?;
                 if scalar.floating() {
                     let bits = scalar.bits();
-                    let float = scalars::float_type(bits);
+                    let float = scalars::scalar_float_type(scalar);
                     let left = self.value(format!("bitcast i{bits} {left_value} to {float}"));
                     let right = self.value(format!("bitcast i{bits} {right_value} to {float}"));
                     let predicate = match operation {

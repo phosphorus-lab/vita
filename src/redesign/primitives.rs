@@ -187,6 +187,33 @@ impl Checker<'_, '_> {
         else {
             return Ok(None);
         };
+        if name == "from" && target_type.floating() && target_type != Scalar::Float(128) {
+            let [argument] = arguments else {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("`{target}::from` expects one floating argument"),
+                ));
+            };
+            let value = self.scalar(argument, None)?;
+            if expression_terminates(&value) {
+                return Ok(Some(value));
+            }
+            let source = value.ty.scalar().unwrap();
+            if !source.floating() || source == Scalar::Float(128) {
+                return Err(Diagnostic::new(
+                    span,
+                    "float conversion requires f16, bf16, f32 or f64",
+                ));
+            }
+            return Ok(Some(expression(
+                Type::Scalar(target_type),
+                IrExpr::Primitive {
+                    op: PrimitiveOp::FloatConvert(target_type),
+                    args: vec![value],
+                },
+                span,
+            )));
+        }
         if name == "from" && target_type.integer() {
             let [argument] = arguments else {
                 return Err(Diagnostic::new(
@@ -256,6 +283,12 @@ impl Checker<'_, '_> {
         if name != "parse" {
             return Ok(None);
         }
+        if target_type.narrow_float() {
+            return Err(Diagnostic::new(
+                span,
+                format!("`{target}::parse` is not implemented; parse f64 and convert explicitly"),
+            ));
+        }
         let [argument] = arguments else {
             return Err(Diagnostic::new(
                 span,
@@ -317,7 +350,7 @@ impl Checker<'_, '_> {
             (ty, "abs") if ty.signed() || ty.floating() => (Abs, vec![], ty),
             (ty, "min") if ty.integer() => (Min, vec![ty], ty),
             (ty, "max") if ty.integer() => (Max, vec![ty], ty),
-            (ty, "sqrt") if ty.floating() => (Sqrt, vec![], ty),
+            (ty, "sqrt") if ty.floating() && !ty.narrow_float() => (Sqrt, vec![], ty),
             (ty @ Scalar::Float(32 | 64), "exp") => (FloatMath(ir::FloatMath::Exp), vec![], ty),
             (ty @ Scalar::Float(32 | 64), "ln") => (FloatMath(ir::FloatMath::Ln), vec![], ty),
             (ty @ Scalar::Float(32 | 64), "log2") => (FloatMath(ir::FloatMath::Log2), vec![], ty),

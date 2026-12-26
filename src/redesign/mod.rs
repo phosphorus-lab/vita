@@ -2635,6 +2635,8 @@ fn require_arithmetic(scalar: Scalar, operation: Binary, span: Span) -> Result<(
 fn supported_scalar(name: &str) -> Option<Scalar> {
     match name {
         "bool" | "usize" | "i32" | "i64" | "u32" | "u64" => Scalar::parse(name),
+        "f16" => Some(Scalar::Float(16)),
+        "bf16" => Some(Scalar::BFloat16),
         "f32" => Some(Scalar::Float(32)),
         "f64" => Some(Scalar::Float(64)),
         "f128" => Some(Scalar::Float(128)),
@@ -3070,7 +3072,7 @@ fn unconstrained(value: &Expr) -> bool {
         ExprKind::Literal(Literal::Integer(raw)) => raw
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b'_'),
-        ExprKind::Literal(Literal::Float(raw)) => !["f32", "f64", "f128"]
+        ExprKind::Literal(Literal::Float(raw)) => !["f16", "bf16", "f32", "f64", "f128"]
             .iter()
             .any(|suffix| raw.ends_with(suffix)),
         ExprKind::Unary {

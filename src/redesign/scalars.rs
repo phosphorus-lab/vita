@@ -7,7 +7,7 @@ pub(super) fn float(
     context: Option<Scalar>,
     span: Span,
 ) -> Result<Expression, Diagnostic> {
-    let explicit = ["f128", "f32", "f64"]
+    let explicit = ["bf16", "f16", "f128", "f32", "f64"]
         .into_iter()
         .find(|suffix| raw.ends_with(suffix));
     let (number, scalar) = if let Some(suffix) = explicit {
@@ -36,6 +36,9 @@ pub(super) fn float(
         Diagnostic::new(span, message)
     };
     let bits = match scalar {
+        ty if ty.narrow_float() => {
+            i128::from(crate::half::parse_literal(&number, ty).ok_or_else(invalid)?)
+        }
         Scalar::Float(32) => {
             let value = number.parse::<f32>().map_err(|_| invalid())?;
             if !value.is_finite() {

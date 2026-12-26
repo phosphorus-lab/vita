@@ -79,7 +79,7 @@ fn kind(scalar: Scalar) -> u32 {
         Scalar::Char => 6,
         Scalar::Str => 7,
         Scalar::Octets => unreachable!("checked format/parse operand"),
-        Scalar::Float(_) => unreachable!("checked float width"),
+        Scalar::Float(_) | Scalar::BFloat16 => unreachable!("checked float width"),
     }
 }
 
@@ -184,6 +184,10 @@ impl Emitter<'_, '_> {
                 let scalar = args[0].ty.scalar().unwrap();
                 self.fallible_arithmetic(operation, &values[0], &values[1], scalar)
             }
+            PrimitiveOp::FloatConvert(target) => {
+                let source = args[0].ty.scalar().unwrap();
+                self.float_convert(&values[0], source, target)
+            }
             PrimitiveOp::IntegerConvert(target) => {
                 let source = args[0].ty.scalar().unwrap();
                 self.integer_conversion(&values[0], source, target, expression.span)
@@ -255,10 +259,12 @@ impl Emitter<'_, '_> {
             PrimitiveOp::IsNan | PrimitiveOp::IsFinite => {
                 let bits = args[0].ty.scalar().unwrap().bits();
                 let magnitude = (1u128 << (bits - 1)) - 1;
-                let mantissa = match bits {
-                    32 => 23,
-                    64 => 52,
-                    128 => 112,
+                let mantissa = match args[0].ty.scalar().unwrap() {
+                    Scalar::Float(16) => 10,
+                    Scalar::BFloat16 => 7,
+                    Scalar::Float(32) => 23,
+                    Scalar::Float(64) => 52,
+                    Scalar::Float(128) => 112,
                     _ => unreachable!("checked float width"),
                 };
                 let infinity = magnitude & !((1u128 << mantissa) - 1);
@@ -746,7 +752,12 @@ impl Emitter<'_, '_> {
         let layout = format!("[{count} x [3 x i64]]");
         let parts = self.primitive_slot(layout.clone());
         for (index, (arg, value)) in args.iter().zip(values).enumerate() {
-            let scalar = arg.ty.scalar().unwrap();
+            let mut scalar = arg.ty.scalar().unwrap();
+            let mut value = value.clone();
+            if scalar.narrow_float() {
+                value = self.float_convert(&value, scalar, Scalar::Float(32));
+                scalar = Scalar::Float(32);
+            }
             let bits = scalar.bits();
             let value = if bits == 128 {
                 value.clone()

@@ -61,7 +61,11 @@ impl Checker<'_, '_> {
         };
         let element = match &ty {
             Type::CellArray(element, _) => match **element {
-                Type::Cell(scalar) if scalar.integer() || scalar.floating() => Some(scalar),
+                Type::Cell(scalar)
+                    if scalar.integer() || scalar.floating() && !scalar.narrow_float() =>
+                {
+                    Some(scalar)
+                }
                 _ => None,
             },
             _ => None,

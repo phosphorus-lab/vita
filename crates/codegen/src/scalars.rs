@@ -138,6 +138,14 @@ leading:
 }
 "#;
 
+pub(super) fn scalar_float_type(scalar: vita_core::ir::Scalar) -> &'static str {
+    match scalar {
+        vita_core::ir::Scalar::Float(16) => "half",
+        vita_core::ir::Scalar::BFloat16 => "bfloat",
+        _ => float_type(scalar.bits()),
+    }
+}
+
 pub(super) fn float_type(bits: u32) -> &'static str {
     match bits {
         32 => "float",
@@ -156,6 +164,24 @@ entry:
   %nan = fcmp uno double %value, %value
   %normalized = select i1 %nan, double 0x7FF8000000000000, double %value
   ret double %normalized
+}
+
+define internal void @__vita_print_f16(i16 %bits) {
+entry:
+  %value = bitcast i16 %bits to half
+  %wide = fpext half %value to float
+  %converted = bitcast float %wide to i32
+  call void @__vita_print_f32(i32 %converted)
+  ret void
+}
+
+define internal void @__vita_print_bf16(i16 %bits) {
+entry:
+  %value = bitcast i16 %bits to bfloat
+  %wide = fpext bfloat %value to float
+  %converted = bitcast float %wide to i32
+  call void @__vita_print_f32(i32 %converted)
+  ret void
 }
 
 define internal void @__vita_print_f32(i32 %bits) {

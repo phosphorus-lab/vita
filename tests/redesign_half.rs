@@ -1,0 +1,99 @@
+mod redesign_support;
+
+use redesign_support::{assert_error, assert_output};
+
+#[test]
+fn half_values_round_and_execute_as_distinct_numeric_types() {
+    assert_output(
+        r#"
+        fn double_half(x: f16) -> f16 { x + x }
+        fn double_bfloat(x: bf16) -> bf16 { x + x }
+        fn verify(h: f16, b: bf16) {
+            print(f64::from(double_half(h)) == 3.0f64);
+            print(f64::from(double_bfloat(b)) == 3.0f64);
+            print(h > f16::from(1.0f64));
+            print(b > bf16::from(1.0f64));
+            print(f64::from(h * h) == 2.25f64);
+            print(f64::from(b * b) == 2.25f64);
+            print(f64::from(h / h) == 1.0f64);
+            print(f64::from(b / b) == 1.0f64);
+            print((-h).abs() == h);
+            print((-b).abs() == b);
+            print(h.is_finite());
+            print(b.is_finite());
+            print(h);
+            print(b);
+            $z = f16::from(0.0f64);
+            $w = bf16::from(0.0f64);
+            print((z/z).is_nan());
+            print((w/w).is_nan());
+            print(!(h/z).is_finite());
+            print(!(b/w).is_finite());
+            print(z == -z);
+            print(w == -w);
+            print(f64::from(bf16::from(h)) == 1.5f64);
+            print(f64::from(f16::from(b)) == 1.5f64);
+            $arr = [h, f16::from(3.0f64)];
+            arr[0] += arr[1];
+            print(f64::from(arr[0]) == 4.5f64);
+            $arrb = [b, bf16::from(3.0f64)];
+            arrb[0] += arrb[1];
+            print(f64::from(arrb[0]) == 4.5f64);
+            print(str::format("{}",h));
+            print(str::format("{}",b));
+        }
+        verify(f16::from(1.5f64), bf16::from(1.5f64));
+        print(f64::from(f16::from(1.00048828125f64)) == 1.0f64);
+        print(f64::from(f16::from(1.000488281250001f64)) == 1.0009765625f64);
+        print(f64::from(bf16::from(1.00390625f64)) == 1.0f64);
+        print(f64::from(bf16::from(1.003906250000001f64)) == 1.0078125f64);
+        print(f64::from(f16::from(65504.0f64)) == 65504.0f64);
+        print(!f16::from(65520.0f64).is_finite());
+        print(f64::from(f16::from(2.98023223876953125e-8f64)) == 0.0f64);
+        print(f64::from(f16::from(5.9604644775390625e-8f64)) == 5.9604644775390625e-8f64);
+        "#,
+        &format!(
+            "{}1.50000000e+00\n1.50000000e+00\n{}1.50000000e+00\n1.50000000e+00\n{}",
+            "true\n".repeat(12),
+            "true\n".repeat(10),
+            "true\n".repeat(8)
+        ),
+    );
+}
+
+#[test]
+fn parse_and_unsupported_operations_require_explicit_conversion() {
+    for source in [
+        "print(65520.0f16);",
+        "print(1e99bf16);",
+        "print(f16::parse(\"1.0\"));",
+        "print(bf16::parse(\"1.0\"));",
+        "print(f16::from(1));",
+        "print(f16::from(1.0f128));",
+        "print(f16::from(1.0).sqrt());",
+    ] {
+        assert_error(source);
+    }
+}
+
+#[test]
+fn half_literals_round_directly_from_decimal() {
+    assert_output(
+        r#"
+        $a: f16 = 1.5;
+        $b: bf16 = 1.5;
+        print(a == 1.5f16);
+        print(b == 1.5bf16);
+        print(f64::from(1.00048828125f16) == 1.0f64);
+        print(f64::from(1.00048828125000000000000001f16) == 1.0009765625f64);
+        print(f64::from(1.00048828124999999999999999f16) == 1.0f64);
+        print(f64::from(1.00390625bf16) == 1.0f64);
+        print(f64::from(1.00390625000000000000000001bf16) == 1.0078125f64);
+        print(f64::from(1.00390624999999999999999999bf16) == 1.0f64);
+        print(f64::from(2.98023223876953125e-8f16) == 0.0f64);
+        print(f64::from(2.9802322387695312500001e-8f16) == 5.9604644775390625e-8f64);
+        print(f64::from(65519.9999999999999f16) == 65504.0f64);
+    "#,
+        &"true\n".repeat(11),
+    );
+}

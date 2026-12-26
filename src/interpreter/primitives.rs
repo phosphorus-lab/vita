@@ -39,6 +39,19 @@ pub(super) fn evaluate(
     span: Span,
 ) -> Result<Value, RuntimeError> {
     use PrimitiveOp::*;
+    if let FloatConvert(target) = op {
+        let wide = match values[0] {
+            Value::Half(value) | Value::F32(value) => f64::from(value),
+            Value::F64(value) => value,
+            _ => unreachable!("checked float conversion"),
+        };
+        return Ok(match target {
+            ty if ty.narrow_float() => Value::Half(crate::half::round(wide, ty)),
+            Scalar::Float(32) => Value::F32(wide as f32),
+            Scalar::Float(64) => Value::F64(wide),
+            _ => unreachable!("checked float target"),
+        });
+    }
     if let IntegerConvert(scalar) = op {
         return super::checked(Some(values[0].integer()), scalar, span).map(Value::Integer);
     }
@@ -89,6 +102,7 @@ pub(super) fn evaluate(
             let scalar = args[0].ty.scalar().expect("checked abs operand");
             Value::Integer(checked(value.checked_abs(), scalar, span)?)
         }
+        (Abs, [Value::Half(value)]) => Value::Half(value.abs()),
         (Abs, [Value::F32(value)]) => Value::F32(value.abs()),
         (Abs, [Value::F64(value)]) => Value::F64(value.abs()),
         (Abs, [Value::F128(value)]) => Value::F128(value & i128::MAX),
@@ -113,9 +127,11 @@ pub(super) fn evaluate(
             };
             Value::F64(float_math!(op, *value, rhs))
         }
+        (IsNan, [Value::Half(value)]) => Value::Boolean(value.is_nan()),
         (IsNan, [Value::F32(value)]) => Value::Boolean(value.is_nan()),
         (IsNan, [Value::F64(value)]) => Value::Boolean(value.is_nan()),
         (IsNan, [Value::F128(value)]) => Value::Boolean(quad::is_nan(*value)),
+        (IsFinite, [Value::Half(value)]) => Value::Boolean(value.is_finite()),
         (IsFinite, [Value::F32(value)]) => Value::Boolean(value.is_finite()),
         (IsFinite, [Value::F64(value)]) => Value::Boolean(value.is_finite()),
         (IsFinite, [Value::F128(value)]) => Value::Boolean(quad::is_finite(*value)),

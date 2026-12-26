@@ -127,6 +127,7 @@ impl Drop for CellMapStorage {
 pub enum Value {
     Integer(i128),
     Character(char),
+    Half(f32),
     F32(f32),
     F64(f64),
     F128(i128),
@@ -148,7 +149,7 @@ impl fmt::Display for Value {
         match self {
             Self::Integer(value) => write!(formatter, "{value}"),
             Self::Character(value) => write!(formatter, "{value}"),
-            Self::F32(value) => format_float(formatter, f64::from(*value), 8),
+            Self::Half(value) | Self::F32(value) => format_float(formatter, f64::from(*value), 8),
             Self::F64(value) => format_float(formatter, *value, 16),
             Self::F128(bits) => formatter.write_str(&crate::quad::format(*bits)),
             Self::Text(value) => write!(formatter, "{value}"),
@@ -1136,6 +1137,14 @@ impl Interpreter<'_, '_> {
             ExpressionKind::Integer(value) if expression.ty.scalar() == Some(Scalar::Char) => {
                 Value::Character(char::from_u32(*value as u32).expect("checked character literal"))
             }
+            ExpressionKind::Integer(value)
+                if expression.ty.scalar().is_some_and(Scalar::narrow_float) =>
+            {
+                Value::Half(crate::half::decode(
+                    *value as u16,
+                    expression.ty.scalar().unwrap(),
+                ))
+            }
             ExpressionKind::Integer(value) if expression.ty.scalar() == Some(Scalar::Float(32)) => {
                 Value::F32(f32::from_bits(*value as u32))
             }
@@ -1204,7 +1213,8 @@ impl Interpreter<'_, '_> {
                 }
                 use std::cmp::Ordering::{Equal, Greater, Less};
                 let order = || match (&left, &right) {
-                    (Value::F32(left), Value::F32(right)) => left.partial_cmp(right),
+                    (Value::Half(left), Value::Half(right))
+                    | (Value::F32(left), Value::F32(right)) => left.partial_cmp(right),
                     (Value::F64(left), Value::F64(right)) => left.partial_cmp(right),
                     _ => Some(left.ordered_integer().cmp(&right.ordered_integer())),
                 };
@@ -1514,6 +1524,7 @@ impl Interpreter<'_, '_> {
                 })?
             }
             ExpressionKind::CheckedNegate(value) => match self.expression(value, locals)? {
+                Value::Half(value) => Value::Half(-value),
                 Value::F32(value) => Value::F32(-value),
                 Value::F64(value) => Value::F64(-value),
                 Value::F128(bits) => Value::F128(bits ^ i128::MIN),
@@ -1925,6 +1936,10 @@ fn numeric_operation(
         };
     }
     Ok(match (left, right) {
+        (Value::Half(left), Value::Half(right)) => Value::Half(crate::half::round(
+            ieee_operation!(f64::from(left), f64::from(right)),
+            scalar,
+        )),
         (Value::F32(left), Value::F32(right)) => Value::F32(ieee_operation!(left, right)),
         (Value::F64(left), Value::F64(right)) => Value::F64(ieee_operation!(left, right)),
         (Value::F128(left), Value::F128(right)) => {

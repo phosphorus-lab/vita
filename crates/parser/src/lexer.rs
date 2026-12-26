@@ -151,7 +151,10 @@ fn number(source: &str, mut offset: usize) -> (usize, bool) {
     }
     let suffix = ascii_prefix(&source[offset..], |b| b.is_ascii_alphanumeric());
     if suffix != 0 {
-        float |= matches!(&source[offset..offset + suffix], "f32" | "f64" | "f128");
+        float |= matches!(
+            &source[offset..offset + suffix],
+            "f16" | "bf16" | "f32" | "f64" | "f128"
+        );
         offset += suffix;
     }
     (offset, float)

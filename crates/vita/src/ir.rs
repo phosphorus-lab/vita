@@ -17,6 +17,7 @@ pub enum Scalar {
     Bool,
     Char,
     Float(u32),
+    BFloat16,
     Str,
     /// Immutable binary storage used by the standard bytes planet.
     Octets,
@@ -50,6 +51,7 @@ impl Scalar {
             Self::Bool => 1,
             Self::Char => 32,
             Self::Float(bits) => bits,
+            Self::BFloat16 => 16,
             Self::Str | Self::Octets => 128,
             Self::Integer { bits, .. } => bits,
             Self::Usize | Self::Isize => 64,
@@ -64,8 +66,12 @@ impl Scalar {
         matches!(self, Self::Integer { .. } | Self::Isize | Self::Usize)
     }
 
+    pub fn narrow_float(self) -> bool {
+        matches!(self, Self::Float(16) | Self::BFloat16)
+    }
+
     pub fn floating(self) -> bool {
-        matches!(self, Self::Float(_))
+        matches!(self, Self::Float(_) | Self::BFloat16)
     }
 
     pub fn signed(self) -> bool {
@@ -74,7 +80,10 @@ impl Scalar {
 
     pub fn bounds(self) -> (i128, i128) {
         assert!(
-            !matches!(self, Self::Float(_) | Self::Str | Self::Octets),
+            !matches!(
+                self,
+                Self::Float(_) | Self::BFloat16 | Self::Str | Self::Octets
+            ),
             "scalar has no integer bounds"
         );
         if self.bits() == 128 && self.signed() {
@@ -99,6 +108,7 @@ impl fmt::Display for Scalar {
             Self::Bool => write!(formatter, "bool"),
             Self::Char => write!(formatter, "char"),
             Self::Float(bits) => write!(formatter, "f{bits}"),
+            Self::BFloat16 => formatter.write_str("bf16"),
             Self::Str => write!(formatter, "str"),
             Self::Octets => formatter.write_str("bytes::Buffer storage"),
             Self::Usize => write!(formatter, "usize"),
@@ -580,6 +590,7 @@ pub enum FloatMath {
 pub enum PrimitiveOp {
     Parse(Scalar),
     IntegerConvert(Scalar),
+    FloatConvert(Scalar),
     CheckedArithmetic(Binary),
     Abs,
     Min,
