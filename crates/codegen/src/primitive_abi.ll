@@ -5,6 +5,7 @@ declare double @strtod(ptr, ptr)
 declare fp128 @strtof128(ptr, ptr)
 declare i32 @snprintf(ptr, i64, ptr, ...)
 
+@.vita.primitive.midpoint = private constant [7 x i8] c"%.150f\00"
 @.vita.primitive.f32 = private constant [5 x i8] c"%.8e\00"
 @.vita.primitive.f64 = private constant [6 x i8] c"%.16e\00"
 @.vita.primitive.f128 = private constant [6 x i8] c"%.35e\00"
@@ -47,12 +48,65 @@ define internal void @__vita_raw_primitive_allocation_failure() noreturn {
   unreachable
 }
 
+; Detect exact narrow-format midpoints in the binary64 parse result.
+; The original decimal string then disambiguates the side of the midpoint.
+define internal double @__vita_narrow_decimal(ptr %text, ptr %end, double %value, i1 %brain) {
+entry:
+  %bits = bitcast double %value to i64
+  %magnitude = and i64 %bits, 9223372036854775807
+  %exp.shift = lshr i64 %magnitude, 52
+  %exp = trunc i64 %exp.shift to i32
+  %min.exp = select i1 %brain, i32 897, i32 1009
+  %max.exp = select i1 %brain, i32 1150, i32 1038
+  %base.shift = select i1 %brain, i32 45, i32 42
+  %sub = icmp slt i32 %exp, %min.exp
+  %delta = sub i32 %min.exp, %exp
+  %adjust = select i1 %sub, i32 %delta, i32 0
+  %shift = add i32 %base.shift, %adjust
+  %possible.shift = icmp sle i32 %shift, 53
+  %possible.exponent = icmp sle i32 %exp, %max.exp
+  %possible = and i1 %possible.shift, %possible.exponent
+  br i1 %possible, label %inspect, label %unchanged
+inspect:
+  %wide.shift = zext i32 %shift to i64
+  %one = shl i64 1, %wide.shift
+  %mask = sub i64 %one, 1
+  %half = lshr i64 %one, 1
+  %fraction = and i64 %magnitude, 4503599627370495
+  %significand = or i64 %fraction, 4503599627370496
+  %discarded = and i64 %significand, %mask
+  %midpoint = icmp eq i64 %discarded, %half
+  br i1 %midpoint, label %compare, label %unchanged
+compare:
+  %buffer = alloca [200 x i8], align 1
+  %abs = bitcast i64 %magnitude to double
+  %count = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buffer, i64 200, ptr @.vita.primitive.midpoint, double %abs)
+  %size = zext i32 %count to i64
+  %input = ptrtoint ptr %text to i64
+  %output = ptrtoint ptr %buffer to i64
+  %last = ptrtoint ptr %end to i64
+  %input.size = sub i64 %last, %input
+  %order = call i64 @__vita_rt_primitives_compare_decimal_magnitudes(i64 %input, i64 %input.size, i64 %output, i64 %size)
+  %less = icmp eq i64 %order, 0
+  %greater = icmp eq i64 %order, 2
+  %lower = sub i64 %bits, 1
+  %upper = add i64 %bits, 1
+  %corrected.low = select i1 %less, i64 %lower, i64 %bits
+  %corrected = select i1 %greater, i64 %upper, i64 %corrected.low
+  %corrected.value = bitcast i64 %corrected to double
+  ret double %corrected.value
+unchanged:
+  ret double %value
+}
+
 define internal i64 @__vita_raw_parse_float(i64 %address, i64 %kind, i64 %output) {
 entry:
   %end = alloca ptr
   %text = inttoptr i64 %address to ptr
   switch i64 %kind, label %quad [i64 2, label %single
-                                i64 3, label %double]
+                                i64 3, label %double
+                                i64 8, label %narrow
+                                i64 9, label %narrow]
 single:
   %single.value = call float @strtof(ptr %text, ptr %end)
   %single.bits = bitcast float %single.value to i32
@@ -63,12 +117,28 @@ double:
   %double.bits = bitcast double %double.value to i64
   %double.wide = zext i64 %double.bits to i128
   br label %done
+narrow:
+  %narrow.read = call double @strtod(ptr %text, ptr %end)
+  %narrow.end = load ptr, ptr %end
+  %narrow.brain = icmp eq i64 %kind, 9
+  %narrow.value = call double @__vita_narrow_decimal(ptr %text, ptr %narrow.end, double %narrow.read, i1 %narrow.brain)
+  br i1 %narrow.brain, label %brain, label %half
+brain:
+  %brain.value = fptrunc double %narrow.value to bfloat
+  %brain.bits = bitcast bfloat %brain.value to i16
+  %brain.wide = zext i16 %brain.bits to i128
+  br label %done
+half:
+  %half.value = fptrunc double %narrow.value to half
+  %half.bits = bitcast half %half.value to i16
+  %half.wide = zext i16 %half.bits to i128
+  br label %done
 quad:
   %quad.value = call fp128 @strtof128(ptr %text, ptr %end)
   %quad.bits = bitcast fp128 %quad.value to i128
   br label %done
 done:
-  %bits = phi i128 [%single.wide, %single], [%double.wide, %double], [%quad.bits, %quad]
+  %bits = phi i128 [%single.wide, %single], [%double.wide, %double], [%quad.bits, %quad], [%brain.wide, %brain], [%half.wide, %half]
   call void @__vita_raw_store_wide(i64 %output, i128 %bits)
   %ptr = load ptr, ptr %end
   %suffix = ptrtoint ptr %ptr to i64

@@ -62,12 +62,10 @@ fn half_values_round_and_execute_as_distinct_numeric_types() {
 }
 
 #[test]
-fn parse_and_unsupported_operations_require_explicit_conversion() {
+fn unsupported_operations_require_explicit_conversion() {
     for source in [
         "print(65520.0f16);",
         "print(1e99bf16);",
-        "print(f16::parse(\"1.0\"));",
-        "print(bf16::parse(\"1.0\"));",
         "print(f16::from(1));",
         "print(f16::from(1.0f128));",
         "print(f16::from(1.0).sqrt());",
@@ -95,5 +93,24 @@ fn half_literals_round_directly_from_decimal() {
         print(f64::from(65519.9999999999999f16) == 65504.0f64);
     "#,
         &"true\n".repeat(11),
+    );
+}
+
+#[test]
+fn half_parse_matches_direct_literal_rounding_and_reports_invalid_input() {
+    assert_output(
+        r#"
+        f16::parse("1.00048828125000000000000001") => { Result::Ok(v) => print(v == 1.0009765625f16), Result::Err(e) => print(e), };
+        f16::parse("-1.00048828125000000000000001") => { Result::Ok(v) => print(v == -1.0009765625f16), Result::Err(e) => print(e), };
+        f16::parse("1.00048828124999999999999999") => { Result::Ok(v) => print(v == 1.0f16), Result::Err(e) => print(e), };
+        bf16::parse("1.00390625") => { Result::Ok(v) => print(v == 1.0bf16), Result::Err(e) => print(e), };
+        bf16::parse("1.00390625000000000000000001") => { Result::Ok(v) => print(v == 1.0078125bf16), Result::Err(e) => print(e), };
+        f16::parse("2.9802322387695312500001e-8") => { Result::Ok(v) => print(v == 5.9604644775390625e-8f16), Result::Err(e) => print(e), };
+        f16::parse("65519.9999999999999") => { Result::Ok(v) => print(v == 65504.0f16), Result::Err(e) => print(e), };
+        f16::parse("65520") => { Result::Ok(v) => print(v), Result::Err(e) => print(e), };
+        bf16::parse("1e999") => { Result::Ok(v) => print(v), Result::Err(e) => print(e), };
+        f16::parse("1.0x") => { Result::Ok(v) => print(v), Result::Err(e) => print(e), };
+    "#,
+        &format!("{}{}", "true\n".repeat(7), "invalid input\n".repeat(3)),
     );
 }

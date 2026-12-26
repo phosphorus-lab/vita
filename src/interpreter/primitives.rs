@@ -286,6 +286,8 @@ fn normalize_hex(input: &str) -> Rc<str> {
 fn parse(scalar: Scalar, text: &str) -> Option<Value> {
     match scalar {
         Scalar::Bool => text.parse().ok().map(Value::Boolean),
+        ty if ty.narrow_float() && decimal_float(text) => crate::half::parse_literal(text, ty)
+            .map(|bits| Value::Half(crate::half::decode(bits, ty))),
         Scalar::Float(bits) if decimal_float(text) => match bits {
             32 => text
                 .parse::<f32>()

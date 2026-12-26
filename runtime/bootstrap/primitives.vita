@@ -81,6 +81,96 @@ fn parse_integer(address: usize, count: usize, bits: usize, signed_type: bool, o
     true
 }
 
+// Compare the magnitude of a validated decimal string with the exact
+// decimal expansion of a narrow-format midpoint. The midpoint expansion
+// is passed in fixed-point notation and may have trailing zeroes.
+fn decimal_exponent(address: usize, count: usize) -> i128 {
+    $index = sign(address, count, 0);
+    $before: i128 = 0;
+    $leading: i128 = 0;
+    $point = false;
+    $nonzero = false;
+    * index < count {
+        $byte = load_byte(address + index);
+        ? byte == 101 || byte == 69 { break; }
+        ? byte == 46 { point = true; }
+        ! {
+            ? !point { before = before + 1; }
+            ? !nonzero {
+                ? byte == 48 { leading = leading + 1; }
+                ! { nonzero = true; }
+            }
+        }
+        index = index + 1;
+    }
+    $exponent: i128 = 0;
+    $negative = false;
+    ? index < count {
+        index = index + 1;
+        $start = index;
+        index = sign(address, count, index);
+        negative = index != start && load_byte(address + start) == 45;
+        * index < count {
+            $byte = load_byte(address + index);
+            // A midpoint consumes at most a small exponent, but saturate
+            // huge lexical exponents well beyond any input text length.
+            ? exponent < 18446744073709551616 {
+                exponent = exponent * 10 + widen_word(byte - 48);
+            }
+            index = index + 1;
+        }
+    }
+    ? negative { exponent = 0 - exponent; }
+    before - leading + exponent
+}
+
+fn significant_start(address: usize, count: usize) -> usize {
+    $index = sign(address, count, 0);
+    * index < count {
+        $byte = load_byte(address + index);
+        ? byte >= 49 && byte <= 57 { return index; }
+        index = index + 1;
+    }
+    count
+}
+
+// The result encodes less/equal/greater as 0/1/2.
+fn compare_decimal_magnitudes(a: usize, a_count: usize, b: usize, b_count: usize) -> usize {
+    $a_exp = decimal_exponent(a, a_count);
+    $b_exp = decimal_exponent(b, b_count);
+    ? a_exp < b_exp { return 0; }
+    ? a_exp > b_exp { return 2; }
+    $i = significant_start(a, a_count);
+    $j = significant_start(b, b_count);
+    * i < a_count || j < b_count {
+        $x: usize = 48;
+        $y: usize = 48;
+        ? i < a_count {
+            x = load_byte(a + i);
+            ? x == 46 {
+                i = i + 1;
+                ? i < a_count { x = load_byte(a + i); }
+                ! { x = 48; }
+            }
+            ? x == 101 || x == 69 { x = 48; i = a_count; }
+            ! { ? i < a_count { i = i + 1; } }
+        }
+        ? j < b_count {
+            y = load_byte(b + j);
+            ? y == 46 {
+                j = j + 1;
+                ? j < b_count { y = load_byte(b + j); }
+                ! { y = 48; }
+            }
+            ? y == 101 || y == 69 { y = 48; j = b_count; }
+            ! { ? j < b_count { j = j + 1; } }
+        }
+        ? x < y { return 0; }
+        ? x > y { return 2; }
+    }
+    1
+}
+
 // The low representation bits are the signless IEEE magnitude. An exponent
 // of all ones marks infinity when the fraction is zero, otherwise NaN.
 fn float_class(raw: i128, kind: usize) -> usize {
@@ -96,6 +186,14 @@ fn float_class(raw: i128, kind: usize) -> usize {
     }
     ? kind == 4 && raw < 0 {
         absolute = raw + 170141183460469231731687303715884105727 + 1;
+    }
+    ? kind == 8 {
+        absolute = raw % 32768;
+        infinity = 31744;
+    }
+    ? kind == 9 {
+        absolute = raw % 32768;
+        infinity = 32640;
     }
     ? absolute < infinity { return 0; }
     ? absolute == infinity { return 1; }

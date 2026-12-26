@@ -72,6 +72,8 @@ fn kind(scalar: Scalar) -> u32 {
     match scalar {
         Scalar::Isize | Scalar::Integer { signed: true, .. } => 1,
         Scalar::Usize | Scalar::Integer { signed: false, .. } => 0,
+        Scalar::Float(16) => 8,
+        Scalar::BFloat16 => 9,
         Scalar::Float(32) => 2,
         Scalar::Float(64) => 3,
         Scalar::Float(128) => 4,
@@ -79,7 +81,7 @@ fn kind(scalar: Scalar) -> u32 {
         Scalar::Char => 6,
         Scalar::Str => 7,
         Scalar::Octets => unreachable!("checked format/parse operand"),
-        Scalar::Float(_) | Scalar::BFloat16 => unreachable!("checked float width"),
+        Scalar::Float(_) => unreachable!("checked float width"),
     }
 }
 

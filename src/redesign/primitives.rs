@@ -283,12 +283,6 @@ impl Checker<'_, '_> {
         if name != "parse" {
             return Ok(None);
         }
-        if target_type.narrow_float() {
-            return Err(Diagnostic::new(
-                span,
-                format!("`{target}::parse` is not implemented; parse f64 and convert explicitly"),
-            ));
-        }
         let [argument] = arguments else {
             return Err(Diagnostic::new(
                 span,
