@@ -86,3 +86,21 @@ class PackageAssets(unittest.TestCase):
             main.write_text('io::writeln("vitafmt 0.0.2");')
             train.stamp("vita", "0.0.3")
             self.assertIn('"vitafmt 0.0.3"', main.read_text())
+
+    def test_promote_stage1_and_registry(self):
+        for name, key, filename in (("vita", "stage1", train.STAGE1),
+                                    ("venus", "registry", train.REGISTRY)):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                directory = Path(directory)
+                assets = asset_fixture(directory, train.asset(name))
+                companion = asset_fixture(directory, filename)
+                with patch("train.api", return_value={"draft": False, "assets": assets + companion}):
+                    item = train.release_info(name, "beta", "source", "stable")
+                self.assertEqual(item[key + "_digest"], companion[0]["digest"])
+                with patch("train.run") as run:
+                    train.download(name, item, directory)
+                    self.assertIn(filename, run.call_args.args)
+                self.assertIn(str(directory / filename), train.package_assets(name, directory))
+                (directory / (filename + ".sha256")).unlink()
+                with self.assertRaisesRegex(ValueError, "Incomplete"):
+                    train.package_assets(name, directory)

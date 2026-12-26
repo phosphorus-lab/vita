@@ -22,6 +22,7 @@ jobs:
     env:
       ASSET: vitac-x86_64-unknown-linux-gnu
       FORMATTER: vitafmt-x86_64-unknown-linux-gnu
+      STAGE1: vitac-stage1-x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,6 +62,13 @@ jobs:
               test "$(dist/$FORMATTER --version)" = "vitafmt ${version#v}"
             fi
             (cd dist && sha256sum "$FORMATTER" > "$FORMATTER.sha256")
+          fi
+          if [[ -f selfhost/src/compiler_main.vita ]]; then
+            target/release/vitac -O2 selfhost/src/compiler_main.vita -o "dist/$STAGE1"
+            if [[ "$CHANNEL_TAG" == v*-beta.* ]]; then
+              test "$(dist/$STAGE1 --version)" = "vitac-stage1 ${version#v}"
+            fi
+            (cd dist && sha256sum "$STAGE1" > "$STAGE1.sha256")
           fi
           # Hide the checkout manifest to exercise embedded stdlib resolution.
           mv "$GITHUB_WORKSPACE/venus.toml" "$RUNNER_TEMP/checkout-venus.toml"

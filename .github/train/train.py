@@ -248,6 +248,12 @@ def asset(name):
 
 
 FORMATTER = "vitafmt-x86_64-unknown-linux-gnu"
+STAGE1 = "vitac-stage1-x86_64-unknown-linux-gnu"
+REGISTRY = "venus-registry-x86_64-unknown-linux-gnu"
+COMPANIONS = {
+    "vita": {"formatter": FORMATTER, "stage1": STAGE1},
+    "venus": {"registry": REGISTRY},
+}
 
 
 def release_info(name, tag, sha, next_tag):
@@ -263,8 +269,9 @@ def release_info(name, tag, sha, next_tag):
     if r["draft"]:
         raise RuntimeError(f"Incomplete release {name} {tag}")
     result = dict(sha=sha, source=tag, tag=next_tag, digest=checked_digest(asset(name)))
-    if name == "vita" and (FORMATTER in assets or FORMATTER + ".sha256" in assets):
-        result["formatter_digest"] = checked_digest(FORMATTER)
+    for key, filename in COMPANIONS[name].items():
+        if filename in assets or filename + ".sha256" in assets:
+            result[key + "_digest"] = checked_digest(filename)
     return result
 
 
@@ -353,13 +360,13 @@ def verify_asset(directory, filename, expected=None):
 def package_assets(name, directory):
     directory = Path(directory)
     files = [asset(name)]
-    if name == "vita":
-        binary = (directory / FORMATTER).exists()
-        checksum = (directory / (FORMATTER + ".sha256")).exists()
+    for key, filename in COMPANIONS[name].items():
+        binary = (directory / filename).exists()
+        checksum = (directory / (filename + ".sha256")).exists()
         if binary != checksum:
-            raise ValueError("Incomplete formatter asset pair")
+            raise ValueError(f"Incomplete {key} asset pair")
         if binary:
-            files.append(FORMATTER)
+            files.append(filename)
     for filename in files:
         verify_asset(directory, filename)
     return [str(directory / (filename + suffix)) for filename in files for suffix in ("", ".sha256")]
@@ -369,11 +376,12 @@ def download(name, item, directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     filenames = {asset(name): item["digest"]}
-    if name == "vita":
-        if "formatter_digest" in item:
-            filenames[FORMATTER] = item["formatter_digest"]
-        elif (directory / FORMATTER).exists() or (directory / (FORMATTER + ".sha256")).exists():
-            raise ValueError("Unexpected formatter assets for a legacy release")
+    for key, filename in COMPANIONS[name].items():
+        digest_key = key + "_digest"
+        if digest_key in item:
+            filenames[filename] = item[digest_key]
+        elif (directory / filename).exists() or (directory / (filename + ".sha256")).exists():
+            raise ValueError(f"Unexpected {key} assets for a legacy release")
     patterns = [argument for filename in filenames for argument in ("-p", filename, "-p", filename + ".sha256")]
     run("gh", "release", "download", item["source"], "-R", gh_repo(name), "-D", str(directory), *patterns)
     for filename, expected in filenames.items():
@@ -415,7 +423,8 @@ def promote(name):
     download(name, item, directory)
     publish(name, item["tag"], item["sha"], directory, False)
     actual = release_info(name, item["tag"], item["sha"], item["tag"])
-    if any(actual.get(key) != item.get(key) for key in ("digest", "formatter_digest")):
+    digest_keys = ["digest", *(key + "_digest" for key in COMPANIONS[name])]
+    if any(actual.get(key) != item.get(key) for key in digest_keys):
         raise RuntimeError("Published bytes differ from the approved pair")
     push_branch("stable", stable, item["sha"])
 
