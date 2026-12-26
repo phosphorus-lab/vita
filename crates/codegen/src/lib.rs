@@ -580,6 +580,9 @@ fn emit_module(
     }
     primitives::emit_sqrt_declarations(&mut output, globals.primitive_sqrt);
     primitives::emit_math_declarations(&mut output, &globals.primitive_math);
+    if globals.primitive_runtime || globals.print_float || globals.narrow_float_conversion {
+        output.push_str(include_str!("narrow_float.ll"));
+    }
     if globals.integer_narrow_float {
         output.push_str(include_str!("integer_narrow_float.ll"));
     }
@@ -874,6 +877,7 @@ struct Globals {
     scalar_result: bool,
     primitive_sqrt: [bool; 3],
     integer_narrow_float: bool,
+    narrow_float_conversion: bool,
     primitive_math: std::collections::BTreeSet<(vita_core::ir::FloatMath, u32)>,
     print_i128: bool,
     print_float: bool,
@@ -3291,6 +3295,32 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 target.bits()
             ));
         }
+        // Some LLVM backends cannot legalize f64->bf16 or even
+        // comparisons on bf16 without optional target instructions.
+        // Widen/narrow through integer IEEE encodings instead.
+        if source.narrow_float() {
+            let wide = if source == Scalar::BFloat16 {
+                // bfloat16 stores exactly the upper 16 binary32 bits.
+                let bits = self.value(format!("zext i16 {value} to i32"));
+                self.value(format!("shl i32 {bits}, 16"))
+            } else {
+                self.globals.narrow_float_conversion = true;
+                self.value(format!("call i32 @__vita_f16_to_f32(i16 {value})"))
+            };
+            return self.float_convert(&wide, Scalar::Float(32), target);
+        }
+        if source == Scalar::Float(32) && target == Scalar::BFloat16 {
+            self.globals.narrow_float_conversion = true;
+            return self.value(format!("call i16 @__vita_f32_to_bf16(i32 {value})"));
+        }
+        if target.narrow_float() {
+            self.globals.narrow_float_conversion = true;
+            let brain = target == Scalar::BFloat16;
+            let wide = self.float_convert(value, source, Scalar::Float(64));
+            return self.value(format!(
+                "call i16 @__vita_f64_to_narrow(i64 {wide}, i1 {brain})"
+            ));
+        }
         let from = scalars::scalar_float_type(source);
         let to = scalars::scalar_float_type(target);
         let source_bits = source.bits();
@@ -4263,8 +4293,15 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
                 let left_value = self.expression(left)?;
                 let right_value = self.expression(right)?;
                 if scalar.floating() {
-                    let bits = scalar.bits();
-                    let float = scalars::scalar_float_type(scalar);
+                    let comparison = if scalar.narrow_float() {
+                        Scalar::Float(32)
+                    } else {
+                        scalar
+                    };
+                    let bits = comparison.bits();
+                    let float = scalars::scalar_float_type(comparison);
+                    let left_value = self.float_convert(&left_value, scalar, comparison);
+                    let right_value = self.float_convert(&right_value, scalar, comparison);
                     let left = self.value(format!("bitcast i{bits} {left_value} to {float}"));
                     let right = self.value(format!("bitcast i{bits} {right_value} to {float}"));
                     let predicate = match operation {

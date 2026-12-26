@@ -122,13 +122,13 @@ narrow:
   %narrow.value = call double @__vita_narrow_decimal(ptr %text, ptr %narrow.end, double %narrow.read, i1 %narrow.brain)
   br i1 %narrow.brain, label %brain, label %half
 brain:
-  %brain.value = fptrunc double %narrow.value to bfloat
-  %brain.bits = bitcast bfloat %brain.value to i16
+  %brain.wide.bits = bitcast double %narrow.value to i64
+  %brain.bits = call i16 @__vita_f64_to_narrow(i64 %brain.wide.bits, i1 true)
   %brain.wide = zext i16 %brain.bits to i128
   br label %done
 half:
-  %half.value = fptrunc double %narrow.value to half
-  %half.bits = bitcast half %half.value to i16
+  %half.wide.bits = bitcast double %narrow.value to i64
+  %half.bits = call i16 @__vita_f64_to_narrow(i64 %half.wide.bits, i1 false)
   %half.wide = zext i16 %half.bits to i128
   br label %done
 quad:

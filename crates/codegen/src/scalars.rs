@@ -168,18 +168,15 @@ entry:
 
 define internal void @__vita_print_f16(i16 %bits) {
 entry:
-  %value = bitcast i16 %bits to half
-  %wide = fpext half %value to float
-  %converted = bitcast float %wide to i32
+  %converted = call i32 @__vita_f16_to_f32(i16 %bits)
   call void @__vita_print_f32(i32 %converted)
   ret void
 }
 
 define internal void @__vita_print_bf16(i16 %bits) {
 entry:
-  %value = bitcast i16 %bits to bfloat
-  %wide = fpext bfloat %value to float
-  %converted = bitcast float %wide to i32
+  %wide = zext i16 %bits to i32
+  %converted = shl i32 %wide, 16
   call void @__vita_print_f32(i32 %converted)
   ret void
 }

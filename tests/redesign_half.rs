@@ -114,3 +114,49 @@ fn half_parse_matches_direct_literal_rounding_and_reports_invalid_input() {
         &format!("{}{}", "true\n".repeat(7), "invalid input\n".repeat(3)),
     );
 }
+
+#[test]
+fn portable_narrow_conversions_have_no_backend_half_instructions() {
+    let source = r#"
+        fn h(x: f64) -> f16 { f16::from(x) }
+        fn b(x: f64) -> bf16 { bf16::from(x) }
+        print(h(1.0004882812500002f64) == 1.0009765625f16);
+        print(b(1.0039062500000002f64) == 1.0078125bf16);
+        print(h(1.00048828125f64) == 1.0f16);
+        print(b(1.00390625f64) == 1.0bf16);
+        print(b(-1.0039062500000002f64) == -1.0078125bf16);
+        print(b(-1.00390625f64) == -1.0bf16);
+        print(bf16::from(1.00390625f32) == 1.0bf16);
+        print(bf16::from(1.0039064f32) == 1.0078125bf16);
+        print(bf16::from(-1.0039064f32) == -1.0078125bf16);
+        print(bf16::from(0.0f32 / 0.0f32).is_nan());
+        print(b(4.591774807899561e-41f64) == 0.0bf16);
+        print(b(4.591774807899562e-41f64) == 9.183549615799121e-41bf16);
+        print(1.0f64 / f64::from(b(-4.591774807899561e-41f64)) < 0.0f64);
+        print(f64::from(h(5.9604644775390625e-8f64)) == 5.9604644775390625e-8f64);
+        print(f64::from(b(9.183549615799121e-41f64)) == 9.183549615799121e-41f64);
+        print(!h(65520.0f64).is_finite());
+        print(!b(3.4028236692093846e38f64).is_finite());
+        print(h(0.0f64 / 0.0f64).is_nan());
+        print(b(0.0f64 / 0.0f64).is_nan());
+        print(1.0f64 / f64::from(h(-0.0f64)) < 0.0f64);
+        print(1.0f64 / f64::from(b(-0.0f64)) < 0.0f64);
+        f16::parse("1.00048828125000000000001") => { Ok(v) => print(v == 1.0009765625f16), Err(e) => print(e), };
+        bf16::parse("1.00390625000000000000001") => { Ok(v) => print(v == 1.0078125bf16), Err(e) => print(e), };
+    "#;
+    let program = vita::redesign::check(source).unwrap();
+    let ir = vita::llvm::emit(&program);
+    for unsupported in [
+        " to bfloat",
+        " to half",
+        "bitcast bfloat ",
+        "bitcast half ",
+        "fpext bfloat ",
+        "fpext half ",
+        "fcmp oeq bfloat ",
+        "fcmp oeq half ",
+    ] {
+        assert!(!ir.contains(unsupported), "{unsupported}");
+    }
+    redesign_support::assert_program_with_ir(&program, &"true\n".repeat(23), 1_000_000, ir);
+}
