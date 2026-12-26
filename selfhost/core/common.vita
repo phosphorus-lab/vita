@@ -166,6 +166,7 @@ fn c_token_start(source: str, pos: usize) -> usize {
 fn c_pair_symbol(a: usize, b: usize) -> bool {
     ? a == 58usize && b == 58usize { return true; }
     ? a == 45usize && b == 62usize { return true; }
+    ? a == 61usize && b == 62usize { return true; }
     ? a == 33usize && b == 63usize { return true; }
     ? a == 38usize && b == 38usize { return true; }
     ? a == 124usize && b == 124usize { return true; }
@@ -272,3 +273,12 @@ fn c_escape_range(text: str, start: usize, end: usize) -> str {
     return out;
 }
 fn c_escape(text: str) -> str { return c_escape_range(text, 0usize, text.byte_len()); }
+
+fn p_meta(method: str, field: usize) -> str { return c_field(c_c(method), field); }
+fn p_module(name: str) -> str {
+    ? name.byte_len() < 4 || name.slice(0, 2) != "m." { return ""; }
+    $at: usize = 2;
+    * at < name.byte_len() && name.byte_at(at) != 46 { at += 1; }
+    ? at == name.byte_len() { return ""; }
+    return name.slice(0, at + 1);
+}

@@ -48,8 +48,8 @@ standard-library imports; it does not translate or generate compiler logic.
 
 The core source lives in `core/common.vita` (lossless byte-offset lexer and
 packet arena), `core/parser.vita`, `core/module_loader.vita`, `core/checker.vita`,
-`core/emitter.vita`, `core/cell_runtime.vita`, `core/aggregate_runtime.vita`,
-`core/main.vita`, and the shared
+`core/methods.vita`, `core/generics.vita`, `core/emitter.vita`,
+`core/cell_runtime.vita`, `core/aggregate_runtime.vita`, `core/main.vita`, and the shared
 LLVM runtime source `src/stage_runtime.vita`.
 The module loader resolves relative source imports, namespaces declarations
 and checks export visibility before checking the whole program. The checker
@@ -60,7 +60,13 @@ Array and record cells hold reference-counted mappings of element and field
 cells. Ordinary projected writes rebuild the captured mapping along the selected
 path, retaining references to untouched members. Explicit shared writes replace
 the captured cell in place, validate array shape and reject ownership cycles.
-Slices retain their selected element cells.
+Slices retain their selected element cells. Aggregate destruction uses an
+intrusive worklist so releasing a deep recursive value does not recurse on the
+host stack. Concrete class implementations are expanded before checking; method
+calls capture the receiver and produce an updated binding for ordinary writes.
+Generic function instances are discovered from checked calls and checked once
+per concrete type tuple. Recursive calls reuse the same instance; a recursive
+call that changes its type specialization is rejected.
 The emitter currently uses managed function arguments and results throughout,
 releasing temporary references as they are consumed and local cells at function
 exit. Scalar allocation elision remains to be implemented. Checked integer operations, shifts, UTF-8
@@ -84,18 +90,25 @@ supports homogeneous rectangular arrays with fixed or runtime-determined
 extents, repeat literals, both array type spellings, checked indices and
 inclusive/exclusive slices, array iteration, and nominal non-generic structs
 with explicitly typed fields, named/contextual construction, recursive types
-through arrays and ordinary/shared projected writes. Local
+through arrays and enums and ordinary/shared projected writes. It supports
+non-generic `impl` blocks, implicit receivers, associated calls, class contracts,
+defaults and overrides, explicit class qualification, non-generic enums with
+payloads, single-subject matches with exhaustiveness checks for value-producing
+matches, partial standalone matches, tail-match returns, and inferred
+non-generic method return types. Unconstrained generic functions specialize
+from inferred argument types, including arrays and recursive calls. Local
 imports (`#name;`, `#directory::name;`) resolve to `.vita` files relative to the
-importing file and expose `@fn` and `@struct` declarations through the final path
-segment.
+importing file and expose public functions, structs, enums and classes through
+the final path segment.
 Repeated dependencies are linked once by their lexical path; cycles and
 private calls are rejected. It targets hosted x86-64 GNU/Linux. It is a
 fixed-point bootstrap compiler for this subset. The production compiler still
-supplies the remaining language features, including floats, inferred function
-and field types, named runtime dimensions in type annotations, methods and
-`impl`, generics, enums, classes, closures, the complete standard library,
-general module resolution (including re-exports and planet linking), and its
-optimization passes. Core aggregate storage uses a cell mapping and rebuilds
+supplies the remaining language features, including floats, general function
+parameter and field inference, named runtime dimensions in type annotations,
+generic records and enums, generic impls and class bounds, alternative and
+multi-subject match patterns, general block-valued match expressions, closures,
+the complete standard library, general module resolution (including re-exports
+and planet linking), and its optimization passes. Core aggregate storage uses a cell mapping and rebuilds
 mappings on ordinary projected writes; packed storage and proof-directed
 allocation elision remain to be ported. The core rejects unsupported syntax.
 

@@ -472,6 +472,201 @@ fn main() {
         }
     }
 
+    let methods = scratch.0.join("methods");
+    fs::create_dir_all(&methods).unwrap();
+    fs::write(
+        methods.join("contracts.vita"),
+        r#"@class Reset { fn run(); fn twice() { .run(); .run(); } }
+@class Restore { fn run(); }
+@class Summary { fn title() -> str { "ready" } }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        methods.join("model.vita"),
+        r#"#contracts;
+@struct Counter { value: i32, limit: i32 }
+impl Counter {
+    @fn new(n: i32) { .{ value = n, limit = 50 } }
+    @fn get() { .value }
+    @fn add(n: i32) { .value += n; .value }
+    @fn raise(n: i32) { .limit += n; }
+    @fn run() { .value = 42; }
+    @fn greeting() { "hello" }
+}
+impl Counter: contracts::Reset { fn run() { .value = 0; } }
+impl Counter: contracts::Restore { fn run() { .value = 10; } }
+@struct Outer { counters: Counter[] }
+@enum Reading { Value(i32), Pair(i32, str), Empty }
+@enum Tree { Leaf(i32), Branch(Tree[]) }
+@fn reading(n: i32) -> Reading { Reading::Value(n) }
+@struct Spare { n: i32 }
+impl Spare: contracts::Summary {}
+impl Counter: contracts::Summary {}
+@enum List { End, Next(List) }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        methods.join("generic.vita"),
+        r#"@fn identity<T>(x: T) -> T { x }
+@fn head<T>(xs: T[]) -> T { xs[0] }
+@fn first<T, U>(x: T, y: U) -> T { x }
+@fn render<T>(x: T) -> str { str::format("value {}", x) }
+@fn descend<T>(x: T, n: i32) -> T { ? n <= 0 { return x; } return ascend(x, n - 1); }
+fn ascend<T>(x: T, n: i32) -> T { ? n <= 0 { return x; } return descend(x, n - 1); }
+@fn Inc<T>(x: T) { x += 1; x }
+"#,
+    )
+    .unwrap();
+    fs::write(methods.join("main.vita"), r#"#model;
+#contracts;
+fn bump_param(x: model::Counter) { x.add(2); }
+fn select(r: model::Reading) -> i32 {
+    r => {
+        model::Reading::Value(n) => n,
+        model::Reading::Pair(n, _) => n,
+        model::Reading::Empty => 0,
+    }
+}
+fn get_or_return(r: model::Reading) -> i32 {
+    r => {
+        model::Reading::Value(n) => { return n; },
+        model::Reading::Pair(n, _) => { return n; },
+        model::Reading::Empty => { return 0; },
+    }
+}
+fn tree_value(tree: model::Tree) -> i32 {
+    tree => {
+        model::Tree::Leaf(n) => n,
+        model::Tree::Branch(children) => tree_value(children[0]),
+    }
+}
+fn length(list: model::List) -> i32 {
+    list => { model::List::End => 0, model::List::Next(tail) => 1 + length(tail) }
+}
+fn make_list(n: i32) -> model::List {
+    $list = model::List::End; $remaining = n;
+    * remaining > 0 { list = model::List::Next(list); remaining -= 1; }
+    list
+}
+fn redirect(row: model::Counter[]) -> i32 { &row = [model::Counter::new(80), model::Counter::new(90)]; 2 }
+fn main() {
+    $counter = model::Counter::new(5); $alias = counter;
+    print(counter.add(3)); print(alias.get());
+    (&counter).raise(2); print(alias.limit);
+    $saved = counter.get(); &saved += 1; print(counter.value);
+    counter.run(); print(counter.value); print(alias.value);
+    contracts::Reset::counter.run(); print(counter.value);
+    contracts::Restore::counter.run(); print(counter.value);
+    contracts::Reset::counter.twice(); print(counter.value);
+    print(model::Counter::greeting()); print(counter.greeting());
+    bump_param(&counter); print(counter.value);
+    $outer: model::Outer = .{ counters = [counter, alias] };
+    $other = outer;
+    print(outer.counters[0].add(10)); print(other.counters[0].value);
+    (&outer.counters[1]).raise(3); print(other.counters[1].limit);
+    print(model::Counter::new(100).add(5));
+    $answer = 7; $reading = model::Reading::Pair(answer, "yes"); $another = reading;
+    $payload = select(reading); &payload += 1; print(answer);
+    reading => {
+        model::Reading::Value(n) => print(n),
+        model::Reading::Pair(n, s) => { print(n); print(s); },
+        model::Reading::Empty => print(0),
+    };
+    &reading = model::Reading::Empty;
+    print(select(another)); print(answer);
+    $shorthand: model::Reading = model::Reading::Value(3); print(get_or_return(shorthand));
+    $tree = model::Tree::Branch([model::Tree::Leaf(44)]); print(tree_value(tree));
+    $grade = 2 => { 1 => "one", 2 => "two", _ => "other" }; print(grade);
+    print(true => { true => 1, false => 0 });
+    print(counter.title()); $spare = model::Spare { n = 1 }; print(spare.title());
+    $row = [model::Counter::new(1), model::Counter::new(2)]; $outer2: model::Outer = .{ counters = row }; $prior = outer2;
+    print(outer2.counters[0].add(redirect(outer2.counters))); print(outer2.counters[0].value); print(prior.counters[0].value);
+    print(length(model::List::Next(model::List::Next(model::List::End))));
+    make_list(30000) => { model::List::Next(_) => print(30) };
+    2 => { 1 => print(99) };
+    2 => { _ => print(8), 2 => print(99) };
+    print(true => { true => 7, true => 1 / 0, false => 1 / 0 });
+}
+"#).unwrap();
+    fs::write(
+        methods.join("generic-main.vita"),
+        r#"#generic;
+#model;
+fn main() {
+    $i = 5; $a = generic::identity(i); &a += 1; print(i);
+    print(generic::identity(123i64));
+    print(generic::identity("text"));
+    $array = [1, 2, 3]; $head = generic::head(array); &head += 10; print(array[0]);
+    $matrix = [[4,5],[6,7]]; $row = generic::head(matrix); &row[1] += 1; print(matrix[0][1]);
+    print(generic::first(4, true)); print(generic::first("yes", 5));
+    print(generic::render(42)); print(generic::render("word")); print(generic::render(false));
+    $c = model::Counter::new(7); $d = generic::descend(c, 4); &d.value += 2; print(c.value);
+    print(generic::descend("recursive", 4));
+    $v = 10; print(generic::Inc(&v)); print(v); print(generic::Inc(20i64));
+}
+"#,
+    )
+    .unwrap();
+    for (source, expected) in [
+        ("main.vita", &b"8\n5\n52\n9\n42\n5\n0\n10\n0\nhello\nhello\n2\n12\n2\n55\n105\n8\n8\nyes\n0\n8\n3\n44\ntwo\n1\nready\nready\n3\n3\n80\n2\n30\n8\n7\n"[..]),
+        ("generic-main.vita", &b"6\n123\ntext\n11\n6\n4\nyes\nvalue 42\nvalue word\nvalue false\n9\nrecursive\n11\n11\n21\n"[..]),
+    ] {
+        let entry = methods.join(source);
+        assert_eq!(success(Command::new(compiler).arg("run").arg(&entry)), expected);
+        fs::write(&ll, success(Command::new(&stage4).env("PATH", "").arg("emit-llvm").arg(&entry))).unwrap();
+        success(Command::new("opt").args(["-passes=verify", "-disable-output"]).arg(&ll));
+        for level in ["-O0", "-O2"] {
+            let native = scratch.0.join(format!("method-{level}"));
+            success(Command::new("clang").args([level, "-pthread"]).arg(&ll).arg("-o").arg(&native));
+            assert_eq!(success(&mut Command::new(&native)), expected);
+            let production = scratch.0.join(format!("production-method-{level}"));
+            success(Command::new(compiler).arg(level).arg(&entry).arg("-o").arg(&production));
+            assert_eq!(success(&mut Command::new(&production)), expected);
+        }
+    }
+    let entry = methods.join("bad.vita");
+    for bad in [
+        "class Reset { fn reset(); } struct S { n: i32 } impl S: Reset {} fn main() {}",
+        "class Reset { fn reset(); } struct S { n: i32 } impl S: Reset { fn reset(n: i32) {} } fn main() {}",
+        "class A { fn run(); } class B { fn run(); } struct S { n:i32 } impl S:A { fn run(){} } impl S:B { fn run(){} } fn main() { $s = S { n=1 }; s.run(); }",
+        "class Bad { fn f(x: Missing); } fn main() {}",
+        "enum E { A, A } fn main() {}",
+        "enum E { A(E) } fn main() {}",
+        "enum E { A(i32), B } fn main() { $x = E::A(true); }",
+        "enum E { A, B } fn main() { $x = E::A => { E::A => 1 }; }",
+        "fn same<T>(x:T,y:T)->T { x } fn main() { print(same(1,true)); }",
+        "fn missing<T>(x:i32)->T { x } fn main() { missing(1); }",
+        "fn grow<T>(x:T)->i32 { grow([x]) } fn main() { grow(1); }",
+    ] {
+        fs::write(&entry, bad).unwrap();
+        let result = Command::new(&stage4)
+            .arg("emit-llvm")
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{bad}: {result:?}");
+        assert!(result.stdout.is_empty());
+    }
+    fs::write(&entry, "enum List { End, Next(List) } fn main() { $list = List::End; $other = List::Next(list); print(42); &list = other; }").unwrap();
+    fs::write(
+        &ll,
+        success(Command::new(&stage4).arg("emit-llvm").arg(&entry)),
+    )
+    .unwrap();
+    let native = scratch.0.join("recursive-enum-cycle");
+    success(
+        Command::new("clang")
+            .args(["-O2", "-pthread"])
+            .arg(&ll)
+            .arg("-o")
+            .arg(&native),
+    );
+    let run = Command::new(&native).output().unwrap();
+    assert_eq!(run.status.code(), Some(70));
+    assert_eq!(run.stdout, b"42\n");
+
     for (value, diagnostic) in [
         ("2147483647 + 1", "integer overflow"),
         ("6 / 0", "division by zero"),

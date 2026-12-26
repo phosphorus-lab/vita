@@ -1,0 +1,236 @@
+// Flatten concrete impls and class defaults into ordinary checked function
+// bodies, with a separate receiver binding and explicit dispatch metadata.
+fn p_child(n: str) -> str { return n == "" ? { "" }! { c_pack(n) }; }
+fn p_children(n: str) -> str {
+    $kind = c_kind(n);
+    ? kind == "fn" || kind == "method_fn" || kind == "generic_fn" { return c_cat(c_a(n), p_child(c_b(n))); }
+    ? kind == "struct" || kind == "enum" || kind == "class" || kind == "impl" || kind == "block" || kind == "call" || kind == "array" || kind == "record" || kind == "variant_decl" || kind == "pat_variant" || kind == "enum_value" { return c_a(n); }
+    ? kind == "method" || kind == "match" || kind == "match_stmt" { return c_cat(p_child(c_a(n)), c_b(n)); }
+    $children = c_cat(p_child(c_a(n)), p_child(c_b(n)));
+    ? kind == "if" || kind == "conditional" || kind == "for" || kind == "for_inclusive" || kind == "slice" || kind == "slice_inclusive" { children = c_cat(children, p_child(c_c(n))); }
+    return children;
+}
+fn p_max_pos(n: str) -> usize {
+    $maximum = c_pos(n);
+    $children = p_children(n);
+    $at: usize = 0;
+    * at < children.byte_len() {
+        $pos = p_max_pos(c_at(children, at));
+        ? pos > maximum { maximum = pos; }
+        at = c_next(children, at);
+    }
+    return maximum;
+}
+fn p_has_self(n: str) -> bool {
+    ? n == "" { return false; }
+    ? c_kind(n) == "name" && c_text(n) == "#self" { return true; }
+    $children = p_children(n);
+    $at: usize = 0;
+    * at < children.byte_len() {
+        ? p_has_self(c_at(children, at)) { return true; }
+        at = c_next(children, at);
+    }
+    return false;
+}
+fn p_method_symbol(owner: str, contract_name: str, name: str) -> str {
+    return str::format("method.{}.contract.{}.{}", owner, contract_name, name);
+}
+fn p_method_metadata(name: str, owner: str, contract_name: str, visibility: str, receiver: str, module: str) -> str {
+    return c_cat(c_cat3(c_pack(name), c_pack(owner), c_pack(contract_name)), c_cat3(c_pack(visibility), c_pack(receiver), c_pack(module)));
+}
+fn p_member_params(method: str, signature: str) -> str {
+    $params = c_a(method);
+    ? signature == "" { return params; }
+    $expected = c_a(signature);
+    ? k_arity(params) != k_arity(expected) { k_error(method, "class method signature mismatch"); }
+    $at: usize = 0;
+    $pat: usize = 0;
+    $result = "";
+    * at < params.byte_len() {
+        $p = c_at(params, at);
+        $want = c_ty(c_at(expected, pat));
+        ? c_ty(p) != "" && c_ty(p) != want { k_error(p, "class method parameter type mismatch"); }
+        result = c_cat(result, c_pack(c_node("param", c_text(p), c_pos(p), want, "", "", "", "")));
+        at = c_next(params, at);
+        pat = c_next(expected, pat);
+    }
+    return result;
+}
+fn p_flat_method(method: str, signature: str, owner: str, contract_name: str, module: str, exported_class: bool) -> str {
+    $params = p_member_params(method, signature);
+    $ret = c_ty(method);
+    ? signature != "" {
+        $want = c_ty(signature);
+        ? ret != "" && ret != want { k_error(method, "class method return type mismatch"); }
+        ret = want;
+    }
+    $receiver = "no";
+    ? contract_name != "" || p_has_self(c_b(method)) {
+        receiver = "yes";
+        params = c_cat(c_pack(c_node("param", "#self", c_pos(method), owner, "", "", "", "")), params);
+    }
+    $visibility = c_c(method);
+    ? exported_class { visibility = "public"; }
+    $name = c_text(method);
+    return c_node("method_fn", p_method_symbol(owner, contract_name, name), c_pos(method), ret, "", params, c_b(method), p_method_metadata(name, owner, contract_name, visibility, receiver, module));
+}
+fn p_check_names(list: str) {
+    $at: usize = 0;
+    $seen = "";
+    * at < list.byte_len() {
+        $method = c_at(list, at);
+        ? k_find(seen, c_text(method)) != "" { k_error(method, "duplicate method declaration"); }
+        seen = c_cat(seen, c_pack(method));
+        at = c_next(list, at);
+    }
+}
+fn p_method_env(method: str) -> str {
+    $env = c_a(method);
+    env = c_cat(env, c_pack(c_node("context", "#owner", 0, p_meta(method, 1), "", "", "", "")));
+    env = c_cat(env, c_pack(c_node("context", "#class", 0, p_meta(method, 2), "", "", "", "")));
+    return c_cat(env, c_pack(c_node("context", "#module", 0, p_meta(method, 5), "", "", "", "")));
+}
+fn p_value_hint(n: str, env: str, program: str) -> str {
+    $ty = k_hint(n, env, program);
+    ? ty != "" { return ty; }
+    $kind = c_kind(n);
+    ? kind == "int" || kind == "binary" || kind == "unary" { return "i32"; }
+    ? kind == "array" || kind == "repeat" { return c_ty(k_expr(n, "", env, program)); }
+    ? kind == "conditional" { return p_value_hint(c_b(n), env, program); }
+    return "?";
+}
+fn p_return_merge(a: str, b: str) -> str {
+    ? a == "" || a == "?" { return b == "" ? { a }! { b }; }
+    ? b == "" || b == "?" { return a; }
+    ? a == b { return a; }
+    return "?";
+}
+fn p_body_hint(n: str, env: str, program: str) -> str {
+    ? n == "" { return ""; }
+    $kind = c_kind(n);
+    ? kind == "tail" || kind == "return" {
+        ? c_a(n) == "" { return "()"; }
+        return p_value_hint(c_a(n), env, program);
+    }
+    ? kind == "block" {
+        $scope = env;
+        $items = c_a(n);
+        $at: usize = 0;
+        $result = "";
+        * at < items.byte_len() {
+            $item = c_at(items, at);
+            result = p_return_merge(result, p_body_hint(item, scope, program));
+            ? c_kind(item) == "bind" {
+                $ty = c_ty(item);
+                ? ty == "" { ty = p_value_hint(c_a(item), scope, program); }
+                scope = c_cat(scope, c_pack(c_node("bind", c_text(item), c_pos(item), ty, "", "", "", "")));
+            }
+            at = c_next(items, at);
+        }
+        return result;
+    }
+    ? kind == "if" { return p_return_merge(p_body_hint(c_b(n), env, program), p_body_hint(c_c(n), env, program)); }
+    ? kind == "while" || kind == "for_array" { return p_body_hint(c_b(n), env, program); }
+    ? kind == "for" || kind == "for_inclusive" { return p_body_hint(c_c(n), env, program); }
+    return "";
+}
+fn p_infer_methods(program: str) -> str {
+    $current = program;
+    * true {
+        $result = "";
+        $at: usize = 0;
+        $changed = false;
+        $pending = false;
+        * at < current.byte_len() {
+            $decl = c_at(current, at);
+            ? c_kind(decl) == "method_fn" && c_ty(decl) == "" {
+                $hint = p_body_hint(c_b(decl), p_method_env(decl), current);
+                ? hint == "" { hint = "()"; }
+                ? hint == "?" { pending = true; }
+                ! {
+                    decl = c_node(c_kind(decl), c_text(decl), c_pos(decl), hint, "", c_a(decl), c_b(decl), c_c(decl));
+                    changed = true;
+                }
+            }
+            result = c_cat(result, c_pack(decl));
+            at = c_next(current, at);
+        }
+        ? !pending { return result; }
+        ? !changed { c_fail("cannot infer method return type; specify it explicitly"); }
+        current = result;
+    }
+    return current;
+}
+fn core_prepare(program: str) -> str {
+    $at: usize = 0;
+    $has_impl = false;
+    * at < program.byte_len() {
+        ? c_kind(c_at(program, at)) == "impl" { has_impl = true; }
+        at = c_next(program, at);
+    }
+    ? !has_impl { return program; }
+    $stride: usize = 1;
+    at = 0;
+    * at < program.byte_len() {
+        $max = p_max_pos(c_at(program, at)) + 1;
+        ? max > stride { stride = max; }
+        at = c_next(program, at);
+    }
+    $offset = stride;
+    $result = "";
+    $impls = "";
+    at = 0;
+    * at < program.byte_len() {
+        $decl = c_at(program, at);
+        ? c_kind(decl) != "impl" {
+            result = c_cat(result, c_pack(decl));
+            at = c_next(program, at);
+            continue;
+        }
+        $owner = c_text(decl);
+        $contract_name = c_ty(decl);
+        $target = m_find_decl(program, owner, "struct");
+        ? target == "" || c_kind(target) != "struct" { k_error(decl, "impl requires a declared struct"); }
+        $methods = c_a(decl);
+        p_check_names(methods);
+        ? contract_name == "" {
+            $i: usize = 0;
+            * i < methods.byte_len() {
+                $method = p_flat_method(c_at(methods, i), "", owner, "", c_c(decl), false);
+                result = c_cat(result, c_pack(method));
+                i = c_next(methods, i);
+            }
+        } ! {
+            $contract = m_find_decl(program, contract_name, "class");
+            ? contract == "" || c_kind(contract) != "class" { k_error(decl, "unknown class"); }
+            $key = c_cat3(owner, ":", contract_name);
+            ? k_find(impls, key) != "" { k_error(decl, "duplicate class impl"); }
+            impls = c_cat(impls, c_pack(c_node("impl", key, c_pos(decl), "", "", "", "", "")));
+            $signatures = c_a(contract);
+            p_check_names(signatures);
+            $i: usize = 0;
+            * i < methods.byte_len() {
+                $override = c_at(methods, i);
+                ? k_find(signatures, c_text(override)) == "" { k_error(override, "method is absent from class"); }
+                i = c_next(methods, i);
+            }
+            i = 0;
+            * i < signatures.byte_len() {
+                $signature = c_at(signatures, i);
+                $selected = k_find(methods, c_text(signature));
+                $module = c_c(decl);
+                ? selected == "" {
+                    ? c_b(signature) == "" { k_error(decl, c_cat("missing class method ", c_text(signature))); }
+                    selected = c_node("fn", c_text(signature), c_pos(signature) + offset, c_ty(signature), "", m_list(c_a(signature), "", "", offset), m_node(c_b(signature), "", "", offset), c_c(signature));
+                    offset += stride;
+                    module = p_module(contract_name);
+                }
+                $method = p_flat_method(selected, signature, owner, contract_name, module, c_c(contract) == "public");
+                result = c_cat(result, c_pack(method));
+                i = c_next(signatures, i);
+            }
+        }
+        at = c_next(program, at);
+    }
+    return p_infer_methods(result);
+}

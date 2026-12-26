@@ -70,33 +70,56 @@ fn m_imports(source: str, path: str) -> str {
     }
     return imports;
 }
-fn m_member(name: str, prefix: str, aliases: str, kind: str) -> str {
+fn m_split(name: str) -> usize {
     $at: usize = 0;
     * at + 1 < name.byte_len() {
-        ? name.byte_at(at) == 58 && name.byte_at(at + 1) == 58 {
-            $alias = name.slice(0, at);
-            $record = m_find(aliases, alias);
-            ? record == "" { c_fail(c_cat("unknown module ", alias)); }
-            $member = c_cat(c_field(record, 1), name.slice(at + 2, name.byte_len()));
-            $declaration = k_find(c_field(record, 2), member);
-            ? declaration == "" || c_kind(declaration) != kind || c_c(declaration) != "public" {
-                $label = kind == "fn" ? { "function" }! { "struct" };
-                c_fail(str::format("module {} has no public {} {}", alias, label, name.slice(at + 2, name.byte_len())));
-            }
-            return member;
-        }
+        ? name.byte_at(at) == 58 && name.byte_at(at + 1) == 58 { return at; }
         at += 1;
     }
-    return c_cat(prefix, name);
+    return name.byte_len();
+}
+fn m_find_decl(program: str, name: str, kind: str) -> str {
+    $at: usize = 0;
+    * at < program.byte_len() {
+        $decl = c_at(program, at);
+        $actual = c_kind(decl);
+        ? c_text(decl) == name && (kind == actual || (kind == "fn" && actual == "generic_fn") || (kind == "type" && (actual == "struct" || actual == "enum"))) { return decl; }
+        at = c_next(program, at);
+    }
+    return "";
+}
+fn m_export(name: str, aliases: str, kind: str) -> str {
+    $at = m_split(name);
+    $alias = name.slice(0, at);
+    $record = m_find(aliases, alias);
+    ? record == "" { c_fail(c_cat("unknown module ", alias)); }
+    $member = c_cat(c_field(record, 1), name.slice(at + 2, name.byte_len()));
+    $declaration = m_find_decl(c_field(record, 2), member, kind);
+    ? declaration == "" || c_c(declaration) != "public" { c_fail(c_cat("module has no public declaration ", name)); }
+    return member;
+}
+fn m_member(name: str, prefix: str, aliases: str, kind: str) -> str {
+    ? m_split(name) == name.byte_len() { return c_cat(prefix, name); }
+    return m_export(name, aliases, kind);
 }
 fn m_call(name: str, prefix: str, aliases: str) -> str {
     ? k_builtin_result(name) != "" { return name; }
-    return m_member(name, prefix, aliases, "fn");
+    $at = m_split(name);
+    ? at == name.byte_len() { return c_cat(prefix, name); }
+    $first = name.slice(0, at);
+    ? m_find(aliases, first) == "" { return c_cat(prefix, name); }
+    $rest = name.slice(at + 2, name.byte_len());
+    $second = m_split(rest);
+    ? second == rest.byte_len() { return m_export(name, aliases, "fn"); }
+    $owner = name.slice(0, at + 2 + second);
+    return c_cat(m_export(owner, aliases, "type"), rest.slice(second, rest.byte_len()));
 }
 fn m_type(ty: str, prefix: str, aliases: str) -> str {
     $base = t_base(ty);
     ? base == "" || base == "()" || t_primitive(base) { return ty; }
-    return c_cat(m_member(base, prefix, aliases, "struct"), ty.slice(base.byte_len(), ty.byte_len()));
+    $typevar = m_find(aliases, base);
+    ? typevar != "" && c_field(typevar, 1) == "#typevar" { return ty; }
+    return c_cat(m_member(base, prefix, aliases, "type"), ty.slice(base.byte_len(), ty.byte_len()));
 }
 fn m_list(list: str, prefix: str, aliases: str, offset: usize) -> str {
     $at: usize = 0;
@@ -107,33 +130,75 @@ fn m_list(list: str, prefix: str, aliases: str, offset: usize) -> str {
     }
     return out;
 }
+fn m_methods(list: str, prefix: str, aliases: str, offset: usize) -> str {
+    $at: usize = 0;
+    $out: str = "";
+    * at < list.byte_len() {
+        $f = c_at(list, at);
+        $params = m_list(c_a(f), prefix, aliases, offset);
+        $body = m_node(c_b(f), prefix, aliases, offset);
+        $method = c_node("fn", c_text(f), c_pos(f) + offset, m_type(c_ty(f), prefix, aliases), "", params, body, c_c(f));
+        out = c_cat(out, c_pack(method));
+        at = c_next(list, at);
+    }
+    return out;
+}
 fn m_node(n: str, prefix: str, aliases: str, offset: usize) -> str {
     ? n == "" { return ""; }
     $kind = c_kind(n);
     $name = c_text(n);
+    $ty = c_ty(n);
     $a = c_a(n);
     $b = c_b(n);
     $c = c_c(n);
-    ? kind == "fn" || kind == "struct" {
+    ? kind == "generic_fn" {
+        $scope = aliases;
+        $at: usize = 0;
+        $parameters = c_slot(n);
+        * at < parameters.byte_len() {
+            $parameter = c_at(parameters, at);
+            ? m_find(scope, parameter) != "" { c_fail(c_cat("ambiguous generic type parameter ", parameter)); }
+            scope = c_cat(scope, c_pack(m_record(parameter, "#typevar", "")));
+            at = c_next(parameters, at);
+        }
+        return c_node(kind, c_cat(prefix, name), c_pos(n) + offset, m_type(ty, prefix, scope), parameters, m_list(a, prefix, scope, offset), m_node(b, prefix, scope, offset), c);
+    }
+    ? kind == "fn" || kind == "struct" || kind == "class" || kind == "enum" {
         ? m_find(aliases, name) != "" { c_fail(c_cat("import conflicts with declaration ", name)); }
         ? k_builtin_result(name) != "" || t_primitive(name) { c_fail(c_cat("duplicate declaration ", name)); }
         name = c_cat(prefix, name);
-        a = m_list(a, prefix, aliases, offset);
+        ? kind == "class" { a = m_methods(a, prefix, aliases, offset); }
+        ! { a = m_list(a, prefix, aliases, offset); }
         b = m_node(b, prefix, aliases, offset);
     }
-    !? kind == "call" || kind == "block" || kind == "array" || kind == "record" {
-        ? kind == "call" { name = m_call(name, prefix, aliases); }
+    !? kind == "impl" {
+        name = m_type(name, prefix, aliases);
+        ? ty != "" { ty = m_member(ty, prefix, aliases, "class"); }
+        a = m_methods(a, prefix, aliases, offset);
+        c = prefix;
+        return c_node(kind, name, c_pos(n) + offset, ty, "", a, "", c);
+    }
+    !? kind == "call" || kind == "block" || kind == "array" || kind == "record" || kind == "variant_decl" || kind == "pat_variant" {
+        ? kind == "call" || (kind == "pat_variant" && m_split(name) != name.byte_len()) { name = m_call(name, prefix, aliases); }
         ? kind == "record" && name != "" { name = m_type(name, prefix, aliases); }
         a = m_list(a, prefix, aliases, offset);
     }
-    !? kind != "name" && kind != "str" && kind != "int" && kind != "bool" && kind != "param" && kind != "break" && kind != "continue" {
+    !? kind == "method" || kind == "match" {
+        a = m_node(a, prefix, aliases, offset);
+        b = m_list(b, prefix, aliases, offset);
+        ? kind == "method" && c != "" { c = m_member(c, prefix, aliases, "class"); }
+    }
+    !? kind == "name" {
+        ? m_split(name) != name.byte_len() { name = m_call(name, prefix, aliases); }
+    }
+    !? kind != "str" && kind != "int" && kind != "bool" && kind != "param" && kind != "break" && kind != "continue" {
         a = m_node(a, prefix, aliases, offset);
         b = m_node(b, prefix, aliases, offset);
         ? kind == "if" || kind == "conditional" || kind == "for" || kind == "for_inclusive" || kind == "slice" || kind == "slice_inclusive" {
             c = m_node(c, prefix, aliases, offset);
         }
     }
-    return c_node(kind, name, c_pos(n) + offset, m_type(c_ty(n), prefix, aliases), c_slot(n), a, b, c);
+    return c_node(kind, name, c_pos(n) + offset, m_type(ty, prefix, aliases), c_slot(n), a, b, c);
 }
 // The result carries both the module table and the next unused source offset.
 fn m_read(path: str, graph: str, active: str, offset: usize, depth: usize) -> str {

@@ -16,7 +16,7 @@ fn p_identifier(tok:str) -> bool {
 fn p_name(s:str,pos:usize) -> str {
     $tok = c_token(s,pos);
     ? !p_identifier(tok) { p_error(pos,"expected identifier"); }
-    ? tok == "fn" || tok == "return" || tok == "true" || tok == "false" || tok == "break" || tok == "continue" || tok == "struct" || tok == "impl" || tok == "enum" || tok == "match" { p_error(pos,"reserved identifier"); }
+    ? tok == "fn" || tok == "return" || tok == "true" || tok == "false" || tok == "break" || tok == "continue" || tok == "struct" || tok == "class" || tok == "impl" || tok == "enum" || tok == "match" { p_error(pos,"reserved identifier"); }
     return tok;
 }
 
@@ -139,9 +139,16 @@ fn p_primary(s:str,pos:usize,records:bool) -> str {
         at = c_expect(s,c_pair_pos(pair),")");
     }
     !? tok == "." {
-        $pair = p_record(s,c_after(s,at),"",start);
-        at = c_pair_pos(pair);
-        node = c_pair_value(pair);
+        $next = c_after(s,at);
+        ? c_token(s,next) == "{" {
+            $pair = p_record(s,next,"",start);
+            at = c_pair_pos(pair);
+            node = c_pair_value(pair);
+        }
+        ! {
+            node = c_node("name","#self",start,"","","","","");
+            ? !p_identifier(c_token(s,next)) { at = next; }
+        }
     }
     !? tok == "[" {
         at = c_after(s,at);
@@ -219,18 +226,40 @@ fn p_primary(s:str,pos:usize,records:bool) -> str {
         !? c_token(s,at) == "." {
             $dot = c_token_start(s,at);
             at = c_after(s,at);
+            ? c_kind(node) == "name" && c_text(node) == "#self" && c_pos(node) == dot { dot = c_token_start(s,at); }
             $method = p_name(s,at);
             at = c_after(s,at);
             ? c_token(s,at) == "(" {
-                ? method == "len" {
+                $qualifier = "";
+                ? c_kind(node) == "name" {
+                    $receiver = c_text(node);
+                    $split:usize = 0;
+                    $i:usize = 0;
+                    * i + 1 < receiver.byte_len() {
+                        ? receiver.byte_at(i) == 58 && receiver.byte_at(i + 1) == 58 {
+                            split = i;
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    ? split != 0 {
+                        qualifier = receiver.slice(0,split);
+                        node = c_node("name",receiver.slice(split + 2,receiver.byte_len()),c_pos(node),"","","","","");
+                    }
+                }
+                ? qualifier == "" && method == "len" {
                     at = c_expect(s,c_after(s,at),")");
                     node = c_node("len","",dot,"","",node,"","");
                 }
-                ! {
-                    ? method != "byte_len" && method != "byte_at" && method != "slice" { p_error(at,"unsupported method"); }
+                !? qualifier == "" && (method == "byte_len" || method == "byte_at" || method == "slice") {
                     $pair = p_args(s,at,c_pack(node));
                     at = c_pair_pos(pair);
                     node = c_node("call",c_cat("str::",method),dot,"","",c_pair_value(pair),"","");
+                }
+                ! {
+                    $pair = p_args(s,at,"");
+                    at = c_pair_pos(pair);
+                    node = c_node("method",method,dot,"","",node,c_pair_value(pair),qualifier);
                 }
             }
             ! { node = c_node("field",method,dot,"","",node,"",""); }
@@ -238,6 +267,56 @@ fn p_primary(s:str,pos:usize,records:bool) -> str {
         ! { break; }
     }
     return c_pair(at,node);
+}
+
+fn p_pattern(s:str,pos:usize) -> str {
+    $start = c_token_start(s,pos);
+    $tok = c_token(s,start);
+    $at = c_after(s,start);
+    ? tok == "_" { return c_pair(at,c_node("pat_wild","",start,"","","","","")); }
+    ? tok == "true" || tok == "false" || tok == "-" || (tok.byte_len() != 0 && (tok.byte_at(0) == 34 || (tok.byte_at(0) >= 48 && tok.byte_at(0) <= 57))) {
+        $pair = p_primary(s,start,false);
+        return c_pair(c_pair_pos(pair),c_node("pat_literal","",start,"","",c_pair_value(pair),"",""));
+    }
+    $name = p_name(s,start);
+    * c_token(s,at) == "::" {
+        at = c_after(s,at);
+        name = c_cat3(name,"::",p_name(s,at));
+        at = c_after(s,at);
+    }
+    $binds = "";
+    ? c_token(s,at) == "(" {
+        at = c_after(s,at);
+        * c_token(s,at) != ")" {
+            $bp = c_token_start(s,at);
+            $bind = p_name(s,at);
+            binds = c_cat(binds,c_pack(c_node("pat_bind",bind,bp,"","","","","")));
+            at = c_after(s,at);
+            ? c_token(s,at) != "," { break; }
+            at = c_after(s,at);
+        }
+        at = c_expect(s,at,")");
+    }
+    return c_pair(at,c_node("pat_variant",name,start,"","",binds,"",""));
+}
+
+fn p_match(s:str,pos:usize,subject:str) -> str {
+    $start = c_token_start(s,pos);
+    $at = c_expect(s,c_after(s,pos),"{");
+    $arms = "";
+    * c_token(s,at) != "}" {
+        $armpos = c_token_start(s,at);
+        $pattern = p_pattern(s,at);
+        at = c_expect(s,c_pair_pos(pattern),"=>");
+        $body = "";
+        ? c_token(s,at) == "{" { body = p_block(s,at); }
+        ! { body = p_expr(s,at,1); }
+        arms = c_cat(arms,c_pack(c_node("arm","",armpos,"","",c_pair_value(pattern),c_pair_value(body),"")));
+        at = c_pair_pos(body);
+        ? c_token(s,at) != "," { break; }
+        at = c_after(s,at);
+    }
+    return c_pair(c_expect(s,at,"}"),c_node("match","",start,"","",subject,arms,""));
 }
 
 fn p_expr(s:str,pos:usize,min:usize) -> str {
@@ -267,6 +346,9 @@ fn p_expr_mode(s:str,pos:usize,min:usize,records:bool) -> str {
         $no = p_expr(s,at,1);
         at = c_expect(s,c_pair_pos(no),"}");
         left = c_node("conditional","",where,"","",left,c_pair_value(yes),c_pair_value(no));
+    }
+    ? min == 1 && c_token(s,at) == "=>" {
+        return p_match(s,at,left);
     }
     return c_pair(at,left);
 }
@@ -358,6 +440,9 @@ fn p_stmt(s:str,pos:usize) -> str {
     ? op == "}" {
         return c_pair(at,c_node("tail","",start,"","",c_pair_value(lhs),"",""));
     }
+    ? c_kind(c_pair_value(lhs)) == "match" && op != ";" {
+        return c_pair(at,c_node("eval","",start,"","",c_pair_value(lhs),"",""));
+    }
     return c_pair(c_expect(s,at,";"),c_node("eval","",start,"","",c_pair_value(lhs),"",""));
 }
 
@@ -409,7 +494,9 @@ fn p_function(s:str,pos:usize) -> str {
         at = c_after(s,at);
         $start = c_token_start(s,at);
         $name = p_name(s,at);
-        at = c_expect(s,c_after(s,at),"{");
+        at = c_after(s,at);
+        ? c_token(s,at) == "<" { p_error(at,"generic nominal declarations are unsupported"); }
+        at = c_expect(s,at,"{");
         $fields = "";
         * c_token(s,at) != "}" {
             $fp = c_token_start(s,at);
@@ -422,30 +509,134 @@ fn p_function(s:str,pos:usize) -> str {
         }
         return c_pair(c_expect(s,at,"}"),c_node("struct",name,start,"","",fields,"",visibility));
     }
+    ? c_token(s,at) == "impl" {
+        $start = c_token_start(s,at);
+        $target = p_type(s,c_after(s,at));
+        at = c_pair_pos(target);
+        ? c_token(s,at) == "<" { p_error(at,"generic impls are unsupported"); }
+        $class_name = "";
+        ? c_token(s,at) == ":" {
+            $pair = p_type(s,c_after(s,at));
+            class_name = c_pair_value(pair);
+            at = c_pair_pos(pair);
+        }
+        at = c_expect(s,at,"{");
+        $members = "";
+        * c_token(s,at) != "}" {
+            $pair = p_fn(s,at,"",false);
+            members = c_cat(members,c_pack(c_pair_value(pair)));
+            at = c_pair_pos(pair);
+        }
+        return c_pair(c_expect(s,at,"}"),c_node("impl",c_pair_value(target),start,class_name,"",members,"",""));
+    }
+    ? c_token(s,at) == "class" {
+        at = c_after(s,at);
+        $start = c_token_start(s,at);
+        $name = p_name(s,at);
+        at = c_after(s,at);
+        ? c_token(s,at) == "<" { p_error(at,"generic nominal declarations are unsupported"); }
+        at = c_expect(s,at,"{");
+        $members = "";
+        * c_token(s,at) != "}" {
+            $pair = p_fn(s,at,"()",true);
+            members = c_cat(members,c_pack(c_pair_value(pair)));
+            at = c_pair_pos(pair);
+        }
+        return c_pair(c_expect(s,at,"}"),c_node("class",name,start,"","",members,"",visibility));
+    }
+    ? c_token(s,at) == "enum" {
+        at = c_after(s,at);
+        $start = c_token_start(s,at);
+        $name = p_name(s,at);
+        at = c_after(s,at);
+        ? c_token(s,at) == "<" { p_error(at,"generic nominal declarations are unsupported"); }
+        at = c_expect(s,at,"{");
+        $variants = "";
+        * c_token(s,at) != "}" {
+            $vp = c_token_start(s,at);
+            $variant = p_name(s,at);
+            at = c_after(s,at);
+            $payloads = "";
+            ? c_token(s,at) == "(" {
+                at = c_after(s,at);
+                * c_token(s,at) != ")" {
+                    $tp = c_token_start(s,at);
+                    $ty = p_type(s,at);
+                    payloads = c_cat(payloads,c_pack(c_node("payload","",tp,c_pair_value(ty),"","","","")));
+                    at = c_pair_pos(ty);
+                    ? c_token(s,at) != "," { break; }
+                    at = c_after(s,at);
+                }
+                at = c_expect(s,at,")");
+            }
+            variants = c_cat(variants,c_pack(c_node("variant_decl",variant,vp,"","",payloads,"","")));
+            ? c_token(s,at) != "," { break; }
+            at = c_after(s,at);
+        }
+        return c_pair(c_expect(s,at,"}"),c_node("enum",name,start,"","",variants,"",visibility));
+    }
+    return p_fn(s,pos,"()",false);
+}
+
+fn p_fn(s:str,pos:usize,default_ty:str,signature:bool) -> str {
+    $at = c_token_start(s,pos);
+    $visibility:str = "";
+    ? c_token(s,at) == "@" { at = c_after(s,at); visibility = "public"; }
     at = c_expect(s,at,"fn");
     $start = c_token_start(s,at);
     $name = p_name(s,at);
-    at = c_expect(s,c_after(s,at),"(");
+    at = c_after(s,at);
+    $kind = "fn";
+    $generics = "";
+    ? c_token(s,at) == "<" {
+        ? signature || default_ty == "" { p_error(at,"generic methods are unsupported"); }
+        kind = "generic_fn";
+        at = c_after(s,at);
+        * true {
+            $param = p_name(s,at);
+            $i:usize = 0;
+            * i < generics.byte_len() {
+                ? c_at(generics,i) == param { p_error(at,"duplicate generic parameter"); }
+                i = c_next(generics,i);
+            }
+            generics = c_cat(generics,c_pack(param));
+            at = c_after(s,at);
+            ? c_token(s,at) == ":" { p_error(at,"generic bounds are unsupported"); }
+            ? c_token(s,at) != "," { break; }
+            at = c_after(s,at);
+            ? c_token(s,at) == ">" { break; }
+        }
+        at = c_expect(s,at,">");
+    }
+    at = c_expect(s,at,"(");
     $params:str = "";
     * c_token(s,at) != ")" {
         $pp = c_token_start(s,at);
         $pn = p_name(s,at);
-        at = c_expect(s,c_after(s,at),":");
-        $pt = p_type(s,at);
-        at = c_pair_pos(pt);
-        params = c_cat(params,c_pack(c_node("param",pn,pp,c_pair_value(pt),"","","","")));
+        at = c_after(s,at);
+        $param_ty = "";
+        ? c_token(s,at) == ":" {
+            $pt = p_type(s,c_after(s,at));
+            at = c_pair_pos(pt);
+            param_ty = c_pair_value(pt);
+        } !? default_ty != "" { p_error(at,"expected parameter type"); }
+        params = c_cat(params,c_pack(c_node("param",pn,pp,param_ty,"","","","")));
         ? c_token(s,at) != "," { break; }
         at = c_after(s,at);
     }
     at = c_expect(s,at,")");
-    $ty = "()";
+    $ty = default_ty;
+    ? kind == "generic_fn" { ty = ""; }
     ? c_token(s,at) == "->" {
         $ret = p_type(s,c_after(s,at));
         ty = c_pair_value(ret);
         at = c_pair_pos(ret);
     }
+    ? signature && c_token(s,at) == ";" {
+        return c_pair(c_after(s,at),c_node("fn",name,start,ty,"",params,"",visibility));
+    }
     $body = p_block(s,at);
-    return c_pair(c_pair_pos(body),c_node("fn",name,start,ty,"",params,c_pair_value(body),visibility));
+    return c_pair(c_pair_pos(body),c_node(kind,name,start,ty,generics,params,c_pair_value(body),visibility));
 }
 
 fn core_parse(source:str) -> str {

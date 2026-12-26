@@ -47,17 +47,217 @@ fn k_validate_type(n:str,ty:str,program:str,trail:str) {
     $base = t_base(ty);
     ? k_int(base) || base == "str" || base == "bool" { return; }
     ? base == "()" && !t_array(ty) { return; }
-    $decl = k_record(n,base,program);
-    ? t_array(ty) { return; }
-    ? k_find(trail,base) != "" { k_error(n,"recursive struct declaration"); }
-    $fields = c_a(decl);
+    $decl = k_find(program,base);
+    ? decl == "" || (c_kind(decl) != "struct" && c_kind(decl) != "enum") { k_error(n,str::format("unknown type {}",base)); }
+}
+
+// A nominal type is inhabitable if all mandatory fields of a record, or all
+// payloads of at least one enum variant, can be constructed finitely.
+fn k_finite_type(ty:str,known:str) -> bool {
+    $axis:usize = 0;
+    * axis < t_rank(ty) {
+        $dim = t_dim(ty,axis);
+        ? dim == "" || dim == "0" { return true; }
+        axis += 1;
+    }
+    $base = t_base(ty);
+    return t_primitive(base) || k_find(known,base) != "";
+}
+fn k_finite_fields(fields:str,known:str) -> bool {
+    $at:usize = 0;
+    * at < fields.byte_len() {
+        ? !k_finite_type(c_ty(c_at(fields,at)),known) { return false; }
+        at = c_next(fields,at);
+    }
+    return true;
+}
+fn k_finite_nominal(n:str,known:str) -> bool {
+    ? c_kind(n) == "struct" { return k_finite_fields(c_a(n),known); }
+    $variants = c_a(n);
+    $at:usize = 0;
+    * at < variants.byte_len() {
+        ? k_finite_fields(c_a(c_at(variants,at)),known) { return true; }
+        at = c_next(variants,at);
+    }
+    return false;
+}
+fn k_validate_fields(fields:str,program:str) {
     $at:usize = 0;
     * at < fields.byte_len() {
         $field = c_at(fields,at);
-        ? c_ty(field) == "()" { k_error(field,"unit field"); }
-        k_validate_type(field,c_ty(field),program,c_cat(trail,c_pack(decl)));
+        ? c_ty(field) == "()" { k_error(field,"unit field or payload"); }
+        k_validate_type(field,c_ty(field),program,"");
         at = c_next(fields,at);
     }
+}
+fn k_validate_nominals(program:str) {
+    $at:usize = 0;
+    $nominals = "";
+    * at < program.byte_len() {
+        $decl = c_at(program,at);
+        ? c_kind(decl) == "struct" || c_kind(decl) == "enum" {
+            nominals = c_cat(nominals,c_pack(decl));
+            ? c_kind(decl) == "struct" { k_validate_fields(c_a(decl),program); }
+            ! {
+                $variants = c_a(decl);
+                $i:usize = 0;
+                * i < variants.byte_len() { k_validate_fields(c_a(c_at(variants,i)),program); i = c_next(variants,i); }
+            }
+        }
+        at = c_next(program,at);
+    }
+    $known = "";
+    * true {
+        $changed = false;
+        at = 0;
+        * at < nominals.byte_len() {
+            $decl = c_at(nominals,at);
+            ? k_find(known,c_text(decl)) == "" && k_finite_nominal(decl,known) {
+                known = c_cat(known,c_pack(decl)); changed = true;
+            }
+            at = c_next(nominals,at);
+        }
+        ? !changed { break; }
+    }
+    at = 0;
+    * at < nominals.byte_len() {
+        $decl = c_at(nominals,at);
+        ? k_find(known,c_text(decl)) == "" { k_error(decl,"recursive type has no finite value"); }
+        at = c_next(nominals,at);
+    }
+}
+
+fn k_context(env:str,name:str) -> str {
+    $v = k_find(env,name);
+    ? v == "" { return ""; }
+    return c_ty(v);
+}
+
+fn k_meta(n:str,index:usize) -> str { return c_field(c_c(n),index); }
+
+fn k_qualified_owner(name:str) -> str {
+    $at:usize = 0;
+    $last:usize = 0;
+    * at + 1 < name.byte_len() {
+        ? name.byte_at(at) == 58 && name.byte_at(at+1) == 58 { last = at; }
+        at += 1;
+    }
+    return name.slice(0,last);
+}
+
+fn k_member(name:str) -> str {
+    $owner = k_qualified_owner(name);
+    ? owner == "" { return name; }
+    return name.slice(owner.byte_len()+2,name.byte_len());
+}
+
+fn k_enum_decl(program:str,ty:str) -> str {
+    $n = k_find(program,ty);
+    ? n != "" && c_kind(n) == "enum" { return n; }
+    return "";
+}
+
+fn k_method_find(n:str,owner:str,name:str,class_name:str,env:str,program:str) -> str {
+    $inherent = "";
+    $same = "";
+    $candidate = "";
+    $ambiguous = false;
+    $at:usize = 0;
+    * at < program.byte_len() {
+        $d = c_at(program,at);
+        ? c_kind(d) == "method_fn" && k_meta(d,0) == name && k_meta(d,1) == owner {
+            $cls = k_meta(d,2);
+            ? class_name != "" {
+                ? cls == class_name { return d; }
+            }
+            !? cls == "" { inherent = d; }
+            ! {
+                ? cls == k_context(env,"#class") { same = d; }
+                ? candidate != "" { ambiguous = true; }
+                candidate = d;
+            }
+        }
+        at = c_next(program,at);
+    }
+    ? class_name != "" { return ""; }
+    ? c_kind(n) == "method" && c_kind(c_a(n)) == "name" && c_text(c_a(n)) == "#self" && same != "" { return same; }
+    ? inherent != "" { return inherent; }
+    ? ambiguous { k_error(n,"ambiguous method; qualify the class"); }
+    return candidate;
+}
+
+fn k_method_visibility(n:str,d:str,env:str) {
+    ? k_meta(d,3) != "public" && k_meta(d,5) != k_context(env,"#module") { k_error(n,"private method"); }
+}
+
+fn k_is_place(n:str) -> bool {
+    ? c_kind(n) == "name" { return true; }
+    ? c_kind(n) == "index" || c_kind(n) == "field" { return k_is_place(c_a(n)); }
+    return false;
+}
+
+fn k_enum_value(n:str,want:str,env:str,program:str) -> str {
+    $name = c_text(n);
+    $owner = k_qualified_owner(name);
+    ? owner == "" {
+        ? name != "Ok" && name != "Err" { return ""; }
+        ? want != "Result" { return ""; }
+        owner = want;
+    }
+    $decl = k_enum_decl(program,owner);
+    ? decl == "" { return ""; }
+    $variant = k_find(c_a(decl),k_member(name));
+    ? variant == "" { return ""; }
+    $args = "";
+    ? c_kind(n) == "call" { args = c_a(n); }
+    $payload = c_a(variant);
+    ? k_arity(args) != k_arity(payload) { k_error(n,"wrong variant payload count"); }
+    $at:usize = 0;
+    $pt:usize = 0;
+    $checked = "";
+    $types = "";
+    * at < args.byte_len() {
+        $expected = c_ty(c_at(payload,pt));
+        $arg = k_expr(c_at(args,at),expected,env,program);
+        types = c_cat(types,c_pack(expected));
+        checked = c_cat(checked,c_pack(arg));
+        at = c_next(args,at);
+        pt = c_next(payload,pt);
+    }
+    return c_node("enum_value",k_member(name),c_pos(n),k_type(n,want,owner),k_field_index(c_a(decl),k_member(name)),checked,types,"");
+}
+
+fn k_method(n:str,want:str,env:str,program:str) -> str {
+    $raw = c_a(n);
+    $grant = "no";
+    ? c_kind(raw) == "share" { grant = "yes"; raw = c_a(raw); }
+    $receiver = k_expr(raw,"",env,program);
+    $place = "no";
+    ? k_is_place(receiver) { place = "yes"; }
+    ? grant == "yes" {
+        ? place != "yes" { k_error(n,"shared receiver requires a variable or element/field path"); }
+        $decl = k_find(env,c_text(k_path_root(receiver)));
+        ? c_kind(decl) == "for" || c_kind(decl) == "for_inclusive" { k_error(n,"cannot share range induction variable"); }
+    }
+    $d = k_method_find(n,c_ty(receiver),c_text(n),c_c(n),env,program);
+    ? d == "" { k_error(n,"unknown method"); }
+    k_method_visibility(n,d,env);
+    $has_receiver = k_meta(d,4);
+    $params = c_a(d);
+    $pt:usize = 0;
+    $count = k_arity(c_b(n));
+    ? has_receiver == "yes" { pt = c_next(params,0); count += 1; }
+    $args = c_b(n);
+    ? count != k_arity(params) { k_error(n,"wrong argument count"); }
+    $at:usize = 0;
+    $checked = "";
+    * at < args.byte_len() {
+        $arg = k_argument(c_at(args,at),c_ty(c_at(params,pt)),env,program,true);
+        checked = c_cat(checked,c_pack(arg));
+        at = c_next(args,at);
+        pt = c_next(params,pt);
+    }
+    return c_node("method",c_text(d),c_pos(n),k_type(n,want,c_ty(d)),"",receiver,checked,c_cat3(c_pack(has_receiver),c_pack(grant),c_pack(place)));
 }
 
 fn k_axis(elem:str,dim:str) -> str {
@@ -103,6 +303,9 @@ fn k_hint(n:str,env:str,program:str) -> str {
     ? kind == "name" {
         $v = k_find(env,c_text(n));
         ? v != "" { return c_ty(v); }
+        $owner = k_qualified_owner(c_text(n));
+        $decl = k_enum_decl(program,owner);
+        ? decl != "" && k_find(c_a(decl),k_member(c_text(n))) != "" { return owner; }
     }
     ? kind == "str" || kind == "bool" { return kind; }
     ? kind == "int" {
@@ -123,9 +326,49 @@ fn k_hint(n:str,env:str,program:str) -> str {
         $builtin = k_builtin_result(name);
         ? builtin != "" { return builtin; }
         $f = k_find(program,name);
-        ? f != "" && c_kind(f) == "fn" { return c_ty(f); }
+        ? f != "" && c_kind(f) == "generic_fn" {
+            ? k_context(env,"#generic_infer") == "yes" && c_ty(f) == "" { return ""; }
+            return c_ty(g_specialize(n,f,env,program));
+        }
+        ? f != "" && (c_kind(f) == "fn" || c_kind(f) == "method_fn") { return c_ty(f); }
+        $owner = k_qualified_owner(name);
+        $decl = k_enum_decl(program,owner);
+        ? decl != "" && k_find(c_a(decl),k_member(name)) != "" { return owner; }
+        ? owner != "" {
+            $d = k_method_find(n,owner,k_member(name),"",env,program);
+            ? d != "" { return c_ty(d); }
+        }
     }
-    ? kind == "record" { return c_text(n); }
+    ? kind == "match" {
+        $arms = c_b(n);
+        $at:usize = 0;
+        * at < arms.byte_len() {
+            $arm = c_at(arms,at);
+            $body = c_b(arm);
+            $pat = c_a(arm);
+            $subject_ty = k_hint(c_a(n),env,program);
+            $scope = env;
+            ? subject_ty != "" && c_kind(pat) == "pat_variant" {
+                scope = k_match_arm_env(k_match_pattern(pat,subject_ty,env,program),env);
+            }
+            ? c_kind(body) == "block" && k_arity(c_a(body)) == 1 && c_kind(c_at(c_a(body),0)) == "tail" {
+                body = c_a(c_at(c_a(body),0));
+            }
+            $hint = k_hint(body,scope,program);
+            ? hint != "" { return hint; }
+            at = c_next(arms,at);
+        }
+    }
+    ? kind == "record" {
+        ? c_text(n) == "" { return k_context(env,"#owner"); }
+        return c_text(n);
+    }
+    ? kind == "method" {
+        $raw = c_a(n);
+        ? c_kind(raw) == "share" { raw = c_a(raw); }
+        $d = k_method_find(n,k_hint(raw,env,program),c_text(n),c_c(n),env,program);
+        ? d != "" { return c_ty(d); }
+    }
     ? kind == "len" { return "usize"; }
     ? kind == "index" {
         $base = k_hint(c_a(n),env,program);
@@ -262,17 +505,51 @@ fn k_format_count(n:str) -> usize {
     return slots;
 }
 
+fn k_argument(raw:str,expected:str,env:str,program:str,user:bool) -> str {
+    ? c_kind(raw) == "share" && user {
+        $var = k_expr(c_a(raw),expected,env,program);
+        $decl = k_find(env,c_text(k_path_root(var)));
+        ? c_kind(decl) == "for" || c_kind(decl) == "for_inclusive" { k_error(raw,"cannot share range induction variable"); }
+        return k_checked(raw,c_ty(var),"",var,"","");
+    }
+    return k_expr(raw,expected,env,program);
+}
+
 fn k_call(n:str,want:str,env:str,program:str) -> str {
     $name = c_text(n);
     $ret = k_builtin_result(name);
+    $instance = "";
+    $decl = "";
+    ? ret == "" { decl = k_find(program,name); }
+    ? c_c(n) != "" {
+        ? decl == "" || c_kind(decl) != "generic_fn" { k_error(n,"type arguments require a generic function"); }
+    }
+    ? ret == "" && decl == "" {
+        $variant_value = k_enum_value(n,want,env,program);
+        ? variant_value != "" { return variant_value; }
+        $owner = k_qualified_owner(name);
+        ? owner != "" {
+            $d = k_method_find(n,owner,k_member(name),"",env,program);
+            ? d != "" {
+                k_method_visibility(n,d,env);
+                ? k_meta(d,4) == "yes" { k_error(n,"receiver method requires a value"); }
+                return k_call(c_node("call",c_text(d),c_pos(n),"","",c_a(n),"",""),want,env,program);
+            }
+        }
+    }
     $user = ret == "";
     $args = c_a(n);
     $params:str = "";
     $special = name == "print" || name == "io::write" || name == "io::writeln" || name == "str::format";
     ? ret != "" { params = k_builtin_params(name); }
     ! {
-        $f = k_find(program,name);
-        ? f == "" || c_kind(f) != "fn" { k_error(n,str::format("unknown function {}",name)); }
+        $f = decl;
+        ? f != "" && c_kind(f) == "generic_fn" {
+            instance = g_specialize(n,f,env,program);
+            f = instance;
+            name = c_text(f);
+        }
+        ? f == "" || (c_kind(f) != "fn" && c_kind(f) != "method_fn") { k_error(n,str::format("unknown function {}",name)); }
         ret = c_ty(f);
         $p = c_a(f);
         $i:usize = 0;
@@ -301,21 +578,131 @@ fn k_call(n:str,want:str,env:str,program:str) -> str {
             pat = c_next(params,pat);
         }
         $raw = c_at(args,at);
-        $arg:str = "";
-        ? c_kind(raw) == "share" && user {
-            $var = k_expr(c_a(raw),expected,env,program);
-            $decl = k_find(env,c_text(k_path_root(var)));
-            ? c_kind(decl) == "for" || c_kind(decl) == "for_inclusive" { k_error(raw,"cannot share range induction variable"); }
-            arg = k_checked(raw,c_ty(var),"",var,"","");
-        }
-        ! { arg = k_expr(raw,expected,env,program); }
+        $arg = k_argument(raw,expected,env,program,user);
         ? c_ty(arg) == "()" { k_error(arg,"unit argument"); }
         ? special && t_aggregate(c_ty(arg)) { k_error(arg,"output requires scalar argument"); }
         checked = c_cat(checked,c_pack(arg));
         at = c_next(args,at);
     }
     ret = k_type(n,want,ret);
-    return k_checked(n,ret,"",checked,"","");
+    return c_node("call",name,c_pos(n),ret,"",checked,"",instance);
+}
+
+fn k_match_pattern(n:str,ty:str,env:str,program:str) -> str {
+    $kind = c_kind(n);
+    ? kind == "pat_wild" { return k_checked(n,ty,"_","","",""); }
+    ? kind == "pat_literal" {
+        ? !t_primitive(ty) { k_error(n,"literal pattern requires scalar subject"); }
+        $value = k_expr(c_a(n),ty,env,program);
+        return k_checked(n,ty,c_text(value),value,"","");
+    }
+    $decl = k_enum_decl(program,ty);
+    ? decl == "" { k_error(n,"variant pattern requires enum subject"); }
+    $owner = k_qualified_owner(c_text(n));
+    ? owner != "" && owner != ty { k_error(n,"pattern belongs to different enum"); }
+    $name = k_member(c_text(n));
+    $variant = k_find(c_a(decl),name);
+    ? variant == "" { k_error(n,"unknown enum variant"); }
+    $payload = c_a(variant);
+    $binds = c_a(n);
+    ? k_arity(binds) != k_arity(payload) { k_error(n,"wrong pattern payload count"); }
+    $at:usize = 0;
+    $pt:usize = 0;
+    $index:usize = 0;
+    $checked = "";
+    * at < binds.byte_len() {
+        $bind = c_at(binds,at);
+        ? c_text(bind) != "_" && k_find(checked,c_text(bind)) != "" { k_error(bind,"duplicate pattern binding"); }
+        $checked_bind = k_checked(bind,c_ty(c_at(payload,pt)),c_num(c_pos(bind)),"","",c_num(index));
+        checked = c_cat(checked,c_pack(checked_bind));
+        at = c_next(binds,at);
+        pt = c_next(payload,pt);
+        index += 1;
+    }
+    return c_node(kind,name,c_pos(n),ty,k_field_index(c_a(decl),name),checked,"","");
+}
+
+fn k_match_arm_env(pat:str,env:str) -> str {
+    ? c_kind(pat) == "pat_variant" {
+        $binds = c_a(pat);
+        $at:usize = 0;
+        * at < binds.byte_len() {
+            $bind = c_at(binds,at);
+            ? c_text(bind) != "_" { env = c_cat(env,c_pack(bind)); }
+            at = c_next(binds,at);
+        }
+    }
+    return env;
+}
+
+fn k_match(n:str,want:str,ret:str,env:str,program:str,statement:bool,looping:bool) -> str {
+    $subject = k_expr(c_a(n),"",env,program);
+    $ty = c_ty(subject);
+    $arms = c_b(n);
+    $at:usize = 0;
+    $checked = "";
+    $seen = "";
+    $wild = false;
+    $all_return = true;
+    $result = want;
+    ? !statement && result == "" { result = k_hint(n,env,program); }
+    * at < arms.byte_len() {
+        $arm = c_at(arms,at);
+        $pat = k_match_pattern(c_a(arm),ty,env,program);
+        $covered = wild;
+        ? c_kind(pat) == "pat_wild" { wild = true; }
+        ! {
+            $pi:usize = 0;
+            * pi < seen.byte_len() {
+                ? c_at(seen,pi) == c_slot(pat) { covered = true; }
+                pi = c_next(seen,pi);
+            }
+            ? !covered { seen = c_cat(seen,c_pack(c_slot(pat))); }
+        }
+        $scope = k_match_arm_env(pat,env);
+        $body = c_b(arm);
+        ? statement {
+            ? c_kind(body) == "block" {
+                body = k_block(body,ret,scope,program,looping,false);
+            }
+            !? c_kind(body) == "match" {
+                $nested = k_match(body,"",ret,scope,program,true,looping);
+                body = c_node("block","",c_pos(body),"()","",c_pack(nested),"","");
+            }
+            ! {
+                $value = k_expr(body,"",scope,program);
+                $eval = c_node("eval","",c_pos(body),"()","",value,"","");
+                body = c_node("block","",c_pos(body),"()","",c_pack(eval),"","");
+            }
+            ? !covered && !k_returns(body) { all_return = false; }
+        }
+        ! {
+            ? c_kind(body) == "block" {
+                $stmts = c_a(body);
+                ? k_arity(stmts) != 1 || c_kind(c_at(stmts,0)) != "tail" { k_error(body,"match expression block requires a single tail expression"); }
+                body = c_a(c_at(stmts,0));
+            }
+            body = k_expr(body,result,scope,program);
+            ? result == "" { result = c_ty(body); }
+            ? c_ty(body) == "()" { k_error(body,"match requires value branches"); }
+        }
+        checked = c_cat(checked,c_pack(k_checked(arm,c_ty(body),"",pat,body,"")));
+        at = c_next(arms,at);
+    }
+    ? arms == "" { k_error(n,"empty match"); }
+    $exhaustive = wild;
+    ? !exhaustive {
+        $decl = k_enum_decl(program,ty);
+        ? decl != "" { exhaustive = k_arity(seen) == k_arity(c_a(decl)); }
+        !? ty == "bool" { exhaustive = k_arity(seen) == 2; }
+    }
+    ? statement {
+        $flow = "";
+        ? exhaustive && all_return { flow = "returns"; }
+        return c_node("match_stmt","",c_pos(n),"()","",subject,checked,flow);
+    }
+    ? !exhaustive { k_error(n,"non-exhaustive value match"); }
+    return k_checked(n,result,"",subject,checked,"");
 }
 
 fn k_expr(n:str,want:str,env:str,program:str) -> str {
@@ -326,13 +713,19 @@ fn k_expr(n:str,want:str,env:str,program:str) -> str {
     }
     ? kind == "name" {
         $decl = k_find(env,c_text(n));
-        ? decl == "" { k_error(n,str::format("unknown name {}",c_text(n))); }
+        ? decl == "" {
+            $variant_value = k_enum_value(n,want,env,program);
+            ? variant_value != "" { return variant_value; }
+            k_error(n,str::format("unknown name {}",c_text(n)));
+        }
         $origin:str = "";
         ? c_kind(decl) == "param" { origin = "parameter"; }
         return k_checked(n,k_type(n,want,c_ty(decl)),c_slot(decl),"","",origin);
     }
     ? kind == "share" { k_error(n,"sharing requires assignment target or direct user function argument"); }
     ? kind == "call" { return k_call(n,want,env,program); }
+    ? kind == "method" { return k_method(n,want,env,program); }
+    ? kind == "match" { return k_match(n,want,"",env,program,false,false); }
     ? kind == "array" || kind == "repeat" {
         $expected = "";
         ? want != "" {
@@ -385,7 +778,7 @@ fn k_expr(n:str,want:str,env:str,program:str) -> str {
     }
     ? kind == "record" {
         $name = c_text(n);
-        ? name == "" { name = want; }
+        ? name == "" { name = want; ? name == "" { name = k_context(env,"#owner"); } }
         $decl = k_record(n,name,program);
         $fields = c_a(decl);
         $items = c_a(n);
@@ -473,6 +866,35 @@ fn k_expr(n:str,want:str,env:str,program:str) -> str {
     return "";
 }
 
+// In a function return position, each match arm returns directly. This
+// preserves early return and lets a block arm execute its preceding statements.
+fn k_return_match(n:str,ret:str,env:str,program:str,looping:bool) -> str {
+    $arms = c_b(n);
+    $at:usize = 0;
+    $rewritten = "";
+    * at < arms.byte_len() {
+        $arm = c_at(arms,at);
+        $body = c_b(arm);
+        $items = "";
+        ? c_kind(body) == "block" {
+            $stmts = c_a(body);
+            $i:usize = 0;
+            * i < stmts.byte_len() {
+                $stmt = c_at(stmts,i);
+                ? c_kind(stmt) == "tail" { stmt = c_node("return","",c_pos(stmt),"","",c_a(stmt),"",""); }
+                items = c_cat(items,c_pack(stmt));
+                i = c_next(stmts,i);
+            }
+        } ! { items = c_pack(c_node("return","",c_pos(body),"","",body,"","")); }
+        $block = c_node("block","",c_pos(body),"","",items,"","");
+        rewritten = c_cat(rewritten,c_pack(c_node("arm","",c_pos(arm),"","",c_a(arm),block,"")));
+        at = c_next(arms,at);
+    }
+    $matched = c_node("match","",c_pos(n),"","",c_a(n),rewritten,"");
+    $checked = k_match(matched,"",ret,env,program,true,looping);
+    ? !k_returns(checked) { k_error(n,"match arm may finish without returning a value"); }
+    return checked;
+}
 fn k_stmt(n:str,ret:str,env:str,program:str,looping:bool,tailok:bool) -> str {
     $kind = c_kind(n);
     ? kind == "bind" {
@@ -494,10 +916,17 @@ fn k_stmt(n:str,ret:str,env:str,program:str,looping:bool,tailok:bool) -> str {
         ? c_text(n) != "=" && !k_int(c_ty(name)) { k_error(n,"compound assignment requires integers"); }
         return k_checked(n,"()","",name,value,sharing);
     }
-    ? kind == "eval" { return k_checked(n,"()","",k_expr(c_a(n),"",env,program),"",""); }
+    ? kind == "eval" {
+        ? c_kind(c_a(n)) == "match" { return k_match(c_a(n),"",ret,env,program,true,looping); }
+        return k_checked(n,"()","",k_expr(c_a(n),"",env,program),"","");
+    }
     ? kind == "return" || kind == "tail" {
         ? kind == "tail" && !tailok { k_error(n,"tail expression only allowed in function body"); }
         $expr = c_a(n);
+        ? expr != "" && c_kind(expr) == "match" {
+            ? ret != "()" { return k_return_match(expr,ret,env,program,looping); }
+            ? kind == "tail" { return k_match(expr,"",ret,env,program,true,looping); }
+        }
         ? expr != "" { expr = k_expr(expr,ret,env,program); }
         !? ret != "()" { k_error(n,"missing return value"); }
         return k_checked(n,ret,"",expr,"","");
@@ -567,6 +996,15 @@ fn k_block(n:str,ret:str,outer:str,program:str,looping:bool,tailok:bool) -> str 
 fn k_breaks(n:str) -> bool {
     $kind = c_kind(n);
     ? kind == "break" { return true; }
+    ? kind == "match_stmt" {
+        $arms = c_b(n);
+        $at:usize = 0;
+        * at < arms.byte_len() {
+            ? k_breaks(c_b(c_at(arms,at))) { return true; }
+            at = c_next(arms,at);
+        }
+        return false;
+    }
     ? kind == "if" {
         ? k_breaks(c_b(n)) { return true; }
         return c_c(n) != "" && k_breaks(c_c(n));
@@ -587,6 +1025,7 @@ fn k_breaks(n:str) -> bool {
 fn k_returns(n:str) -> bool {
     $kind = c_kind(n);
     ? kind == "return" || kind == "tail" { return true; }
+    ? kind == "match_stmt" { return c_c(n) == "returns"; }
     ? kind == "while" && c_a(n) == "" { return !k_breaks(c_b(n)); }
     ? kind == "if" {
         ? c_c(n) == "" { return false; }
@@ -616,7 +1055,14 @@ fn k_function(n:str,program:str) -> str {
         at = c_next(params,at);
     }
     k_validate_type(n,c_ty(n),program,"");
-    $body = k_block(c_b(n),c_ty(n),env,program,false,true);
+    $scope = env;
+    ? c_kind(n) == "method_fn" {
+        scope = c_cat(scope,c_pack(c_node("context","#owner",c_pos(n),k_meta(n,1),"","","","")));
+        scope = c_cat(scope,c_pack(c_node("context","#class",c_pos(n),k_meta(n,2),"","","","")));
+        scope = c_cat(scope,c_pack(c_node("context","#module",c_pos(n),k_meta(n,5),"","","","")));
+    }
+    ! { scope = c_cat(scope,c_pack(c_node("context","#module",c_pos(n),p_module(c_text(n)),"","","",""))); }
+    $body = k_block(c_b(n),c_ty(n),scope,program,false,true);
     ? c_ty(n) != "()" && !k_returns(body) { k_error(n,"function may fall through without return"); }
     return k_checked(n,c_ty(n),"",env,body,c_c(n));
 }
@@ -629,17 +1075,18 @@ fn core_check(program:str) -> str {
         $f = c_at(program,at);
         $name = c_text(f);
         ? k_find(names,name) != "" || k_builtin_result(name) != "" { k_error(f,"duplicate declaration"); }
-        ? c_kind(f) == "struct" && (t_primitive(name) || name == "void" || name == "unit" || name == "i128" || name == "f32" || name == "f64" || name == "f128" || name == "char") { k_error(f,"reserved type name"); }
+        ? (c_kind(f) == "struct" || c_kind(f) == "enum" || c_kind(f) == "class") && (t_primitive(name) || name == "void" || name == "unit" || name == "i128" || name == "f32" || name == "f64" || name == "f128" || name == "char") { k_error(f,"reserved type name"); }
         names = c_cat(names,c_pack(f));
         at = c_next(program,at);
     }
+    k_validate_nominals(program);
     $entry = k_find(names,"main");
     ? entry == "" || c_kind(entry) != "fn" { c_fail("missing main()"); }
     ? c_ty(entry) != "()" || c_a(entry) != "" { k_error(entry,"main must be main()"); }
     at = 0;
     * at < program.byte_len() {
         $decl = c_at(program,at);
-        ? c_kind(decl) == "struct" {
+        ? c_kind(decl) == "struct" || c_kind(decl) == "enum" {
             k_validate_type(decl,c_text(decl),program,"");
             $fields = c_a(decl);
             $seen = "";
@@ -652,8 +1099,21 @@ fn core_check(program:str) -> str {
             }
             res = c_cat(res,c_pack(decl));
         }
+        !? c_kind(decl) == "class" {
+            $methods = c_a(decl);
+            p_check_names(methods);
+            $j:usize = 0;
+            * j < methods.byte_len() {
+                $method = c_at(methods,j);
+                k_validate_fields(c_a(method),program);
+                k_validate_type(method,c_ty(method),program,"");
+                j = c_next(methods,j);
+            }
+            res = c_cat(res,c_pack(decl));
+        }
+        !? c_kind(decl) == "generic_fn" { g_validate(decl,program); }
         ! { res = c_cat(res,c_pack(k_function(decl,program))); }
         at = c_next(program,at);
     }
-    return res;
+    return g_check_instances(res,program);
 }

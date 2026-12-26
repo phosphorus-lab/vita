@@ -26,38 +26,34 @@ fn e_literal(n: str) {
     $s: str = c_text(n);
     e_line(str::format("@.lit{} = private unnamed_addr constant [{} x i8] c\"{}\"", e_id(n), s.byte_len(), c_escape(s)));
 }
+// Walk the checked AST without treating packed metadata as children.
+fn e_children(n: str) -> str {
+    $kind: str = c_kind(n);
+    ? kind == "struct" || kind == "class" || kind == "enum" || kind == "name" || kind == "int" || kind == "bool" || kind == "str" || kind == "param" || kind == "break" || kind == "continue" || kind == "pat_wild" || kind == "pat_bind" { return ""; }
+    ? kind == "fn" || kind == "method_fn" { return c_pack(c_b(n)); }
+    ? kind == "block" || kind == "call" || kind == "array" || kind == "record" || kind == "enum_value" || kind == "pat_variant" { return c_a(n); }
+    ? kind == "method" { return c_cat(c_pack(c_a(n)), c_b(n)); }
+    ? kind == "match" || kind == "match_stmt" { return c_cat(c_pack(c_a(n)), c_b(n)); }
+    ? kind == "field_init" || kind == "pat_literal" || kind == "bind" || kind == "eval" || kind == "return" || kind == "tail" || kind == "share" || kind == "unary" || kind == "field" || kind == "len" { return c_pack(c_a(n)); }
+    ? kind == "assign" { return c_cat(c_pack(c_a(n)), c_pack(c_b(n))); }
+    return c_cat3(c_pack(c_a(n)), c_pack(c_b(n)), c_pack(c_c(n)));
+}
 fn e_globals(n: str) {
     ? n == "" { return; }
-    $kind: str = c_kind(n);
-    ? kind == "str" { e_literal(n); return; }
-    ? kind == "struct" { return; }
-    ? kind == "field_init" { e_globals(c_a(n)); return; }
-    ? kind == "fn" { e_globals(c_b(n)); return; }
-    ? kind == "block" || kind == "call" || kind == "array" || kind == "record" {
-        $list: str = c_a(n);
-        $at: usize = 0;
-        * at < list.byte_len() { e_globals(c_at(list, at)); at = c_next(list, at); }
-        return;
-    }
-    ? kind == "name" || kind == "int" || kind == "bool" || kind == "param" || kind == "break" || kind == "continue" { return; }
-    e_globals(c_a(n)); e_globals(c_b(n));
-    ? kind != "assign" { e_globals(c_c(n)); }
+    ? c_kind(n) == "str" { e_literal(n); return; }
+    $list: str = e_children(n);
+    $at: usize = 0;
+    * at < list.byte_len() { e_globals(c_at(list, at)); at = c_next(list, at); }
 }
 fn e_slots(n: str) -> str {
     ? n == "" { return ""; }
     $kind: str = c_kind(n);
-    ? kind == "bind" || kind == "param" { return c_pack(n); }
-    ? kind == "for_array" { return c_cat(c_pack(n), e_slots(c_b(n))); }
-    ? kind == "for" || kind == "for_inclusive" { return c_cat(c_pack(n), e_slots(c_c(n))); }
-    ? kind == "block" {
-        $l: str = c_a(n);
-        $i: usize = 0;
-        $r: str = "";
-        * i < l.byte_len() { r = c_cat(r, e_slots(c_at(l, i))); i = c_next(l, i); }
-        return r;
-    }
-    ? kind == "if" || kind == "while" { return c_cat(e_slots(c_b(n)), e_slots(c_c(n))); }
-    return "";
+    $r: str = "";
+    ? kind == "bind" || kind == "param" || kind == "for_array" || kind == "for" || kind == "for_inclusive" || (kind == "pat_bind" && c_text(n) != "_") || (kind == "method" && c_field(c_c(n), 0) == "yes") { r = c_pack(n); }
+    $list: str = e_children(n);
+    $at: usize = 0;
+    * at < list.byte_len() { r = c_cat(r, e_slots(c_at(list, at))); at = c_next(list, at); }
+    return r;
 }
 fn e_cell_release(v: str) { e_line(str::format("  call void @vita_cell_release(ptr {})", v)); }
 fn e_cell_retain(v: str) { e_line(str::format("  call void @vita_cell_retain(ptr {})", v)); }
@@ -97,6 +93,7 @@ fn e_cleanup(slots: str, suffix: str) {
     $i: usize = 0;
     * i < slots.byte_len() {
         $n: str = c_at(slots, i);
+        ? c_kind(n) == "method" { i = c_next(slots, i); continue; }
         $v: str = str::format("%drop{}_{}", suffix, c_slot(n));
         e_ins(v, str::format("load ptr, ptr {}", e_slot(n)));
         e_cell_release(v);
@@ -391,6 +388,24 @@ fn e_aggregate_expr(n: str) {
     $b: str = c_b(n);
     $v: str = e_v(n);
     $id: str = e_id(n);
+    ? kind == "enum_value" {
+        e_ins(v, str::format("call ptr @vita_node_new(i64 {}, i64 0)", e_count(a) + 1));
+        $tag: str = c_cat("%enumtag", id);
+        e_ins(tag, str::format("call ptr @vita_cell_new(i128 {}, i1 false)", c_slot(n)));
+        e_line(str::format("  call void @vita_node_install(ptr {}, i64 0, ptr {})", v, tag));
+        $at: usize = 0;
+        $i: usize = 1;
+        $typeat: usize = 0;
+        * at < a.byte_len() {
+            $item: str = c_at(a, at);
+            e_expr(item);
+            ? b != "" { e_check_dims(e_v(item), c_at(b, typeat)); typeat = c_next(b, typeat); }
+            e_drop(e_v(item), c_ty(item));
+            e_line(str::format("  call void @vita_node_install(ptr {}, i64 {}, ptr {})", v, i, e_cell(item)));
+            i += 1; at = c_next(a, at);
+        }
+        return;
+    }
     ? kind == "array" || kind == "record" {
         $rank: usize = 0;
         ? kind == "array" { rank = t_rank(c_ty(n)); }
@@ -479,6 +494,145 @@ fn e_rebuild(n: str, cell: str, id: str) {
     e_ins(replacement, str::format("call ptr @vita_cell_new_node(ptr {})", new));
     e_rebuild(a, replacement, id);
 }
+fn e_method(n: str) {
+    $receiver: str = c_a(n);
+    $args: str = c_b(n);
+    $meta: str = c_c(n);
+    $instance: bool = c_field(meta, 0) == "yes";
+    $place: bool = c_field(meta, 2) == "yes";
+    $id: str = e_id(n);
+    $argv: str = "";
+    $oldgrant: str = "";
+    ? instance {
+        ? place { e_place(receiver); } ! { e_expr(receiver); }
+        $grant: str = "false";
+        ? place {
+            $root: str = e_root(receiver);
+            ? c_c(root) == "parameter" {
+                oldgrant = c_cat("%receivergrant", id);
+                e_ins(oldgrant, str::format("load i1, ptr %grant{}", c_slot(root)));
+                grant = oldgrant;
+            }
+        }
+        ? c_field(meta, 1) == "yes" { grant = "true"; }
+        e_cell_retain(e_cell(receiver));
+        argv = str::format("ptr {}, i1 {}", e_cell(receiver), grant);
+    } ! { e_expr(receiver); e_discard(receiver); }
+    $at: usize = 0;
+    * at < args.byte_len() {
+        $arg: str = c_at(args, at);
+        e_expr(arg);
+        ? argv != "" { argv = c_cat(argv, ", "); }
+        $grant: str = "false";
+        ? c_kind(arg) == "share" { grant = "true"; }
+        argv = c_cat(argv, str::format("ptr {}, i1 {}", e_cell(arg), grant));
+        at = c_next(args, at);
+    }
+    ? instance { argv = c_cat(argv, str::format(", ptr %receiverout{}", id)); }
+    $t: str = e_type(c_ty(n));
+    ? t == "void" { e_line(str::format("  call void @core_{}({})", c_text(n), argv)); }
+    ! {
+        e_ins(e_cell(n), str::format("call ptr @core_{}({})", c_text(n), argv));
+        e_snapshot(e_cell(n), e_v(n), c_ty(n), id);
+    }
+    at = 0;
+    * at < args.byte_len() {
+        $arg: str = c_at(args, at);
+        e_drop(e_v(arg), c_ty(arg));
+        at = c_next(args, at);
+    }
+    ? instance {
+        $updated: str = c_cat("%receiverupdated", id);
+        e_ins(updated, str::format("load ptr, ptr %receiverout{}", id));
+        ? place {
+            $same: str = c_cat("%receiversame", id);
+            $keep: str = c_cat("receiverkeep", id);
+            $write: str = c_cat("receiverwrite", id);
+            $done: str = c_cat("receiverdone", id);
+            e_ins(same, str::format("icmp eq ptr {}, {}", updated, e_cell(receiver)));
+            e_branch(same, keep, write);
+            e_label(keep); e_cell_release(updated); e_br(done);
+            e_label(write); e_rebuild(receiver, updated, c_cat("method", id));
+            ? oldgrant != "" { e_line(str::format("  store i1 {}, ptr %grant{}", oldgrant, c_slot(e_root(receiver)))); }
+            e_br(done); e_label(done);
+            e_place_drop(receiver);
+        } ! { e_cell_release(updated); e_discard(receiver); }
+    }
+}
+fn e_match(n: str, slots: str, loop_begin: str, loop_end: str) {
+    $subject: str = c_a(n);
+    $arms: str = c_b(n);
+    $id: str = e_id(n);
+    $done: str = c_cat("matchdone", id);
+    $stmt: bool = c_kind(n) == "match_stmt";
+    $t: str = e_type(c_ty(n));
+    $values: str = "";
+    $cells: str = "";
+    e_expr(subject);
+    $at: usize = 0;
+    $index: usize = 0;
+    * at < arms.byte_len() {
+        $arm: str = c_at(arms, at);
+        $pat: str = c_a(arm);
+        $body: str = c_b(arm);
+        $key: str = str::format("{}_{}", id, index);
+        $yes: str = c_cat("arm", key);
+        $no: str = c_cat("nomatch", key);
+        $kind: str = c_kind(pat);
+        ? kind == "pat_variant" {
+            $tagcell: str = c_cat("%tagcell", key);
+            $tag: str = c_cat("%tag", key);
+            $condition: str = c_cat("%tagmatch", key);
+            e_ins(tagcell, str::format("call ptr @vita_node_child(ptr {}, i64 0)", e_v(subject)));
+            e_ins(tag, str::format("call i128 @vita_cell_read(ptr {})", tagcell));
+            e_cell_release(tagcell);
+            e_ins(condition, str::format("icmp eq i128 {}, {}", tag, c_slot(pat)));
+            e_branch(condition, yes, no);
+        } !? kind == "pat_literal" {
+            $literal: str = c_a(pat);
+            $condition: str = c_cat("%literalmatch", key);
+            e_expr(literal);
+            e_arith("==", c_ty(subject), e_v(subject), e_v(literal), condition, c_cat("match", key));
+            e_discard(literal);
+            e_branch(condition, yes, no);
+        } ! { e_br(yes); }
+        e_label(yes);
+        ? kind == "pat_variant" {
+            $bindings: str = c_a(pat);
+            $bindat: usize = 0;
+            $payload: usize = 1;
+            * bindat < bindings.byte_len() {
+                $binding: str = c_at(bindings, bindat);
+                ? c_text(binding) != "_" {
+                    $cell: str = str::format("%payload{}_{}", key, payload);
+                    e_ins(cell, str::format("call ptr @vita_node_child(ptr {}, i64 {})", e_v(subject), payload));
+                    e_store(binding, cell, str::format("payload{}_{}", key, payload));
+                }
+                payload += 1; bindat = c_next(bindings, bindat);
+            }
+        }
+        e_discard(subject);
+        ? stmt { e_stmt(body, slots, loop_begin, loop_end); }
+        ! {
+            e_expr(body);
+            ? t != "void" {
+                ? values != "" { values = c_cat(values, ", "); cells = c_cat(cells, ", "); }
+                values = c_cat(values, str::format("[ {}, %x{} ]", e_v(body), e_id(body)));
+                cells = c_cat(cells, str::format("[ {}, %x{} ]", e_cell(body), e_id(body)));
+            }
+        }
+        e_br(done); e_label(no);
+        at = c_next(arms, at); index += 1;
+    }
+    e_discard(subject);
+    ? stmt { e_br(done); } ! { e_line("  unreachable"); }
+    e_label(done);
+    ? !stmt && t != "void" {
+        e_ins(e_v(n), str::format("phi {} {}", t, values));
+        e_ins(e_cell(n), c_cat("phi ptr ", cells));
+        e_check_dims(e_v(n), c_ty(n));
+    }
+}
 fn e_expr(n: str) {
     $id: str = e_id(n);
     $kind: str = c_kind(n);
@@ -501,13 +655,15 @@ fn e_expr(n: str) {
         e_snapshot(e_cell(n), v, c_ty(n), id);
     } !? kind == "index" || kind == "field" {
         e_project(n); e_discard(a);
-    } !? kind == "array" || kind == "repeat" || kind == "record" || kind == "slice" || kind == "slice_inclusive" || kind == "len" {
+    } !? kind == "array" || kind == "repeat" || kind == "record" || kind == "enum_value" || kind == "slice" || kind == "slice_inclusive" || kind == "len" {
         e_aggregate_expr(n);
     } !? kind == "share" {
         e_expr(a);
         e_ins(e_cell(n), str::format("select i1 true, ptr {}, ptr {}", e_cell(a), e_cell(a)));
         e_ins(v, str::format("select i1 true, {} {}, {} {}", t, e_v(a), t, e_v(a)));
     } !? kind == "call" { e_call(n); }
+    !? kind == "method" { e_method(n); }
+    !? kind == "match" { e_match(n, "", "", ""); }
     !? kind == "unary" {
         e_expr(a);
         ? c_text(n) == "!" { e_ins(v, c_cat("xor i1 true, ", e_v(a))); }
@@ -544,11 +700,23 @@ fn e_expr(n: str) {
             e_check_dims(v, c_ty(n));
         }
     } ! { c_fail(c_cat("unsupported core expression ", kind)); }
-    ? kind != "name" && kind != "share" && kind != "conditional" && kind != "call" && kind != "index" && kind != "field" { e_new_expr(n); }
+    ? kind != "name" && kind != "share" && kind != "conditional" && kind != "call" && kind != "index" && kind != "field" && kind != "method" && kind != "match" { e_new_expr(n); }
     e_br(end); e_label(end);
+}
+fn e_receiver_out(slots: str, id: str) {
+    ? slots != "" {
+        $receiver: str = c_at(slots, 0);
+        ? c_kind(receiver) == "param" && c_text(receiver) == "#self" {
+            $cell: str = c_cat("%returnreceiver", id);
+            e_ins(cell, str::format("load ptr, ptr {}", e_slot(receiver)));
+            e_cell_retain(cell);
+            e_line(str::format("  store ptr {}, ptr %receiver_out", cell));
+        }
+    }
 }
 fn e_return(n: str, slots: str, id: str, expected: str) {
     ? n != "" { e_expr(n); e_check_dims(e_v(n), expected); }
+    e_receiver_out(slots, id);
     e_cleanup(slots, id);
     ? n == "" { e_line("  ret void"); }
     !? e_type(c_ty(n)) == "void" { e_line("  ret void"); }
@@ -566,6 +734,7 @@ fn e_stmt(n: str, slots: str, loop_begin: str, loop_end: str) {
         * at < a.byte_len() { e_stmt(c_at(a, at), slots, loop_begin, loop_end); at = c_next(a, at); }
         return;
     }
+    ? kind == "match_stmt" { e_match(n, slots, loop_begin, loop_end); return; }
     ? kind == "bind" {
         e_expr(a); e_check_dims(e_v(a), c_ty(n)); e_drop(e_v(a), c_ty(a)); e_store(n, e_cell(a), id); return;
     }
@@ -714,6 +883,7 @@ fn e_function(n: str) {
         ps = c_cat(ps, str::format("ptr %p{}, i1 %g{}", c_slot(p), c_slot(p)));
         at = c_next(params, at);
     }
+    ? c_kind(n) == "method_fn" && c_field(c_c(n), 4) == "yes" { ps = c_cat(ps, ", ptr %receiver_out"); }
     $result: str = "ptr";
     ? e_type(c_ty(n)) == "void" { result = "void"; }
     e_line(str::format("define {} @core_{}({}) {{", result, c_text(n), ps));
@@ -722,6 +892,10 @@ fn e_function(n: str) {
     at = 0;
     * at < slots.byte_len() {
         $s: str = c_at(slots, at);
+        ? c_kind(s) == "method" {
+            e_ins(c_cat("%receiverout", e_id(s)), "alloca ptr");
+            at = c_next(slots, at); continue;
+        }
         e_ins(e_slot(s), "alloca ptr");
         ? c_kind(s) == "for_array" {
             e_ins(c_cat("%iter", e_id(s)), "alloca ptr");
@@ -744,7 +918,7 @@ fn e_function(n: str) {
         at = c_next(slots, at);
     }
     e_stmt(body, slots, "", "");
-    ? e_type(c_ty(n)) == "void" { e_cleanup(slots, "end"); e_line("  ret void"); }
+    ? e_type(c_ty(n)) == "void" { e_receiver_out(slots, "end"); e_cleanup(slots, "end"); e_line("  ret void"); }
     ! { e_line("  unreachable"); }
     e_line("}");
 }
@@ -762,7 +936,7 @@ fn core_emit(program: str) {
     $main: str = "";
     * at < program.byte_len() {
         $n: str = c_at(program, at);
-        ? c_kind(n) == "fn" { e_function(n);
+        ? c_kind(n) == "fn" || c_kind(n) == "method_fn" { e_function(n);
             ? c_text(n) == "main" { main = n; }
         }
         at = c_next(program, at);

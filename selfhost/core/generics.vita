@@ -1,0 +1,205 @@
+// Concrete generic functions are discovered from checked calls. Each instance
+// is checked once, and cycles between concrete instances share the same symbol.
+fn g_arg_type(name: str, types: str) -> str {
+    $found = k_find(types, name);
+    ? found == "" { return ""; }
+    return c_ty(found);
+}
+fn g_type(ty: str, types: str) -> str {
+    $base = t_base(ty);
+    $actual = g_arg_type(base, types);
+    ? actual == "" { return ty; }
+    $leaf = t_base(actual);
+    return c_cat3(leaf, ty.slice(base.byte_len(), ty.byte_len()), actual.slice(leaf.byte_len(), actual.byte_len()));
+}
+fn g_has_param(decl: str, name: str) -> bool {
+    $params = c_slot(decl);
+    $at: usize = 0;
+    * at < params.byte_len() {
+        ? c_at(params, at) == name { return true; }
+        at = c_next(params, at);
+    }
+    return false;
+}
+fn g_validate_type(n: str, ty: str, decl: str, program: str) {
+    ? !g_has_param(decl, t_base(ty)) { k_validate_type(n, ty, program, ""); }
+}
+fn g_validate(decl: str, program: str) {
+    $names = c_slot(decl);
+    $at: usize = 0;
+    $seen = "";
+    * at < names.byte_len() {
+        $name = c_at(names, at);
+        ? t_primitive(name) || m_find_decl(program, c_cat(p_module(c_text(decl)), name), "type") != "" || k_find(seen, name) != "" { k_error(decl, c_cat("ambiguous generic parameter ", name)); }
+        seen = c_cat(seen, c_pack(c_node("type_arg", name, 0, "", "", "", "", "")));
+        at = c_next(names, at);
+    }
+    ? seen == "" { k_error(decl, "empty generic parameter list"); }
+    $params = c_a(decl);
+    at = 0;
+    * at < params.byte_len() {
+        $p = c_at(params, at);
+        g_validate_type(p, c_ty(p), decl, program);
+        at = c_next(params, at);
+    }
+    ? c_ty(decl) != "" { g_validate_type(decl, c_ty(decl), decl, program); }
+}
+fn g_bind_type(types: str, name: str, ty: str) -> str {
+    return c_cat(types, c_pack(c_node("type_arg", name, 0, ty, "", "", "", "")));
+}
+fn g_infer(n: str, decl: str, env: str, program: str, types: str, hints_only: bool) -> str {
+    $params = c_a(decl);
+    $args = c_a(n);
+    $at: usize = 0;
+    $pt: usize = 0;
+    * at < args.byte_len() {
+        $pattern = c_ty(c_at(params, pt));
+        $name = t_base(pattern);
+        ? g_has_param(decl, name) && g_arg_type(name, types) == "" {
+            $arg = c_at(args, at);
+            ? c_kind(arg) == "share" { arg = c_a(arg); }
+            $ty = k_hint(arg, env, program);
+            ? ty == "" && !hints_only { ty = c_ty(k_expr(arg, "", env, program)); }
+            ? ty != "" {
+                ? ty == "()" || t_rank(ty) < t_rank(pattern) { k_error(arg, "generic argument type mismatch"); }
+                $axis: usize = 0;
+                * axis < t_rank(pattern) { ty = t_element(ty); axis += 1; }
+                types = g_bind_type(types, name, ty);
+            }
+        }
+        at = c_next(args, at);
+        pt = c_next(params, pt);
+    }
+    return types;
+}
+fn g_list(list: str, types: str, offset: usize) -> str {
+    $at: usize = 0;
+    $out = "";
+    * at < list.byte_len() {
+        out = c_cat(out, c_pack(g_node(c_at(list, at), types, offset)));
+        at = c_next(list, at);
+    }
+    return out;
+}
+fn g_node(n: str, types: str, offset: usize) -> str {
+    ? n == "" { return ""; }
+    $kind = c_kind(n);
+    $name = c_text(n);
+    $a = c_a(n);
+    $b = c_b(n);
+    $c = c_c(n);
+    ? kind == "fn" || kind == "generic_fn" {
+        a = g_list(a, types, offset);
+        b = g_node(b, types, offset);
+    } !? kind == "block" || kind == "call" || kind == "array" || kind == "record" || kind == "pat_variant" {
+        a = g_list(a, types, offset);
+        ? kind == "record" { name = g_type(name, types); }
+    } !? kind == "match" || kind == "method" {
+        a = g_node(a, types, offset);
+        b = g_list(b, types, offset);
+    } ! {
+        a = g_node(a, types, offset);
+        b = g_node(b, types, offset);
+        ? kind == "if" || kind == "conditional" || kind == "for" || kind == "for_inclusive" || kind == "slice" || kind == "slice_inclusive" { c = g_node(c, types, offset); }
+    }
+    return c_node(kind, name, c_pos(n) + offset, g_type(c_ty(n), types), c_slot(n), a, b, c);
+}
+fn g_symbol(decl: str, types: str) -> str {
+    $name = c_cat(p_module(c_text(decl)), c_cat3("generic.", c_text(decl), "."));
+    $params = c_slot(decl);
+    $at: usize = 0;
+    * at < params.byte_len() {
+        $ty = g_arg_type(c_at(params, at), types);
+        ? ty == "" { k_error(decl, "cannot infer generic argument type"); }
+        name = c_cat3(name, c_num(ty.byte_len()), ".");
+        $i: usize = 0;
+        * i < ty.byte_len() { name = c_cat3(name, c_num(ty.byte_at(i)), "."); i += 1; }
+        at = c_next(params, at);
+    }
+    return name;
+}
+fn g_specialize(n: str, decl: str, env: str, program: str) -> str {
+    ? k_arity(c_a(n)) != k_arity(c_a(decl)) { k_error(n, "wrong generic argument count"); }
+    $types = g_infer(n, decl, env, program, "", true);
+    types = g_infer(n, decl, env, program, types, false);
+    $symbol = g_symbol(decl, types);
+    $params = g_list(c_a(decl), types, 0);
+    $body = g_node(c_b(decl), types, 0);
+    $ret = g_type(c_ty(decl), types);
+    ? ret == "" {
+        $scope = c_cat(params, c_pack(c_node("context", "#generic_infer", 0, "yes", "", "", "", "")));
+        scope = c_cat(scope, c_pack(c_node("context", "#module", 0, p_module(c_text(decl)), "", "", "", "")));
+        ret = p_body_hint(body, scope, program);
+        ? ret == "" { ret = "()"; }
+        ? ret == "?" { k_error(n, "cannot infer generic return type; specify it explicitly"); }
+    }
+    return c_node("fn", symbol, c_pos(decl), ret, c_text(decl), params, body, c_c(decl));
+}
+fn g_discover(n: str) -> str {
+    ? n == "" { return ""; }
+    $out = "";
+    ? c_kind(n) == "call" && c_c(n) != "" { out = c_pack(c_c(n)); }
+    $children = p_children(n);
+    $at: usize = 0;
+    * at < children.byte_len() {
+        out = c_cat(out, g_discover(c_at(children, at)));
+        at = c_next(children, at);
+    }
+    return out;
+}
+fn g_queue(instances: str, lineage: str) -> str {
+    $at: usize = 0;
+    $out = "";
+    * at < instances.byte_len() {
+        out = c_cat(out, c_pack(c_cat(c_pack(c_at(instances, at)), c_pack(lineage))));
+        at = c_next(instances, at);
+    }
+    return out;
+}
+fn g_check_instances(checked: str, program: str) -> str {
+    $result = checked;
+    $queue = "";
+    $stride: usize = 1;
+    $any = false;
+    $at: usize = 0;
+    * at < program.byte_len() {
+        ? c_kind(c_at(program, at)) == "generic_fn" { any = true; }
+        at = c_next(program, at);
+    }
+    ? !any { return checked; }
+    at = 0;
+    * at < program.byte_len() {
+        $max = p_max_pos(c_at(program, at)) + 1;
+        ? max > stride { stride = max; }
+        at = c_next(program, at);
+    }
+    at = 0;
+    * at < checked.byte_len() {
+        $decl = c_at(checked, at);
+        ? c_kind(decl) == "fn" || c_kind(decl) == "method_fn" { queue = c_cat(queue, g_queue(g_discover(c_b(decl)), "")); }
+        at = c_next(checked, at);
+    }
+    $offset = stride;
+    $instances: usize = 0;
+    $seen = "";
+    at = 0;
+    * at < queue.byte_len() {
+        $item = c_at(queue, at);
+        $decl = c_field(item, 0);
+        $lineage = c_field(item, 1);
+        at = c_next(queue, at);
+        $ancestor = k_find(lineage, c_slot(decl));
+        ? ancestor != "" && c_ty(ancestor) != c_text(decl) { k_error(decl, "recursive call changes its type specialization"); }
+        ? k_find(seen, c_text(decl)) != "" { continue; }
+        lineage = c_cat(lineage, c_pack(c_node("type_arg", c_slot(decl), 0, c_text(decl), "", "", "", "")));
+        ? instances >= 4096 { c_fail("generic instance limit exceeded"); }
+        instances += 1;
+        seen = c_cat(seen, c_pack(decl));
+        $copy = g_node(decl, "", offset);
+        offset += stride;
+        $body = k_function(copy, program);
+        result = c_cat(result, c_pack(body));
+        queue = c_cat(queue, g_queue(g_discover(c_b(body)), lineage));
+    }
+    return result;
+}
