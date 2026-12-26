@@ -144,11 +144,13 @@ structural syntax tree, scalar parser, type checker, LLVM emitter and
 formatter, written in Vita. Run `./selfhost/bootstrap.sh` to build the
 first stage, compile the self-hosted core, and reproduce it again from its
 own Vita source. The bootstrap checks that independent generations emit
-byte-identical LLVM IR and produce byte-identical native executables. After
-the first stage is built, the core uses its own frontend and emitter with
-Clang for native linking. It currently supports a checked integer, boolean
+byte-identical LLVM IR and produce byte-identical native executables. Set
+`VITA_BOOTSTRAP_CORE` to a compatible reproduced core to build subsequent core
+generations without Rust or Cargo. The core uses its own frontend and emitter
+with Clang for native linking. It currently supports a checked integer, boolean
 and immutable-string subset, including functions, branches, loops, shifts,
-ranges, file reads and process arguments. The production compiler supplies
+ranges, file reads, process arguments, local source imports and scalar
+shared-binding semantics. The production compiler supplies
 full-language features and optimization passes. Build `vitac-stage1` with
 `vitac -O2 selfhost/src/compiler_main.vita -o vitac-stage1` for the separate
 scalar frontend with IEEE floating-point operations, dynamic strings and

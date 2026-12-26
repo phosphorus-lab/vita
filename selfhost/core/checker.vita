@@ -155,6 +155,7 @@ fn k_format_count(n:str) -> usize {
 fn k_call(n:str,want:str,env:str,program:str) -> str {
     $name = c_text(n);
     $ret = k_builtin_result(name);
+    $user = ret == "";
     $args = c_a(n);
     $params:str = "";
     $special = name == "print" || name == "io::write" || name == "io::writeln" || name == "str::format";
@@ -189,7 +190,15 @@ fn k_call(n:str,want:str,env:str,program:str) -> str {
             expected = c_at(params,pat);
             pat = c_next(params,pat);
         }
-        $arg = k_expr(c_at(args,at),expected,env,program);
+        $raw = c_at(args,at);
+        $arg:str = "";
+        ? c_kind(raw) == "share" && user {
+            $var = k_expr(c_a(raw),expected,env,program);
+            $decl = k_find(env,c_text(var));
+            ? c_kind(decl) == "for" || c_kind(decl) == "for_inclusive" { k_error(raw,"cannot share range induction variable"); }
+            arg = k_checked(raw,c_ty(var),"",var,"","");
+        }
+        ! { arg = k_expr(raw,expected,env,program); }
         ? c_ty(arg) == "()" { k_error(arg,"unit argument"); }
         checked = c_cat(checked,c_pack(arg));
         at = c_next(args,at);
@@ -207,8 +216,11 @@ fn k_expr(n:str,want:str,env:str,program:str) -> str {
     ? kind == "name" {
         $decl = k_find(env,c_text(n));
         ? decl == "" { k_error(n,str::format("unknown name {}",c_text(n))); }
-        return k_checked(n,k_type(n,want,c_ty(decl)),c_slot(decl),"","","");
+        $origin:str = "";
+        ? c_kind(decl) == "param" { origin = "parameter"; }
+        return k_checked(n,k_type(n,want,c_ty(decl)),c_slot(decl),"","",origin);
     }
+    ? kind == "share" { k_error(n,"sharing requires assignment target or direct user function argument"); }
     ? kind == "call" { return k_call(n,want,env,program); }
     ? kind == "unary" {
         $op = c_text(n);
@@ -269,13 +281,16 @@ fn k_stmt(n:str,ret:str,env:str,program:str,looping:bool,tailok:bool) -> str {
         return k_checked(n,c_ty(value),c_num(c_pos(n)),value,"","");
     }
     ? kind == "assign" {
-        ? c_kind(c_a(n)) != "name" { k_error(n,"assignment requires variable"); }
-        $name = k_expr(c_a(n),"",env,program);
+        $target = c_a(n);
+        $sharing:str = "";
+        ? c_kind(target) == "share" { target = c_a(target); sharing = "shared"; }
+        ? c_kind(target) != "name" { k_error(n,"assignment requires variable"); }
+        $name = k_expr(target,"",env,program);
         $decl = k_find(env,c_text(name));
         ? c_kind(decl) == "for" || c_kind(decl) == "for_inclusive" { k_error(n,"cannot assign range induction variable"); }
         $value = k_expr(c_b(n),c_ty(name),env,program);
         ? c_text(n) != "=" && !k_int(c_ty(name)) { k_error(n,"compound assignment requires integers"); }
-        return k_checked(n,"()","",name,value,"");
+        return k_checked(n,"()","",name,value,sharing);
     }
     ? kind == "eval" { return k_checked(n,"()","",k_expr(c_a(n),"",env,program),"",""); }
     ? kind == "return" || kind == "tail" {
@@ -391,7 +406,7 @@ fn k_function(n:str,program:str) -> str {
     }
     $body = k_block(c_b(n),c_ty(n),env,program,false,true);
     ? c_ty(n) != "()" && !k_returns(body) { k_error(n,"function may fall through without return"); }
-    return k_checked(n,c_ty(n),"",env,body,"");
+    return k_checked(n,c_ty(n),"",env,body,c_c(n));
 }
 
 fn core_check(program:str) -> str {

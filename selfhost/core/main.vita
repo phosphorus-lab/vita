@@ -20,8 +20,7 @@ fn main() {
         c_fail("expected check or emit-llvm");
         return;
     }
-    $source: str = file::read(input);
-    $ast: str = core_parse(source);
+    $ast: str = core_load(input);
     $checked: str = core_check(ast);
     ? mode == "emit-llvm" { core_emit(checked); }
 }

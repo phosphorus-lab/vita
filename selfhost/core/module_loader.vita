@@ -1,0 +1,166 @@
+// Resolve local source modules before checking. Each file receives a private
+// symbol namespace and disjoint source positions, including across a diamond.
+fn m_path(path: str) -> str {
+    $out: str = "";
+    $at: usize = 0;
+    ? path.byte_len() > 0 && path.byte_at(0) == 47 { out = "/"; }
+    * at < path.byte_len() {
+        $end: usize = at;
+        * end < path.byte_len() && path.byte_at(end) != 47 { end += 1; }
+        $part = path.slice(at, end);
+        ? part != "" && part != "." {
+            ? out != "" && out != "/" { out = c_cat(out, "/"); }
+            out = c_cat(out, part);
+        }
+        at = end + 1;
+    }
+    return out;
+}
+fn m_directory(path: str) -> str {
+    $at = path.byte_len();
+    * at > 0 {
+        ? path.byte_at(at - 1) == 47 { return path.slice(0, at); }
+        at -= 1;
+    }
+    return "";
+}
+fn m_record(path: str, prefix: str, program: str) -> str {
+    return c_cat3(c_pack(path), c_pack(prefix), c_pack(program));
+}
+fn m_find(records: str, key: str) -> str {
+    $at: usize = 0;
+    * at < records.byte_len() {
+        $record = c_at(records, at);
+        ? c_field(record, 0) == key { return record; }
+        at = c_next(records, at);
+    }
+    return "";
+}
+fn m_imports(source: str, path: str) -> str {
+    $at: usize = 0;
+    $imports: str = "";
+    $depth: usize = 0;
+    * c_token(source, at) != "" {
+        $token = c_token(source, at);
+        ? depth == 0 && token == "#" {
+            $end = p_import(source, at);
+            at = c_after(source, at);
+            $name = c_token(source, at);
+            ? name != "stdlib" {
+                $relative = name;
+                at = c_after(source, at);
+                * c_token(source, at) == "::" {
+                    at = c_after(source, at);
+                    name = c_token(source, at);
+                    relative = c_cat3(relative, "/", name);
+                    at = c_after(source, at);
+                }
+                ? m_find(imports, name) != "" { c_fail(c_cat("duplicate import name ", name)); }
+                ? name == "io" || name == "file" || name == "process" || name == "str" || name == "i32" || name == "usize" {
+                    c_fail(c_cat("import conflicts with built-in namespace ", name));
+                }
+                imports = c_cat(imports, c_pack(c_cat(c_pack(name), c_pack(m_path(c_cat3(m_directory(path), relative, ".vita"))))));
+            }
+            at = end;
+            continue;
+        }
+        ? token == "{" { depth += 1; }
+        ? token == "}" { depth -= 1; }
+        at = c_after(source, at);
+    }
+    return imports;
+}
+fn m_call(name: str, prefix: str, aliases: str) -> str {
+    ? k_builtin_result(name) != "" { return name; }
+    $at: usize = 0;
+    * at + 1 < name.byte_len() {
+        ? name.byte_at(at) == 58 && name.byte_at(at + 1) == 58 {
+            $alias = name.slice(0, at);
+            $record = m_find(aliases, alias);
+            ? record == "" { c_fail(c_cat("unknown module ", alias)); }
+            $member = c_cat(c_field(record, 1), name.slice(at + 2, name.byte_len()));
+            $function = k_find(c_field(record, 2), member);
+            ? function == "" || c_c(function) != "public" {
+                c_fail(str::format("module {} has no public function {}", alias, name.slice(at + 2, name.byte_len())));
+            }
+            return member;
+        }
+        at += 1;
+    }
+    return c_cat(prefix, name);
+}
+fn m_list(list: str, prefix: str, aliases: str, offset: usize) -> str {
+    $at: usize = 0;
+    $out: str = "";
+    * at < list.byte_len() {
+        out = c_cat(out, c_pack(m_node(c_at(list, at), prefix, aliases, offset)));
+        at = c_next(list, at);
+    }
+    return out;
+}
+fn m_node(n: str, prefix: str, aliases: str, offset: usize) -> str {
+    ? n == "" { return ""; }
+    $kind = c_kind(n);
+    $name = c_text(n);
+    $a = c_a(n);
+    $b = c_b(n);
+    $c = c_c(n);
+    ? kind == "fn" {
+        ? m_find(aliases, name) != "" { c_fail(c_cat("import conflicts with declaration ", name)); }
+        ? k_builtin_result(name) != "" { c_fail(c_cat("duplicate function ", name)); }
+        name = c_cat(prefix, name);
+        a = m_list(a, prefix, aliases, offset);
+        b = m_node(b, prefix, aliases, offset);
+    }
+    !? kind == "call" || kind == "block" {
+        ? kind == "call" { name = m_call(name, prefix, aliases); }
+        a = m_list(a, prefix, aliases, offset);
+    }
+    !? kind != "name" && kind != "str" && kind != "int" && kind != "bool" && kind != "param" && kind != "break" && kind != "continue" {
+        a = m_node(a, prefix, aliases, offset);
+        b = m_node(b, prefix, aliases, offset);
+        ? kind == "if" || kind == "conditional" || kind == "for" || kind == "for_inclusive" {
+            c = m_node(c, prefix, aliases, offset);
+        }
+    }
+    return c_node(kind, name, c_pos(n) + offset, c_ty(n), c_slot(n), a, b, c);
+}
+// The result carries both the module table and the next unused source offset.
+fn m_read(path: str, graph: str, active: str, offset: usize, depth: usize) -> str {
+    ? m_find(graph, path) != "" { return c_pair(offset, graph); }
+    ? depth > 128 { c_fail("import nesting exceeds 128 modules"); }
+    ? m_find(active, path) != "" { c_fail(c_cat("cyclic import of ", path)); }
+    $source = file::read(path);
+    $program = core_parse(source);
+    $imports = m_imports(source, path);
+    $aliases: str = "";
+    $loaded = graph;
+    $next = offset;
+    $visiting = c_cat(active, c_pack(c_pack(path)));
+    $at: usize = 0;
+    * at < imports.byte_len() {
+        $import = c_at(imports, at);
+        $dependency = c_field(import, 1);
+        $result = m_read(dependency, loaded, visiting, next, depth + 1);
+        loaded = c_pair_value(result);
+        next = c_pair_pos(result);
+        $module = m_find(loaded, dependency);
+        aliases = c_cat(aliases, c_pack(m_record(c_field(import, 0), c_field(module, 1), c_field(module, 2))));
+        at = c_next(imports, at);
+    }
+    $prefix: str = "";
+    ? depth != 0 { prefix = str::format("m.{}.", next); }
+    ? depth != 0 || imports != "" { program = m_list(program, prefix, aliases, next); }
+    loaded = c_cat(loaded, c_pack(m_record(path, prefix, program)));
+    return c_pair(next + source.byte_len() + 1, loaded);
+}
+fn core_load(input: str) -> str {
+    $graph = c_pair_value(m_read(m_path(input), "", "", 0, 0));
+    $at: usize = 0;
+    $program: str = "";
+    * at < graph.byte_len() {
+        program = c_cat(program, c_field(c_at(graph, at), 2));
+        at = c_next(graph, at);
+    }
+    return program;
+}

@@ -14,6 +14,18 @@ From the repository root, with the production Vita compiler, Clang and LLVM
 ./selfhost/bootstrap.sh
 ```
 
+Once a compatible core is available, use it directly to build later generations
+without Cargo, Rust or the production compiler:
+
+```sh
+VITA_BOOTSTRAP_CORE="$PWD/target/selfhost/vitac-stage3" ./selfhost/bootstrap.sh
+```
+
+This route uses the previous core and Clang to build stage two, then repeats
+all fixed-point checks before publishing. The stage-one artifact is only built
+by the initial bootstrap route. The seed must support the syntax and runtime
+operations used by the new core source.
+
 The script produces the following artifacts in `target/selfhost/` (an optional
 output directory can be passed as its first argument):
 
@@ -35,11 +47,17 @@ concatenates unchanged Vita modules in a deterministic order with their
 standard-library imports; it does not translate or generate compiler logic.
 
 The core source lives in `core/common.vita` (lossless byte-offset lexer and
-packet arena), `core/parser.vita`, `core/checker.vita`, `core/emitter.vita`,
-`core/main.vita`, and the shared LLVM runtime source `src/stage_runtime.vita`.
-The checker finishes before the emitter writes IR. Dynamic immutable strings
-use owned, reference-counted storage; rebindings and function temporaries
-release their old references. Checked integer operations, shifts, UTF-8
+packet arena), `core/parser.vita`, `core/module_loader.vita`, `core/checker.vita`,
+`core/emitter.vita`, `core/cell_runtime.vita`, `core/main.vita`, and the shared
+LLVM runtime source `src/stage_runtime.vita`.
+The module loader resolves relative source imports, namespaces declarations
+and checks export visibility before checking the whole program. The checker
+finishes before the emitter writes IR. Scalar bindings use reference-counted
+cells, including dynamic immutable strings. Rebinding, explicit shared
+mutation, parameter grants and returned cells preserve shared-binding semantics.
+The emitter currently uses managed function arguments and results throughout,
+releasing temporary references as they are consumed and local cells at function
+exit. Scalar allocation elision remains to be implemented. Checked integer operations, shifts, UTF-8
 boundaries and stack exhaustion retain their runtime checks.
 
 Use the resulting core compiler without a production Vita compiler:
@@ -55,12 +73,16 @@ The verified core supports `i32`, `i64`, `u32`, `u64`, `usize`, `bool` and
 `str`, checked arithmetic, bitwise operations and shifts, scalar conversions,
 functions and recursion, lexical bindings, conditional expressions, branches,
 loops, inclusive/exclusive integer ranges, scalar output, positional string
-formatting, UTF-8 byte operations, file reads and process arguments. It targets
-hosted x86-64 GNU/Linux. It is a fixed-point bootstrap compiler for this subset.
-The production compiler still supplies full-language support, including floats,
-managed arrays and records, explicit shared mutation, generics, enums, classes,
-closures, general module resolution and planet linking, and its optimization
-passes. The core rejects syntax it has not implemented.
+formatting, UTF-8 byte operations, file reads and process arguments. Local
+imports (`#name;`, `#directory::name;`) resolve to `.vita` files relative to the
+importing file and expose `@fn` declarations through the final path segment.
+Repeated dependencies are linked once by their lexical path; cycles and
+private calls are rejected. It targets hosted x86-64 GNU/Linux. It is a
+fixed-point bootstrap compiler for this subset. The production compiler still
+supplies full-language support, including floats, managed arrays and records,
+generics, enums, classes, closures, general module resolution (including
+re-exports and planet linking), and its optimization passes. The core rejects
+syntax it has not implemented.
 
 The release workflow packages `vitac-stage2-x86_64-unknown-linux-gnu` from the
 reproduced stage-three executable with a SHA-256 checksum.

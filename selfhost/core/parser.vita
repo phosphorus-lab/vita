@@ -66,6 +66,12 @@ fn p_primary(s:str,pos:usize) -> str {
     $start = at;
     $node:str = "";
     ? tok == "" { p_error(at,"expected expression"); }
+    ? tok == "&" {
+        $namepos = c_token_start(s,c_after(s,at));
+        $name = p_name(s,namepos);
+        $var = c_node("name",name,namepos,"","","","","");
+        return c_pair(c_after(s,namepos),c_node("share","",start,"","",var,"",""));
+    }
     ? tok == "!" || tok == "-" {
         $pair = p_primary(s,c_after(s,at));
         return c_pair(c_pair_pos(pair),c_node("unary",tok,start,"","",c_pair_value(pair),"",""));
@@ -243,6 +249,16 @@ fn p_block(s:str,pos:usize) -> str {
 
 fn p_import(s:str,pos:usize) -> usize {
     $at = c_expect(s,pos,"#");
+    ? c_token(s,at) != "stdlib" {
+        $local = p_name(s,at);
+        at = c_after(s,at);
+        * c_token(s,at) == "::" {
+            at = c_after(s,at);
+            local = p_name(s,at);
+            at = c_after(s,at);
+        }
+        return c_expect(s,at,";");
+    }
     at = c_expect(s,at,"stdlib");
     at = c_expect(s,at,"::");
     $group = c_token(s,at) == "{";
@@ -260,7 +276,8 @@ fn p_import(s:str,pos:usize) -> usize {
 
 fn p_function(s:str,pos:usize) -> str {
     $at = c_token_start(s,pos);
-    ? c_token(s,at) == "@" { at = c_after(s,at); }
+    $visibility:str = "";
+    ? c_token(s,at) == "@" { at = c_after(s,at); visibility = "public"; }
     at = c_expect(s,at,"fn");
     $start = c_token_start(s,at);
     $name = p_name(s,at);
@@ -284,7 +301,7 @@ fn p_function(s:str,pos:usize) -> str {
         at = c_pair_pos(ret);
     }
     $body = p_block(s,at);
-    return c_pair(c_pair_pos(body),c_node("fn",name,start,ty,"",params,c_pair_value(body),""));
+    return c_pair(c_pair_pos(body),c_node("fn",name,start,ty,"",params,c_pair_value(body),visibility));
 }
 
 fn core_parse(source:str) -> str {
