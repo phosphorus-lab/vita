@@ -13,7 +13,11 @@ Build the self-hosted compiler with the current Vita compiler:
 ```sh
 vitac -O2 selfhost/src/compiler_main.vita -o vitac-stage1
 # Alternatively, inside selfhost/: venus build vitac-stage1 --release
+# The workspace artifact is target/venus/release/vitafmt--vitac-stage1
 ```
+
+The release workflow also packages the experimental compiler as
+`vitac-stage1-x86_64-unknown-linux-gnu` with a SHA-256 checksum.
 
 ```sh
 vitac-stage1 check selfhost/examples/scalars.vita
