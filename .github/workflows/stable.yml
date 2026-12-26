@@ -56,6 +56,16 @@ jobs:
           python3 .github/train/train.py download
           export VITAC="$RUNNER_TEMP/vita/vitac-x86_64-unknown-linux-gnu"
           venus="$RUNNER_TEMP/venus/venus-x86_64-unknown-linux-gnu"
+          formatter="$RUNNER_TEMP/vita/vitafmt-x86_64-unknown-linux-gnu"
+          if [[ -x "$formatter" ]]; then
+            compiler_version=$("$VITAC" --version)
+            test "$("$formatter" --version)" = "vitafmt ${compiler_version#vitac }"
+            printf '%s\n' 'fn main(){print(42);}' > "$RUNNER_TEMP/format.vita"
+            "$formatter" --write "$RUNNER_TEMP/format.vita"
+            "$formatter" --check "$RUNNER_TEMP/format.vita"
+            "$VITAC" -O2 "$RUNNER_TEMP/format.vita" -o "$RUNNER_TEMP/format"
+            test "$("$RUNNER_TEMP/format")" = 42
+          fi
           mkdir "$RUNNER_TEMP/pair"
           (cd "$RUNNER_TEMP/pair" && "$venus" new hello && cd hello && "$venus" check &&
            test "$("$venus" run)" = 'Hello from hello!' && "$venus" build --release &&

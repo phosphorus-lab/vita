@@ -89,15 +89,32 @@ def version(name):
 
 def stamp(name, new):
     old = version(name)
-    if new == old:
+    if new == old and name != "vita":
         return
     if name == "vita":
-        for p in [Path("Cargo.toml"), *Path("crates").glob("*/Cargo.toml")]:
-            s, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{new}"', p.read_text(), count=1)
+        if new != old:
+            for p in [Path("Cargo.toml"), *Path("crates").glob("*/Cargo.toml")]:
+                s, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{new}"', p.read_text(), count=1)
+                if not count:
+                    raise ValueError(p)
+                p.write_text(s)
+        formatter_manifest = Path("selfhost/venus.toml")
+        formatter_main = Path("selfhost/src/main.vita")
+        if formatter_manifest.exists() != formatter_main.exists():
+            raise ValueError("Incomplete formatter source")
+        if formatter_manifest.exists():
+            s, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{new}"',
+                               formatter_manifest.read_text(), count=1)
             if not count:
-                raise ValueError(p)
-            p.write_text(s)
-        run("cargo", "generate-lockfile", "--offline")
+                raise ValueError(formatter_manifest)
+            formatter_manifest.write_text(s)
+            s, count = re.subn(r'"vitafmt [0-9]+\.[0-9]+\.[0-9]+"', f'"vitafmt {new}"',
+                               formatter_main.read_text())
+            if count != 1:
+                raise ValueError("Unexpected formatter version string")
+            formatter_main.write_text(s)
+        if new != old:
+            run("cargo", "generate-lockfile", "--offline")
     else:
         p = Path("venus.toml")
         p.write_text(p.read_text().replace(f'version = "{old}"', f'version = "{new}"', 1))
@@ -223,13 +240,25 @@ def asset(name):
     return ("vitac" if name == "vita" else "venus") + "-x86_64-unknown-linux-gnu"
 
 
+FORMATTER = "vitafmt-x86_64-unknown-linux-gnu"
+
+
 def release_info(name, tag, sha, next_tag):
     r = api(f"repos/{gh_repo(name)}/releases/tags/{tag}")
-    a = {item["name"]: item for item in r["assets"]}
-    digest = a[asset(name)]["digest"]
-    if r["draft"] or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or asset(name) + ".sha256" not in a:
+    assets = {item["name"]: item for item in r["assets"]}
+
+    def checked_digest(filename):
+        digest = assets.get(filename, {}).get("digest")
+        if not digest or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or filename + ".sha256" not in assets:
+            raise RuntimeError(f"Incomplete release {name} {tag}: {filename}")
+        return digest
+
+    if r["draft"]:
         raise RuntimeError(f"Incomplete release {name} {tag}")
-    return dict(sha=sha, source=tag, tag=next_tag, digest=digest)
+    result = dict(sha=sha, source=tag, tag=next_tag, digest=checked_digest(asset(name)))
+    if name == "vita" and (FORMATTER in assets or FORMATTER + ".sha256" in assets):
+        result["formatter_digest"] = checked_digest(FORMATTER)
+    return result
 
 
 def blocked():
@@ -304,22 +333,51 @@ def record(plan, unchanged=False):
     run("git", "push", "origin", "refs/tags/" + tag)
 
 
+def verify_asset(directory, filename, expected=None):
+    file = directory / filename
+    with file.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if ((expected is not None and "sha256:" + digest != expected)
+            or (directory / (filename + ".sha256")).read_text().split() != [digest, filename]):
+        raise ValueError(f"Digest mismatch for {file}")
+    return file
+
+
+def package_assets(name, directory):
+    directory = Path(directory)
+    files = [asset(name)]
+    if name == "vita":
+        binary = (directory / FORMATTER).exists()
+        checksum = (directory / (FORMATTER + ".sha256")).exists()
+        if binary != checksum:
+            raise ValueError("Incomplete formatter asset pair")
+        if binary:
+            files.append(FORMATTER)
+    for filename in files:
+        verify_asset(directory, filename)
+    return [str(directory / (filename + suffix)) for filename in files for suffix in ("", ".sha256")]
+
+
 def download(name, item, directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    file = directory / asset(name)
-    run("gh", "release", "download", item["source"], "-R", gh_repo(name), "-D", str(directory), "-p", file.name, "-p", file.name + ".sha256")
-    with file.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
-    if "sha256:" + digest != item["digest"] or (directory / (file.name + ".sha256")).read_text().split() != [digest, file.name]:
-        raise ValueError(f"Digest mismatch for {file}")
-    file.chmod(0o755)
-    return file
+    filenames = {asset(name): item["digest"]}
+    if name == "vita":
+        if "formatter_digest" in item:
+            filenames[FORMATTER] = item["formatter_digest"]
+        elif (directory / FORMATTER).exists() or (directory / (FORMATTER + ".sha256")).exists():
+            raise ValueError("Unexpected formatter assets for a legacy release")
+    patterns = [argument for filename in filenames for argument in ("-p", filename, "-p", filename + ".sha256")]
+    run("gh", "release", "download", item["source"], "-R", gh_repo(name), "-D", str(directory), *patterns)
+    for filename, expected in filenames.items():
+        verify_asset(directory, filename, expected).chmod(0o755)
+    return directory / asset(name)
 
 
 def publish(name, tag, sha, directory, prerelease):
     if not prerelease and blocked():
         raise RuntimeError("Stable is on hold for an open release-blocker")
+    files = package_assets(name, directory)
     v = refs(name)
     existing = tags(v).get(tag)
     if existing and existing != sha:
@@ -327,7 +385,6 @@ def publish(name, tag, sha, directory, prerelease):
     if not existing:
         run("git", "push", "origin", f"{sha}:refs/tags/{tag}")
     if not published(name, tag):
-        files = [str(Path(directory) / (asset(name) + suffix)) for suffix in ("", ".sha256")]
         args = ["--prerelease", "--latest=false"] if prerelease else ["--latest"]
         # Resume an interrupted asset upload before making the release public.
         drafts = run("gh", "release", "list", "-R", gh_repo(name), "--limit", "100", "--json", "tagName,isDraft")
@@ -350,7 +407,8 @@ def promote(name):
     directory = Path(os.environ["RUNNER_TEMP"]) / "approved"
     download(name, item, directory)
     publish(name, item["tag"], item["sha"], directory, False)
-    if release_info(name, item["tag"], item["sha"], item["tag"])["digest"] != item["digest"]:
+    actual = release_info(name, item["tag"], item["sha"], item["tag"])
+    if any(actual.get(key) != item.get(key) for key in ("digest", "formatter_digest")):
         raise RuntimeError("Published bytes differ from the approved pair")
     push_branch("stable", stable, item["sha"])
 

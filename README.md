@@ -8,7 +8,7 @@ Nightly builds follow master, changed beta candidates ship weekly, and stable pa
 
 You need Rust and Cargo 1.95 or newer, Clang, and an archiver. The build works offline and uses no third-party Rust crates. Native conformance tests also require LLVM `opt`.
 
-On x86-64 GNU/Linux, install the current `master` compiler to `~/.local/bin` with curl. The installer downloads the source and builds a release executable locally. It requires the tools above plus curl and tar.
+On x86-64 GNU/Linux, install the current `master` compiler to `~/.local/bin` with curl. The installer downloads the source and builds release executables for `vitac` and, when included in the selected source revision, the self-hosted `vitafmt` formatter locally. It requires the tools above plus curl and tar.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/phosphorus-lab/vita/master/install.sh | sh
@@ -18,7 +18,7 @@ vitac --version
 
 Run the same command to update. Set `VITA_INSTALL_ROOT` to an absolute prefix to change the installation directory, or `VITA_REF` to a Git tag or commit to choose the compiler revision. For example, add `VITA_REF=v0.0.1` before `sh` on the right side of the pipe to build that tag.
 
-To install a published x86-64 GNU/Linux binary, select the latest release or set `VITA_RELEASE` to its tag. This mode verifies the SHA-256 checksum and installs the tested executable. The binaries are built on Ubuntu 24.04. Native compilation still requires Clang. For tags without binary assets, use the source installation above.
+To install a published x86-64 GNU/Linux binary, select the latest release or set `VITA_RELEASE` to its tag. This mode verifies the SHA-256 checksum of each tested executable and installs `vitac` and `vitafmt` when both are published. Older releases with only a compiler remain installable. The binaries are built on Ubuntu 24.04. Native compilation still requires Clang. For tags without binary assets, use the source installation above.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/phosphorus-lab/vita/master/install.sh | VITA_RELEASE=latest sh
