@@ -1,0 +1,227 @@
+// Pure scalar helpers used by the self-compiling compiler core.
+// Records and lists use length-prefixed UTF-8 packets. Every packet can contain
+// arbitrary text, including NUL, delimiters, comments and newlines.
+fn c_cat(a: str, b: str) -> str { return str::format("{}{}", a, b); }
+fn c_cat3(a: str, b: str, c: str) -> str { return c_cat(c_cat(a, b), c); }
+fn c_cat4(a: str, b: str, c: str, d: str) -> str { return c_cat(c_cat(a, b), c_cat(c, d)); }
+fn c_cat5(a: str, b: str, c: str, d: str, e: str) -> str { return c_cat(c_cat4(a, b, c, d), e); }
+fn c_num(n: usize) -> str { return str::format("{}", n); }
+fn c_fail(message: str) { process::error(c_cat("vita-stage2: ", message)); process::exit(2); }
+fn c_digit(b: usize) -> bool { return b >= 48usize && b <= 57usize; }
+fn c_name_start(b: usize) -> bool {
+    return b == 95usize || (b >= 65usize && b <= 90usize) || (b >= 97usize && b <= 122usize);
+}
+fn c_name_byte(b: usize) -> bool { return c_name_start(b) || c_digit(b); }
+fn c_is_name(s: str) -> bool {
+    ? s.byte_len() == 0usize { return false; }
+    return c_name_start(s.byte_at(0usize));
+}
+fn c_is_number(s: str) -> bool {
+    ? s.byte_len() == 0usize { return false; }
+    return c_digit(s.byte_at(0usize));
+}
+fn c_uint(s: str) -> usize {
+    ? s.byte_len() == 0usize { c_fail("expected decimal digits"); return 0usize; }
+    $i: usize = 0usize;
+    $n: usize = 0usize;
+    * i < s.byte_len() {
+        $b: usize = s.byte_at(i);
+        ? !c_digit(b) { c_fail("invalid decimal digits"); return 0usize; }
+        n = n * 10usize + (b - 48usize);
+        i += 1usize;
+    }
+    return n;
+}
+fn c_pack(s: str) -> str { return c_cat3(c_num(s.byte_len()), ":", s); }
+fn c_sep(s: str, pos: usize) -> usize {
+    $p: usize = pos;
+    * p < s.byte_len() {
+        ? s.byte_at(p) == 58usize { return p; }
+        ? !c_digit(s.byte_at(p)) { c_fail("invalid internal packet length"); return 0usize; }
+        p += 1usize;
+    }
+    c_fail("unterminated internal packet");
+    return 0usize;
+}
+fn c_next(s: str, pos: usize) -> usize {
+    $sep: usize = c_sep(s, pos);
+    $size: usize = c_uint(s.slice(pos, sep));
+    $end: usize = sep + 1usize + size;
+    ? end > s.byte_len() { c_fail("internal packet exceeds bounds"); return 0usize; }
+    return end;
+}
+fn c_at(s: str, pos: usize) -> str {
+    $sep: usize = c_sep(s, pos);
+    $size: usize = c_uint(s.slice(pos, sep));
+    $end: usize = sep + 1usize + size;
+    ? end > s.byte_len() { c_fail("internal packet exceeds bounds"); return ""; }
+    return s.slice(sep + 1usize, end);
+}
+fn c_field(record: str, index: usize) -> str {
+    $offset: usize = 0usize;
+    $i: usize = 0usize;
+    * i < index {
+        offset = c_next(record, offset);
+        i += 1usize;
+    }
+    return c_at(record, offset);
+}
+fn c_node(kind: str, text: str, pos: usize, ty: str, slot: str, a: str, b: str, c: str) -> str {
+    $head: str = c_cat4(c_pack(kind), c_pack(text), c_pack(c_num(pos)), c_pack(ty));
+    return c_cat(head, c_cat4(c_pack(slot), c_pack(a), c_pack(b), c_pack(c)));
+}
+fn c_kind(n: str) -> str { return c_field(n, 0usize); }
+fn c_text(n: str) -> str { return c_field(n, 1usize); }
+fn c_pos(n: str) -> usize { return c_uint(c_field(n, 2usize)); }
+fn c_ty(n: str) -> str { return c_field(n, 3usize); }
+fn c_slot(n: str) -> str { return c_field(n, 4usize); }
+fn c_a(n: str) -> str { return c_field(n, 5usize); }
+fn c_b(n: str) -> str { return c_field(n, 6usize); }
+fn c_c(n: str) -> str { return c_field(n, 7usize); }
+fn c_pair(pos: usize, node: str) -> str { return c_cat(c_pack(c_num(pos)), c_pack(node)); }
+fn c_pair_pos(pair: str) -> usize { return c_uint(c_field(pair, 0usize)); }
+fn c_pair_value(pair: str) -> str { return c_field(pair, 1usize); }
+
+fn c_token_start(source: str, pos: usize) -> usize {
+    $at: usize = pos;
+    $n: usize = source.byte_len();
+    * at < n {
+        $b: usize = source.byte_at(at);
+        ? b == 32usize || b == 9usize || b == 10usize || b == 13usize {
+            at += 1usize;
+            continue;
+        }
+        ? b == 47usize && at + 1usize < n {
+            $next: usize = source.byte_at(at + 1usize);
+            ? next == 47usize {
+                at += 2usize;
+                * at < n && source.byte_at(at) != 10usize { at += 1usize; }
+                continue;
+            }
+            ? next == 42usize {
+                $depth: usize = 1usize;
+                at += 2usize;
+                * at + 1usize < n && depth != 0usize {
+                    $a: usize = source.byte_at(at);
+                    $b2: usize = source.byte_at(at + 1usize);
+                    ? a == 47usize && b2 == 42usize { depth += 1usize; at += 2usize; }
+                    !? a == 42usize && b2 == 47usize { depth -= 1usize; at += 2usize; }
+                    ! { at += 1usize; }
+                }
+                ? depth != 0usize { c_fail("unterminated block comment"); return n; }
+                continue;
+            }
+        }
+        break;
+    }
+    return at;
+}
+fn c_pair_symbol(a: usize, b: usize) -> bool {
+    ? a == 58usize && b == 58usize { return true; }
+    ? a == 45usize && b == 62usize { return true; }
+    ? a == 33usize && b == 63usize { return true; }
+    ? a == 38usize && b == 38usize { return true; }
+    ? a == 124usize && b == 124usize { return true; }
+    ? a == 46usize && b == 46usize { return true; }
+    ? a == 60usize && b == 60usize { return true; }
+    ? a == 62usize && b == 62usize { return true; }
+    ? b == 61usize {
+        return a == 61usize || a == 33usize || a == 60usize || a == 62usize ||
+            a == 43usize || a == 45usize || a == 42usize || a == 47usize || a == 37usize;
+    }
+    return false;
+}
+fn c_symbol(b: usize) -> bool {
+    ? b == 35usize || b == 36usize || b == 64usize || b == 40usize || b == 41usize { return true; }
+    ? b == 123usize || b == 125usize || b == 91usize || b == 93usize || b == 63usize { return true; }
+    ? b == 33usize || b == 58usize || b == 59usize || b == 44usize || b == 46usize { return true; }
+    ? b == 61usize || b == 60usize || b == 62usize || b == 38usize || b == 124usize { return true; }
+    return b == 43usize || b == 45usize || b == 42usize || b == 47usize || b == 37usize || b == 94usize;
+}
+fn c_token_end(source: str, pos: usize) -> usize {
+    $start: usize = c_token_start(source, pos);
+    $n: usize = source.byte_len();
+    ? start == n { return n; }
+    $b: usize = source.byte_at(start);
+    $at: usize = start + 1usize;
+    ? c_name_start(b) || c_digit(b) {
+        * at < n && c_name_byte(source.byte_at(at)) { at += 1usize; }
+        return at;
+    }
+    ? b == 34usize {
+        * at < n {
+            $ch: usize = source.byte_at(at);
+            ? ch == 34usize { return at + 1usize; }
+            ? ch == 92usize { at += 2usize; }
+            ! { at += 1usize; }
+        }
+        c_fail("unterminated quoted string");
+        return n;
+    }
+    ? c_symbol(b) {
+        ? at < n && c_pair_symbol(b, source.byte_at(at)) {
+            at += 1usize;
+            ? b == 46usize && at < n && source.byte_at(at) == 61usize { at += 1usize; }
+        }
+        return at;
+    }
+    c_fail(c_cat("unsupported token at byte ", c_num(start)));
+    return n;
+}
+fn c_token(source: str, pos: usize) -> str {
+    $start: usize = c_token_start(source, pos);
+    return source.slice(start, c_token_end(source, start));
+}
+fn c_after(source: str, pos: usize) -> usize { return c_token_end(source, pos); }
+fn c_expect(source: str, pos: usize, expected: str) -> usize {
+    $found: str = c_token(source, pos);
+    ? found != expected {
+        c_fail(c_cat5("expected '", expected, "', found '", found, "'"));
+        return pos;
+    }
+    return c_after(source, pos);
+}
+fn c_decode(raw: str) -> str {
+    $end: usize = raw.byte_len() - 1usize;
+    $at: usize = 1usize;
+    $start: usize = at;
+    $out: str = "";
+    * at < end {
+        ? raw.byte_at(at) != 92usize { at += 1usize; continue; }
+        out = c_cat(out, raw.slice(start, at));
+        at += 1usize;
+        ? at >= end { c_fail("unterminated escape"); return ""; }
+        $b: usize = raw.byte_at(at);
+        $value: str = "";
+        ? b == 110usize { value = "\n"; }
+        !? b == 114usize { value = "\r"; }
+        !? b == 116usize { value = "\t"; }
+        !? b == 48usize { value = "\0"; }
+        !? b == 92usize { value = "\\"; }
+        !? b == 34usize { value = "\""; }
+        !? b == 39usize { value = "'"; }
+        ! { c_fail("unsupported string escape"); return ""; }
+        out = c_cat(out, value);
+        at += 1usize;
+        start = at;
+    }
+    return c_cat(out, raw.slice(start, end));
+}
+fn c_escape_range(text: str, start: usize, end: usize) -> str {
+    ? end - start > 64usize {
+        $mid: usize = start + (end - start) / 2usize;
+        return c_cat(c_escape_range(text, start, mid), c_escape_range(text, mid, end));
+    }
+    $digits: str = "0123456789ABCDEF";
+    $out: str = "";
+    $at: usize = start;
+    * at < end {
+        $b: usize = text.byte_at(at);
+        $upper: usize = b / 16usize;
+        $lower: usize = b % 16usize;
+        out = c_cat4(out, "\\", digits.slice(upper, upper + 1usize), digits.slice(lower, lower + 1usize));
+        at += 1usize;
+    }
+    return out;
+}
+fn c_escape(text: str) -> str { return c_escape_range(text, 0usize, text.byte_len()); }

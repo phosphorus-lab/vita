@@ -1,0 +1,416 @@
+fn k_error(n:str,msg:str) {
+    p_error(c_pos(n),msg);
+}
+
+fn k_int(ty:str) -> bool {
+    return ty == "i32" || ty == "i64" || ty == "u32" || ty == "u64" || ty == "usize";
+}
+
+fn k_find(list:str,name:str) -> str {
+    $at:usize = 0;
+    $res:str = "";
+    * at < list.byte_len() {
+        $n = c_at(list,at);
+        ? c_text(n) == name { res = n; }
+        at = c_next(list,at);
+    }
+    return res;
+}
+
+fn k_checked(n:str,ty:str,slot:str,a:str,b:str,c:str) -> str {
+    return c_node(c_kind(n),c_text(n),c_pos(n),ty,slot,a,b,c);
+}
+
+fn k_type(n:str,want:str,got:str) -> str {
+    ? want != "" && want != got { k_error(n,str::format("expected {}, got {}",want,got)); }
+    return got;
+}
+
+fn k_builtin_result(name:str) -> str {
+    ? name == "print" || name == "io::write" || name == "io::writeln" || name == "process::error" || name == "process::exit" { return "()"; }
+    ? name == "process::argc" || name == "i32::from" { return "i32"; }
+    ? name == "str::byte_len" || name == "str::byte_at" || name == "usize::from" { return "usize"; }
+    ? name == "process::arg" || name == "file::read" || name == "str::format" || name == "str::slice" { return "str"; }
+    return "";
+}
+
+fn k_hint(n:str,env:str,program:str) -> str {
+    $kind = c_kind(n);
+    ? kind == "name" {
+        $v = k_find(env,c_text(n));
+        ? v != "" { return c_ty(v); }
+    }
+    ? kind == "str" || kind == "bool" { return kind; }
+    ? kind == "int" {
+        $raw = c_text(n);
+        $at:usize = 0;
+        * at < raw.byte_len() {
+            $ch = raw.byte_at(at);
+            ? ch < 48 || ch > 57 {
+                $suffix = raw.slice(at,raw.byte_len());
+                ? k_int(suffix) { return suffix; }
+                return "";
+            }
+            at += 1;
+        }
+    }
+    ? kind == "call" {
+        $name = c_text(n);
+        $builtin = k_builtin_result(name);
+        ? builtin != "" { return builtin; }
+        $f = k_find(program,name);
+        ? f != "" { return c_ty(f); }
+    }
+    ? kind == "unary" {
+        ? c_text(n) == "!" { return "bool"; }
+        return k_hint(c_a(n),env,program);
+    }
+    ? kind == "conditional" {
+        $hint = k_hint(c_b(n),env,program);
+        ? hint != "" { return hint; }
+        return k_hint(c_c(n),env,program);
+    }
+    ? kind == "binary" {
+        $op = c_text(n);
+        ? op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" || op == "&&" || op == "||" { return "bool"; }
+        $a = k_hint(c_a(n),env,program);
+        ? a != "" { return a; }
+        return k_hint(c_b(n),env,program);
+    }
+    return "";
+}
+
+fn k_literal(n:str,want:str,negative:bool) -> str {
+    $raw = c_text(n);
+    $at:usize = 0;
+    * at < raw.byte_len() {
+        $ch = raw.byte_at(at);
+        ? ch < 48 || ch > 57 { break; }
+        at += 1;
+    }
+    $digits = raw.slice(0,at);
+    $suffix = raw.slice(at,raw.byte_len());
+    $ty = want;
+    ? suffix != "" {
+        ? !k_int(suffix) { k_error(n,"invalid integer suffix"); }
+        ty = k_type(n,want,suffix);
+    }
+    ? ty == "" { ty = "i32"; }
+    ? !k_int(ty) { k_error(n,"integer literal requires integer type"); }
+    ? negative && ty != "i32" && ty != "i64" { k_error(n,"negative unsigned literal"); }
+    $limit = "18446744073709551615";
+    ? ty == "i32" { limit = "2147483647"; ? negative { limit = "2147483648"; } }
+    !? ty == "i64" { limit = "9223372036854775807"; ? negative { limit = "9223372036854775808"; } }
+    !? ty == "u32" { limit = "4294967295"; }
+    $zero:usize = 0;
+    * zero + 1 < digits.byte_len() && digits.byte_at(zero) == 48 { zero += 1; }
+    digits = digits.slice(zero,digits.byte_len());
+    ? digits.byte_len() > limit.byte_len() { k_error(n,"integer literal out of range"); }
+    ? digits.byte_len() == limit.byte_len() {
+        $i:usize = 0;
+        * i < digits.byte_len() {
+            ? digits.byte_at(i) > limit.byte_at(i) { k_error(n,"integer literal out of range"); }
+            ? digits.byte_at(i) < limit.byte_at(i) { break; }
+            i += 1;
+        }
+    }
+    ? negative { digits = c_cat("-",digits); }
+    return c_node("int",digits,c_pos(n),ty,"","","","");
+}
+
+fn k_arity(args:str) -> usize {
+    $count:usize = 0;
+    $at:usize = 0;
+    * at < args.byte_len() { count += 1; at = c_next(args,at); }
+    return count;
+}
+
+fn k_builtin_params(name:str) -> str {
+    ? name == "process::arg" || name == "process::exit" || name == "usize::from" { return c_pack("i32"); }
+    ? name == "i32::from" { return c_pack("usize"); }
+    ? name == "process::error" || name == "file::read" || name == "str::byte_len" { return c_pack("str"); }
+    ? name == "str::byte_at" { return c_cat(c_pack("str"),c_pack("usize")); }
+    ? name == "str::slice" { return c_cat3(c_pack("str"),c_pack("usize"),c_pack("usize")); }
+    return "";
+}
+
+fn k_format_count(n:str) -> usize {
+    $s = c_text(n);
+    $at:usize = 0;
+    $slots:usize = 0;
+    * at < s.byte_len() {
+        $ch = s.byte_at(at);
+        ? ch == 123 || ch == 125 {
+            ? at + 1 >= s.byte_len() { k_error(n,"unmatched format brace"); }
+            $next = s.byte_at(at + 1);
+            ? ch == 123 && next == 125 { slots += 1; }
+            !? ch != next { k_error(n,"unsupported format field"); }
+            at += 1;
+        }
+        at += 1;
+    }
+    return slots;
+}
+
+fn k_call(n:str,want:str,env:str,program:str) -> str {
+    $name = c_text(n);
+    $ret = k_builtin_result(name);
+    $args = c_a(n);
+    $params:str = "";
+    $special = name == "print" || name == "io::write" || name == "io::writeln" || name == "str::format";
+    ? ret != "" { params = k_builtin_params(name); }
+    ! {
+        $f = k_find(program,name);
+        ? f == "" { k_error(n,str::format("unknown function {}",name)); }
+        ret = c_ty(f);
+        $p = c_a(f);
+        $i:usize = 0;
+        * i < p.byte_len() {
+            params = c_cat(params,c_pack(c_ty(c_at(p,i))));
+            i = c_next(p,i);
+        }
+    }
+    $count = k_arity(args);
+    ? !special && count != k_arity(params) { k_error(n,"wrong argument count"); }
+    ? name == "print" || name == "io::write" { ? count != 1 { k_error(n,"wrong output argument count"); } }
+    ? name == "io::writeln" && count > 1 { k_error(n,"wrong output argument count"); }
+    ? name == "str::format" {
+        ? count == 0 { k_error(n,"missing format string"); }
+        $format = c_at(args,0);
+        ? c_kind(format) != "str" { k_error(n,"format requires literal string"); }
+        ? k_format_count(format) + 1 != count { k_error(n,"wrong format argument count"); }
+    }
+    $at:usize = 0;
+    $pat:usize = 0;
+    $checked:str = "";
+    * at < args.byte_len() {
+        $expected:str = "";
+        ? !special {
+            expected = c_at(params,pat);
+            pat = c_next(params,pat);
+        }
+        $arg = k_expr(c_at(args,at),expected,env,program);
+        ? c_ty(arg) == "()" { k_error(arg,"unit argument"); }
+        checked = c_cat(checked,c_pack(arg));
+        at = c_next(args,at);
+    }
+    ret = k_type(n,want,ret);
+    return k_checked(n,ret,"",checked,"","");
+}
+
+fn k_expr(n:str,want:str,env:str,program:str) -> str {
+    $kind = c_kind(n);
+    ? kind == "int" { return k_literal(n,want,false); }
+    ? kind == "str" || kind == "bool" {
+        return k_checked(n,k_type(n,want,kind),"","","","");
+    }
+    ? kind == "name" {
+        $decl = k_find(env,c_text(n));
+        ? decl == "" { k_error(n,str::format("unknown name {}",c_text(n))); }
+        return k_checked(n,k_type(n,want,c_ty(decl)),c_slot(decl),"","","");
+    }
+    ? kind == "call" { return k_call(n,want,env,program); }
+    ? kind == "unary" {
+        $op = c_text(n);
+        $child = c_a(n);
+        ? op == "-" && c_kind(child) == "int" {
+            $literal = k_literal(child,want,true);
+            return c_node("int",c_text(literal),c_pos(n),c_ty(literal),"","","","");
+        }
+        ? op == "!" {
+            $arg = k_expr(child,"bool",env,program);
+            return k_checked(n,k_type(n,want,"bool"),"",arg,"","");
+        }
+        $arg = k_expr(child,want,env,program);
+        ? c_ty(arg) != "i32" && c_ty(arg) != "i64" { k_error(n,"negation requires signed integer"); }
+        return k_checked(n,c_ty(arg),"",arg,"","");
+    }
+    ? kind == "binary" {
+        $op = c_text(n);
+        $a = c_a(n);
+        $b = c_b(n);
+        $cmp = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
+        $logic = op == "&&" || op == "||";
+        $expected = want;
+        ? cmp { expected = ""; }
+        ? logic { expected = "bool"; }
+        ? expected == "" { expected = k_hint(a,env,program); }
+        ? expected == "" { expected = k_hint(b,env,program); }
+        $left = k_expr(a,expected,env,program);
+        $right = k_expr(b,c_ty(left),env,program);
+        $ty = c_ty(left);
+        ? !cmp && !logic && !k_int(ty) { k_error(n,"arithmetic requires integers"); }
+        ? cmp {
+            ? op != "==" && op != "!=" && !k_int(ty) { k_error(n,"ordering requires integers"); }
+            ? ty == "()" { k_error(n,"unit comparison"); }
+            ty = "bool";
+        }
+        return k_checked(n,k_type(n,want,ty),"",left,right,"");
+    }
+    ? kind == "conditional" {
+        $cond = k_expr(c_a(n),"bool",env,program);
+        $expected = want;
+        ? expected == "" { expected = k_hint(c_b(n),env,program); }
+        ? expected == "" { expected = k_hint(c_c(n),env,program); }
+        $yes = k_expr(c_b(n),expected,env,program);
+        $no = k_expr(c_c(n),c_ty(yes),env,program);
+        ? c_ty(yes) == "()" { k_error(n,"conditional requires scalar branches"); }
+        return k_checked(n,c_ty(yes),"",cond,yes,no);
+    }
+    k_error(n,"unsupported expression");
+    return "";
+}
+
+fn k_stmt(n:str,ret:str,env:str,program:str,looping:bool,tailok:bool) -> str {
+    $kind = c_kind(n);
+    ? kind == "bind" {
+        $value = k_expr(c_a(n),c_ty(n),env,program);
+        ? c_ty(value) == "()" { k_error(n,"unit binding"); }
+        return k_checked(n,c_ty(value),c_num(c_pos(n)),value,"","");
+    }
+    ? kind == "assign" {
+        ? c_kind(c_a(n)) != "name" { k_error(n,"assignment requires variable"); }
+        $name = k_expr(c_a(n),"",env,program);
+        $decl = k_find(env,c_text(name));
+        ? c_kind(decl) == "for" || c_kind(decl) == "for_inclusive" { k_error(n,"cannot assign range induction variable"); }
+        $value = k_expr(c_b(n),c_ty(name),env,program);
+        ? c_text(n) != "=" && !k_int(c_ty(name)) { k_error(n,"compound assignment requires integers"); }
+        return k_checked(n,"()","",name,value,"");
+    }
+    ? kind == "eval" { return k_checked(n,"()","",k_expr(c_a(n),"",env,program),"",""); }
+    ? kind == "return" || kind == "tail" {
+        ? kind == "tail" && !tailok { k_error(n,"tail expression only allowed in function body"); }
+        $expr = c_a(n);
+        ? expr != "" { expr = k_expr(expr,ret,env,program); }
+        !? ret != "()" { k_error(n,"missing return value"); }
+        return k_checked(n,ret,"",expr,"","");
+    }
+    ? kind == "if" {
+        $cond = k_expr(c_a(n),"bool",env,program);
+        $yes = k_block(c_b(n),ret,env,program,looping,false);
+        $no = c_c(n);
+        ? no != "" {
+            ? c_kind(no) == "if" { no = k_stmt(no,ret,env,program,looping,false); }
+            ! { no = k_block(no,ret,env,program,looping,false); }
+        }
+        return k_checked(n,"()","",cond,yes,no);
+    }
+    ? kind == "for" || kind == "for_inclusive" {
+        $ty = k_hint(c_a(n),env,program);
+        ? ty == "" { ty = k_hint(c_b(n),env,program); }
+        ? ty == "" { ty = "i32"; }
+        ? !k_int(ty) { k_error(n,"range endpoints must be integers"); }
+        $first = k_expr(c_a(n),ty,env,program);
+        $last = k_expr(c_b(n),ty,env,program);
+        $decl = k_checked(n,ty,c_num(c_pos(n)),"","","");
+        $body = k_block(c_c(n),ret,c_cat(env,c_pack(decl)),program,true,false);
+        return k_checked(n,ty,c_slot(decl),first,last,body);
+    }
+    ? kind == "while" {
+        $cond = c_a(n);
+        ? cond != "" { cond = k_expr(cond,"bool",env,program); }
+        $body = k_block(c_b(n),ret,env,program,true,false);
+        return k_checked(n,"()","",cond,body,"");
+    }
+    ? kind == "break" || kind == "continue" {
+        ? !looping { k_error(n,"loop control outside loop"); }
+        return k_checked(n,"()","","","","");
+    }
+    k_error(n,"unsupported statement");
+    return "";
+}
+
+fn k_block(n:str,ret:str,outer:str,program:str,looping:bool,tailok:bool) -> str {
+    $env = outer;
+    $local:str = "";
+    $checked:str = "";
+    $stmts = c_a(n);
+    $at:usize = 0;
+    * at < stmts.byte_len() {
+        $item = k_stmt(c_at(stmts,at),ret,env,program,looping,tailok);
+        ? c_kind(item) == "bind" {
+            ? k_find(local,c_text(item)) != "" { k_error(item,"duplicate local variable"); }
+            local = c_cat(local,c_pack(item));
+            env = c_cat(env,c_pack(item));
+        }
+        checked = c_cat(checked,c_pack(item));
+        at = c_next(stmts,at);
+    }
+    return k_checked(n,"()","",checked,"","");
+}
+
+fn k_breaks(n:str) -> bool {
+    $kind = c_kind(n);
+    ? kind == "break" { return true; }
+    ? kind == "if" {
+        ? k_breaks(c_b(n)) { return true; }
+        return c_c(n) != "" && k_breaks(c_c(n));
+    }
+    ? kind == "block" {
+        $list = c_a(n);
+        $at:usize = 0;
+        * at < list.byte_len() {
+            $stmt = c_at(list,at);
+            ? k_breaks(stmt) { return true; }
+            ? k_returns(stmt) { return false; }
+            at = c_next(list,at);
+        }
+    }
+    return false;
+}
+
+fn k_returns(n:str) -> bool {
+    $kind = c_kind(n);
+    ? kind == "return" || kind == "tail" { return true; }
+    ? kind == "while" && c_a(n) == "" { return !k_breaks(c_b(n)); }
+    ? kind == "if" {
+        ? c_c(n) == "" { return false; }
+        return k_returns(c_b(n)) && k_returns(c_c(n));
+    }
+    ? kind == "block" {
+        $stmts = c_a(n);
+        $at:usize = 0;
+        * at < stmts.byte_len() {
+            ? k_returns(c_at(stmts,at)) { return true; }
+            at = c_next(stmts,at);
+        }
+    }
+    return false;
+}
+
+fn k_function(n:str,program:str) -> str {
+    $params = c_a(n);
+    $env:str = "";
+    $at:usize = 0;
+    * at < params.byte_len() {
+        $param = c_at(params,at);
+        ? c_ty(param) == "()" { k_error(param,"unit parameter"); }
+        ? k_find(env,c_text(param)) != "" { k_error(param,"duplicate parameter"); }
+        env = c_cat(env,c_pack(k_checked(param,c_ty(param),c_num(c_pos(param)),"","","")));
+        at = c_next(params,at);
+    }
+    $body = k_block(c_b(n),c_ty(n),env,program,false,true);
+    ? c_ty(n) != "()" && !k_returns(body) { k_error(n,"function may fall through without return"); }
+    return k_checked(n,c_ty(n),"",env,body,"");
+}
+
+fn core_check(program:str) -> str {
+    $at:usize = 0;
+    $names:str = "";
+    $res:str = "";
+    * at < program.byte_len() {
+        $f = c_at(program,at);
+        ? k_find(names,c_text(f)) != "" || k_builtin_result(c_text(f)) != "" { k_error(f,"duplicate function"); }
+        names = c_cat(names,c_pack(f));
+        at = c_next(program,at);
+    }
+    $entry = k_find(names,"main");
+    ? entry == "" { c_fail("missing main()"); }
+    ? c_ty(entry) != "()" || c_a(entry) != "" { k_error(entry,"main must be main()"); }
+    at = 0;
+    * at < program.byte_len() {
+        res = c_cat(res,c_pack(k_function(c_at(program,at),program)));
+        at = c_next(program,at);
+    }
+    return res;
+}

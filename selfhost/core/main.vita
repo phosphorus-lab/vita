@@ -1,0 +1,27 @@
+// This native compiler does its own lexing, checking and LLVM emission.
+// The assembler/linker runs outside it so emit-llvm does not need other tools.
+fn main() {
+    $argc: i32 = process::argc();
+    ? argc == 2 && process::arg(1) == "--version" {
+        io::writeln("vitac-stage2 0.0.2");
+        return;
+    }
+    ? argc != 2 && argc != 3 {
+        c_fail("usage: vitac-stage2 [check|emit-llvm] source.vita");
+        return;
+    }
+    $mode: str = "emit-llvm";
+    $input: str = process::arg(1);
+    ? argc == 3 {
+        mode = input;
+        input = process::arg(2);
+    }
+    ? mode != "check" && mode != "emit-llvm" {
+        c_fail("expected check or emit-llvm");
+        return;
+    }
+    $source: str = file::read(input);
+    $ast: str = core_parse(source);
+    $checked: str = core_check(ast);
+    ? mode == "emit-llvm" { core_emit(checked); }
+}

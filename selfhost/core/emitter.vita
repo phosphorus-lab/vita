@@ -1,0 +1,466 @@
+fn e_line(s: str) { io::writeln(s); }
+fn e_type(t: str) -> str {
+    ? t == "str" { return "{ ptr, i64 }"; }
+    ? t == "bool" { return "i1"; }
+    ? t == "i32" || t == "u32" { return "i32"; }
+    ? t == "void" || t == "" || t == "unit" || t == "()" { return "void"; }
+    return "i64";
+}
+fn e_signed(t: str) -> bool { return t == "i32" || t == "i64"; }
+fn e_v(n: str) -> str { return c_cat("%v", c_num(c_pos(n))); }
+fn e_id(n: str) -> str { return c_num(c_pos(n)); }
+fn e_lab(prefix: str, n: str) -> str { return c_cat(prefix, e_id(n)); }
+fn e_slot(n: str) -> str { return c_cat("%s", c_slot(n)); }
+fn e_label(s: str) { e_line(c_cat(s, ":")); }
+fn e_br(s: str) { e_line(c_cat("  br label %", s)); }
+fn e_branch(v: str, y: str, n: str) { e_line(str::format("  br i1 {}, label %{}, label %{}", v, y, n)); }
+fn e_drop(v: str, ty: str) {
+    ? ty == "str" { e_line(str::format("  call void @vita_str_release({} {})", e_type(ty), v)); }
+}
+fn e_retain(v: str) { e_line(str::format("  call void @vita_str_retain({} {})", e_type("str"), v)); }
+fn e_ins(v: str, value: str) { e_line(str::format("  {} = {}", v, value)); }
+fn e_literal(n: str) {
+    $s: str = c_text(n);
+    e_line(str::format("@.lit{} = private unnamed_addr constant [{} x i8] c\"{}\"", e_id(n), s.byte_len(), c_escape(s)));
+}
+fn e_globals(n: str) {
+    ? n == "" { return; }
+    $kind: str = c_kind(n);
+    ? kind == "str" { e_literal(n); return; }
+    ? kind == "fn" { e_globals(c_b(n)); return; }
+    ? kind == "block" || kind == "call" {
+        $list: str = c_a(n);
+        $at: usize = 0;
+        * at < list.byte_len() { e_globals(c_at(list, at)); at = c_next(list, at); }
+        return;
+    }
+    ? kind == "name" || kind == "int" || kind == "bool" || kind == "param" || kind == "break" || kind == "continue" { return; }
+    e_globals(c_a(n)); e_globals(c_b(n)); e_globals(c_c(n));
+}
+fn e_slots(n: str) -> str {
+    ? n == "" { return ""; }
+    $kind: str = c_kind(n);
+    ? kind == "bind" || kind == "param" { return c_pack(n); }
+    ? kind == "for" || kind == "for_inclusive" { return c_cat(c_pack(n), e_slots(c_c(n))); }
+    ? kind == "block" {
+        $l: str = c_a(n);
+        $i: usize = 0;
+        $r: str = "";
+        * i < l.byte_len() { r = c_cat(r, e_slots(c_at(l, i))); i = c_next(l, i); }
+        return r;
+    }
+    ? kind == "if" || kind == "while" { return c_cat(e_slots(c_b(n)), e_slots(c_c(n))); }
+    return "";
+}
+fn e_cleanup(slots: str, suffix: str) {
+    $i: usize = 0;
+    * i < slots.byte_len() {
+        $n: str = c_at(slots, i);
+        ? c_ty(n) == "str" {
+            $v: str = str::format("%drop{}_{}", suffix, c_slot(n));
+            e_ins(v, str::format("load {}, ptr {}", e_type("str"), e_slot(n)));
+            e_drop(v, "str");
+        }
+        i = c_next(slots, i);
+    }
+}
+fn e_store(n: str, v: str, ty: str, suffix: str) {
+    ? ty == "str" {
+        $old: str = c_cat("%old", suffix);
+        e_ins(old, str::format("load {}, ptr {}", e_type(ty), e_slot(n)));
+        e_drop(old, "str");
+    }
+    e_line(str::format("  store {} {}, ptr {}", e_type(ty), v, e_slot(n)));
+}
+fn e_guard(bad: str, prefix: str, msg: str, len: usize) {
+    $fail: str = c_cat(prefix, "bad");
+    $ok: str = c_cat(prefix, "ok");
+    e_branch(bad, fail, ok);
+    e_label(fail);
+    e_line(str::format("  call void @vita_fail(ptr {}, i64 {})", msg, len));
+    e_line("  unreachable");
+    e_label(ok);
+}
+fn e_arith(op: str, ty: str, l: str, r: str, v: str, id: str) {
+    $t: str = e_type(ty);
+    $stem: str = "s";
+    ? !e_signed(ty) { stem = "u"; }
+    ? op == "+" || op == "-" || op == "*" {
+        $opcode: str = "add";
+        ? op == "-" { opcode = "sub"; }
+        ? op == "*" { opcode = "mul"; }
+        $pair: str = c_cat("%pair", id);
+        $bad: str = c_cat("%bad", id);
+        $pt: str = str::format("{{ {}, i1 }}", t);
+        e_ins(pair, str::format("call {} @llvm.{}{}.with.overflow.{}({} {}, {} {})", pt, stem, opcode, t, t, l, t, r));
+        e_ins(v, str::format("extractvalue {} {}, 0", pt, pair));
+        e_ins(bad, str::format("extractvalue {} {}, 1", pt, pair));
+        e_guard(bad, c_cat("arith", id), "@.core.overflow", 17);
+        return;
+    }
+    ? op == "/" || op == "%" {
+        $zero: str = c_cat("%zero", id);
+        e_ins(zero, str::format("icmp eq {} {}, 0", t, r));
+        e_guard(zero, c_cat("zero", id), "@.core.zero", 17);
+        ? e_signed(ty) {
+            $min: str = "-9223372036854775808";
+            ? t == "i32" { min = "-2147483648"; }
+            $m: str = c_cat("%min", id);
+            $neg: str = c_cat("%neg", id);
+            $bad: str = c_cat("%ov", id);
+            e_ins(m, str::format("icmp eq {} {}, {}", t, l, min));
+            e_ins(neg, str::format("icmp eq {} {}, -1", t, r));
+            e_ins(bad, str::format("and i1 {}, {}", m, neg));
+            e_guard(bad, c_cat("div", id), "@.core.overflow", 17);
+        }
+        $code: str = "div";
+        ? op == "%" { code = "rem"; }
+        e_ins(v, str::format("{}{} {} {}, {}", stem, code, t, l, r));
+        return;
+    }
+    ? op == "<<" || op == ">>" {
+        $bits: str = "64";
+        ? t == "i32" { bits = "32"; }
+        $bad: str = c_cat("%shiftbad", id);
+        e_ins(bad, str::format("icmp uge {} {}, {}", t, r, bits));
+        e_guard(bad, c_cat("shift", id), "@.core.shift", 25);
+        $code: str = "shl";
+        ? op == ">>" {
+            code = "lshr";
+            ? e_signed(ty) { code = "ashr"; }
+        }
+        e_ins(v, str::format("{} {} {}, {}", code, t, l, r));
+        return;
+    }
+    $kind: str = "";
+    ? op == "&" { kind = "and"; }
+    ? op == "|" { kind = "or"; }
+    ? op == "^" { kind = "xor"; }
+    ? kind != "" { e_ins(v, str::format("{} {} {}, {}", kind, t, l, r)); return; }
+    ? ty == "str" {
+        $eq: str = v;
+        ? op == "!=" { eq = c_cat("%eq", id); }
+        e_ins(eq, str::format("call i1 @vita_str_eq({} {}, {} {})", t, l, t, r));
+        ? op == "!=" { e_ins(v, c_cat("xor i1 true, ", eq)); }
+        e_drop(l, ty); e_drop(r, ty); return;
+    }
+    ? op == "==" { kind = "eq"; }
+    ? op == "!=" { kind = "ne"; }
+    ? op == "<" { kind = c_cat(stem, "lt"); }
+    ? op == "<=" { kind = c_cat(stem, "le"); }
+    ? op == ">" { kind = c_cat(stem, "gt"); }
+    ? op == ">=" { kind = c_cat(stem, "ge"); }
+    ? kind == "" { c_fail(c_cat("unsupported core operator ", op)); }
+    e_ins(v, str::format("icmp {} {} {}, {}", kind, t, l, r));
+}
+fn e_numstr(n: str, output: str, suffix: str) {
+    $t: str = c_ty(n);
+    $v: str = e_v(n);
+    ? t == "str" { e_ins(output, str::format("select i1 true, {} {}, {} {}", e_type(t), v, e_type(t), v)); e_retain(output); return; }
+    ? t == "bool" { e_ins(output, c_cat3("call { ptr, i64 } @vita_str_bool(i1 ", v, ")")); return; }
+    ? e_type(t) == "i32" {
+        $wide: str = c_cat("%wide", suffix);
+        $cast: str = "zext";
+        ? e_signed(t) { cast = "sext"; }
+        e_ins(wide, str::format("{} i32 {} to i64", cast, v));
+        v = wide;
+    }
+    $signed: str = "false";
+    ? e_signed(t) { signed = "true"; }
+    e_ins(output, str::format("call {{ ptr, i64 }} @vita_str_num(i64 {}, i1 {})", v, signed));
+}
+fn e_concat(acc: str, part: str, result: str) {
+    e_ins(result, str::format("call {{ ptr, i64 }} @vita_str_concat({{ ptr, i64 }} {}, {{ ptr, i64 }} {})", acc, part));
+    e_drop(acc, "str"); e_drop(part, "str");
+}
+fn e_format(n: str, args: str) {
+    $first: str = c_at(args, 0);
+    $s: str = c_text(first);
+    $a: usize = c_next(args, 0);
+    $at: usize = 0;
+    $id: str = e_id(n);
+    $acc: str = c_cat("%format", id);
+    e_ins(acc, "insertvalue { ptr, i64 } zeroinitializer, i64 0, 1");
+    * at < s.byte_len() {
+        $start: usize = at;
+        $ch: usize = s.byte_at(at);
+        $part: str = str::format("%part{}_{}", id, at);
+        $out: str = str::format("%formatted{}_{}", id, at);
+        ? ch == 123 && at + 1 < s.byte_len() && s.byte_at(at + 1) == 125 {
+            e_numstr(c_at(args, a), part, str::format("{}_{}", id, at));
+            a = c_next(args, a);
+            at = at + 2;
+        } ! {
+            ? ch == 123 || ch == 125 { at = at + 1; start = at; }
+            at = at + 1;
+            * at < s.byte_len() && s.byte_at(at) != 123 && s.byte_at(at) != 125 { at = at + 1; }
+            e_ins(part, str::format("call {{ ptr, i64 }} @vita_str_slice({{ ptr, i64 }} {}, i64 {}, i64 {})", e_v(first), start, at));
+        }
+        e_concat(acc, part, out);
+        acc = out;
+    }
+    e_ins(e_v(n), str::format("select i1 true, {{ ptr, i64 }} {}, {{ ptr, i64 }} {}", acc, acc));
+}
+fn e_call(n: str) {
+    $name: str = c_text(n);
+    $args: str = c_a(n);
+    $at: usize = 0;
+    $argv: str = "";
+    * at < args.byte_len() {
+        $arg: str = c_at(args, at);
+        e_expr(arg);
+        ? argv != "" { argv = c_cat(argv, ", "); }
+        argv = c_cat(argv, str::format("{} {}", e_type(c_ty(arg)), e_v(arg)));
+        at = c_next(args, at);
+    }
+    $builtin: str = "";
+    ? name == "str::format" { e_format(n, args); builtin = "done"; }
+    ? name == "i32::from" {
+        $arg: str = e_v(c_at(args, 0));
+        $bad: str = c_cat("%castbad", e_id(n));
+        e_ins(bad, str::format("icmp ugt i64 {}, 2147483647", arg));
+        e_guard(bad, c_cat("cast", e_id(n)), "@.core.overflow", 17);
+        e_ins(e_v(n), str::format("trunc i64 {} to i32", arg));
+        builtin = "done";
+    }
+    ? name == "usize::from" {
+        $arg: str = e_v(c_at(args, 0));
+        $bad: str = c_cat("%castbad", e_id(n));
+        e_ins(bad, str::format("icmp slt i32 {}, 0", arg));
+        e_guard(bad, c_cat("cast", e_id(n)), "@.core.overflow", 17);
+        e_ins(e_v(n), str::format("zext i32 {} to i64", arg));
+        builtin = "done";
+    }
+    ? name == "str::byte_len" { builtin = "vita_str_len"; }
+    ? name == "str::byte_at" { builtin = "vita_str_byte_at"; }
+    ? name == "str::slice" { builtin = "vita_str_slice"; }
+    ? name == "file::read" { builtin = "vita_file_read"; }
+    ? name == "process::arg" { builtin = "vita_process_arg"; }
+    ? name == "process::argc" { builtin = "vita_process_argc"; }
+    ? name == "process::error" { builtin = "vita_process_error"; }
+    ? name == "process::exit" { builtin = "vita_process_exit"; }
+    ? name == "io::write" || name == "io::writeln" || name == "print" {
+        $printed: str = c_cat("%printed", e_id(n));
+        $newline: str = "true";
+        ? name == "io::write" { newline = "false"; }
+        ? args != "" {
+            $arg: str = c_at(args, 0);
+            e_numstr(arg, printed, c_cat("print", e_id(n)));
+            e_line(str::format("  call void @vita_write_text({{ ptr, i64 }} {}, i1 {})", printed, newline));
+            e_drop(printed, "str");
+        } ! { e_line("  call void @vita_write_text({ ptr, i64 } zeroinitializer, i1 true)"); }
+        builtin = "done";
+    }
+    ? builtin != "done" {
+        $callee: str = builtin;
+        ? callee == "" { callee = c_cat("core_", name); }
+        $t: str = e_type(c_ty(n));
+        $call: str = str::format("call {} @{}({})", t, callee, argv);
+        ? t == "void" { e_line(c_cat("  ", call)); }
+        ! { e_ins(e_v(n), call); }
+    }
+    ? builtin != "" {
+        at = 0;
+        * at < args.byte_len() {
+            $arg: str = c_at(args, at);
+            e_drop(e_v(arg), c_ty(arg));
+            at = c_next(args, at);
+        }
+    }
+}
+fn e_expr(n: str) {
+    $id: str = e_id(n);
+    $kind: str = c_kind(n);
+    $t: str = e_type(c_ty(n));
+    $v: str = e_v(n);
+    $a: str = c_a(n);
+    $b: str = c_b(n);
+    $c: str = c_c(n);
+    $end: str = c_cat("x", id);
+    e_br(c_cat("e", id)); e_label(c_cat("e", id));
+    ? kind == "int" || kind == "bool" {
+        e_ins(v, str::format("select i1 true, {} {}, {} {}", t, c_text(n), t, c_text(n)));
+    } !? kind == "str" {
+        $ptr: str = c_cat("%litptr", id);
+        e_ins(ptr, str::format("insertvalue {{ ptr, i64 }} zeroinitializer, ptr @.lit{}, 0", id));
+        e_ins(v, str::format("insertvalue {{ ptr, i64 }} {}, i64 {}, 1", ptr, c_text(n).byte_len()));
+    } !? kind == "name" {
+        e_ins(v, str::format("load {}, ptr {}", t, e_slot(n)));
+        ? t == e_type("str") { e_retain(v); }
+    } !? kind == "call" { e_call(n); }
+    !? kind == "unary" {
+        e_expr(a);
+        ? c_text(n) == "!" { e_ins(v, c_cat("xor i1 true, ", e_v(a))); }
+        ! { e_arith("-", c_ty(a), "0", e_v(a), v, id); }
+    } !? kind == "binary" {
+        e_expr(a);
+        $op: str = c_text(n);
+        ? op == "&&" || op == "||" {
+            $rhs: str = c_cat("rhs", id);
+            $merge: str = c_cat("merge", id);
+            $short: str = "false";
+            ? op == "&&" { e_branch(e_v(a), rhs, merge); }
+            ! { e_branch(e_v(a), merge, rhs); short = "true"; }
+            e_label(rhs);
+            e_expr(b);
+            e_br(merge);
+            e_label(merge);
+            e_ins(v, str::format("phi i1 [ {}, %x{} ], [ {}, %x{} ]", short, e_id(a), e_v(b), e_id(b)));
+        } ! { e_expr(b); e_arith(op, c_ty(a), e_v(a), e_v(b), v, id); }
+    } !? kind == "conditional" {
+        e_expr(a);
+        $yes: str = c_cat("yes", id);
+        $no: str = c_cat("no", id);
+        $merge: str = c_cat("choose", id);
+        e_branch(e_v(a), yes, no);
+        e_label(yes); e_expr(b); e_br(merge);
+        e_label(no); e_expr(c); e_br(merge);
+        e_label(merge);
+        ? t != "void" { e_ins(v, str::format("phi {} [ {}, %x{} ], [ {}, %x{} ]", t, e_v(b), e_id(b), e_v(c), e_id(c))); }
+    } ! { c_fail(c_cat("unsupported core expression ", kind)); }
+    e_br(end); e_label(end);
+}
+fn e_return(n: str, slots: str, id: str) {
+    ? n != "" { e_expr(n); }
+    e_cleanup(slots, id);
+    ? n == "" { e_line("  ret void"); }
+    !? e_type(c_ty(n)) == "void" { e_line("  ret void"); }
+    ! { e_line(str::format("  ret {} {}", e_type(c_ty(n)), e_v(n))); }
+    e_label(c_cat("dead", id));
+}
+fn e_stmt(n: str, slots: str, loop_begin: str, loop_end: str) {
+    $kind: str = c_kind(n);
+    $id: str = e_id(n);
+    $a: str = c_a(n);
+    $b: str = c_b(n);
+    $c: str = c_c(n);
+    ? kind == "block" {
+        $at: usize = 0;
+        * at < a.byte_len() { e_stmt(c_at(a, at), slots, loop_begin, loop_end); at = c_next(a, at); }
+        return;
+    }
+    ? kind == "bind" {
+        e_expr(a); e_store(n, e_v(a), c_ty(n), id); return;
+    }
+    ? kind == "assign" {
+        $op: str = c_text(n);
+        ? op == "=" { e_expr(b); e_store(a, e_v(b), c_ty(a), id); }
+        ! {
+            e_expr(a); e_expr(b);
+            $value: str = c_cat("%assign", id);
+            e_arith(op.slice(0, op.byte_len() - 1), c_ty(a), e_v(a), e_v(b), value, c_cat("assign", id));
+            e_store(a, value, c_ty(a), id);
+        }
+        return;
+    }
+    ? kind == "eval" { e_expr(a); e_drop(e_v(a), c_ty(a)); return; }
+    ? kind == "return" || kind == "tail" { e_return(a, slots, id); return; }
+    ? kind == "break" { e_br(loop_end); e_label(c_cat("deadbreak", id)); return; }
+    ? kind == "continue" { e_br(loop_begin); e_label(c_cat("deadcontinue", id)); return; }
+    ? kind == "if" {
+        $yes: str = c_cat("iftrue", id);
+        $no: str = c_cat("iffalse", id);
+        $merge: str = c_cat("ifend", id);
+        e_expr(a); e_branch(e_v(a), yes, no);
+        e_label(yes); e_stmt(b, slots, loop_begin, loop_end); e_br(merge);
+        e_label(no); ? c != "" { e_stmt(c, slots, loop_begin, loop_end); } e_br(merge);
+        e_label(merge); return;
+    }
+    ? kind == "for" || kind == "for_inclusive" {
+        $begin: str = c_cat("range", id);
+        $body: str = c_cat("rangebody", id);
+        $advance: str = c_cat("rangeadvance", id);
+        $increment: str = c_cat("rangeincrement", id);
+        $end: str = c_cat("rangeend", id);
+        $value: str = c_cat("%rangevalue", id);
+        $condition: str = c_cat("%rangecond", id);
+        $nextval: str = c_cat("%rangenext", id);
+        $ty: str = e_type(c_ty(n));
+        $predicate: str = "ult";
+        ? e_signed(c_ty(n)) { predicate = "slt"; }
+        ? kind == "for_inclusive" {
+            predicate = "ule";
+            ? e_signed(c_ty(n)) { predicate = "sle"; }
+        }
+        e_expr(a); e_expr(b); e_store(n, e_v(a), c_ty(n), c_cat("rangeinit", id));
+        e_br(begin); e_label(begin);
+        e_ins(value, str::format("load {}, ptr {}", ty, e_slot(n)));
+        e_ins(condition, str::format("icmp {} {} {}, {}", predicate, ty, value, e_v(b)));
+        e_branch(condition, body, end);
+        e_label(body); e_stmt(c, slots, advance, end); e_br(advance);
+        e_label(advance);
+        ? kind == "for_inclusive" {
+            $last: str = c_cat("%rangelast", id);
+            e_ins(last, str::format("icmp eq {} {}, {}", ty, value, e_v(b)));
+            e_branch(last, end, increment); e_label(increment);
+        }
+        e_arith("+", c_ty(n), value, "1", nextval, c_cat("range", id));
+        e_store(n, nextval, c_ty(n), c_cat("rangeend", id));
+        e_br(begin); e_label(end); return;
+    }
+    ? kind == "while" {
+        $begin: str = c_cat("loop", id);
+        $body: str = c_cat("loopbody", id);
+        $end: str = c_cat("loopend", id);
+        e_br(begin); e_label(begin);
+        ? a == "" { e_br(body); }
+        ! { e_expr(a); e_branch(e_v(a), body, end); }
+        e_label(body); e_stmt(b, slots, begin, end); e_br(begin);
+        e_label(end); return;
+    }
+    c_fail(c_cat("unsupported core statement ", kind));
+}
+fn e_function(n: str) {
+    $params: str = c_a(n);
+    $body: str = c_b(n);
+    $slots: str = c_cat(params, e_slots(body));
+    $at: usize = 0;
+    $ps: str = "";
+    * at < params.byte_len() {
+        $p: str = c_at(params, at);
+        ? ps != "" { ps = c_cat(ps, ", "); }
+        ps = c_cat(ps, str::format("{} %p{}", e_type(c_ty(p)), c_slot(p)));
+        at = c_next(params, at);
+    }
+    e_line(str::format("define {} @core_{}({}) {{", e_type(c_ty(n)), c_text(n), ps));
+    e_label("entry");
+    e_line("  call void @vita_check_stack(ptr @.core.stack, i64 15)");
+    at = 0;
+    * at < slots.byte_len() {
+        $s: str = c_at(slots, at);
+        $ty: str = e_type(c_ty(s));
+        e_ins(e_slot(s), c_cat("alloca ", ty));
+        ? c_kind(s) == "param" { e_line(str::format("  store {} %p{}, ptr {}", ty, c_slot(s), e_slot(s))); }
+        ! { e_line(str::format("  store {} zeroinitializer, ptr {}", ty, e_slot(s))); }
+        at = c_next(slots, at);
+    }
+    e_stmt(body, slots, "", "");
+    ? e_type(c_ty(n)) == "void" { e_cleanup(slots, "end"); e_line("  ret void"); }
+    ! { e_line("  unreachable"); }
+    e_line("}");
+}
+fn core_emit(program: str) {
+    io::write(stage_runtime_ir());
+    e_line("\n@.core.overflow = private constant [17 x i8] c\"integer overflow\\0A\"");
+    e_line("@.core.zero = private constant [17 x i8] c\"division by zero\\0A\"");
+    e_line("@.core.stack = private constant [15 x i8] c\"stack overflow\\0A\"");
+    e_line("@.core.shift = private constant [25 x i8] c\"shift count out of range\\0A\"");
+    $at: usize = 0;
+    * at < program.byte_len() { e_globals(c_at(program, at)); at = c_next(program, at); }
+    at = 0;
+    $main: str = "";
+    * at < program.byte_len() {
+        $n: str = c_at(program, at);
+        e_function(n);
+        ? c_text(n) == "main" { main = n; }
+        at = c_next(program, at);
+    }
+    ? main == "" { c_fail("missing main function"); }
+    e_line("define i32 @main(i32 %argc, ptr %argv) {");
+    e_label("entry");
+    e_line("  call void @vita_host_init(i32 %argc, ptr %argv)");
+    e_line("  call void @core_main()");
+    e_line("  call void @vita_host_finish()");
+    e_line("  ret i32 0");
+    e_line("}");
+}

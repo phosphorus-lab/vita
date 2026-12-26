@@ -1,14 +1,73 @@
 # Vita self-hosting tools
 
-The bootstrap starts with the lossless lexical frontend in `src/lexer.vita`,
-which evolved from Pulsar's Vita lexer. The syntax tree and compiler stages
-are written in Vita too. The production Rust compiler builds these tools;
-the stage-one compiler then parses, checks and emits code independently for
-its supported language subset.
+The bootstrap now includes a self-compiling Vita core. The production
+compiler builds the first stage; the first stage compiles the core; the
+core then compiles the same source and reproduces its own LLVM IR and native
+executable. No production compiler is invoked during the self-compilation.
+
+## Reproduce the compiler
+
+From the repository root, with the production Vita compiler, Clang and LLVM
+`opt` available:
+
+```sh
+./selfhost/bootstrap.sh
+```
+
+The script produces the following artifacts in `target/selfhost/` (an optional
+output directory can be passed as its first argument):
+
+| Artifact | Meaning |
+| --- | --- |
+| `core.vita` | The complete core compiler's bundled Vita source |
+| `vitac-stage1` | Compiler built with the production compiler |
+| `vitac-stage2` | Core compiler built with stage one |
+| `stage2.ll` | LLVM IR emitted by stage two when it compiles itself |
+| `vitac-stage3` | Core compiler linked from `stage2.ll` |
+| `stage3.ll` | LLVM IR emitted by stage three for the same source |
+| `vitac-stage4` | Core compiler linked from `stage3.ll` |
+
+The bootstrap verifies both LLVM modules, compares the IR byte for byte and
+compares stage-three and stage-four executables byte for byte. Stage two and
+stage three emit the IR with an empty executable search path. Clang is only
+needed by the external assembler/linker step. The source assembly script
+concatenates unchanged Vita modules in a deterministic order with their
+standard-library imports; it does not translate or generate compiler logic.
+
+The core source lives in `core/common.vita` (lossless byte-offset lexer and
+packet arena), `core/parser.vita`, `core/checker.vita`, `core/emitter.vita`,
+`core/main.vita`, and the shared LLVM runtime source `src/stage_runtime.vita`.
+The checker finishes before the emitter writes IR. Dynamic immutable strings
+use owned, reference-counted storage; rebindings and function temporaries
+release their old references. Checked integer operations, shifts, UTF-8
+boundaries and stack exhaustion retain their runtime checks.
+
+Use the resulting core compiler without a production Vita compiler:
+
+```sh
+target/selfhost/vitac-stage3 check selfhost/examples/scalars.vita
+target/selfhost/vitac-stage3 emit-llvm selfhost/examples/scalars.vita > scalars.ll
+clang -O2 -pthread scalars.ll -o scalars
+./scalars
+```
+
+The verified core supports `i32`, `i64`, `u32`, `u64`, `usize`, `bool` and
+`str`, checked arithmetic, bitwise operations and shifts, scalar conversions,
+functions and recursion, lexical bindings, conditional expressions, branches,
+loops, inclusive/exclusive integer ranges, scalar output, positional string
+formatting, UTF-8 byte operations, file reads and process arguments. It targets
+hosted x86-64 GNU/Linux. It is a fixed-point bootstrap compiler for this subset.
+The production compiler still supplies full-language support, including floats,
+managed arrays and records, explicit shared mutation, generics, enums, classes,
+closures, general module resolution and planet linking, and its optimization
+passes. The core rejects syntax it has not implemented.
+
+The release workflow packages `vitac-stage2-x86_64-unknown-linux-gnu` from the
+reproduced stage-three executable with a SHA-256 checksum.
 
 ## Stage-one compiler
 
-Build the self-hosted compiler with the current Vita compiler:
+Build the first stage with the current production Vita compiler:
 
 ```sh
 vitac -O2 selfhost/src/compiler_main.vita -o vitac-stage1
@@ -28,35 +87,22 @@ vitac-stage1 -O2 selfhost/examples/scalars.vita -o scalars
 ./scalars
 ```
 
-The pipeline is implemented in four Vita modules:
+Stage one uses the lossless lexer in `src/lexer.vita`, an arena AST in
+`src/syntax.vita`, scalar checking in `src/checker.vita`, and independent
+LLVM emission in `src/codegen.vita`. Its build driver invokes Clang to
+assemble/link the emitted IR and publishes output only after success.
 
-- `lexer.vita` and `syntax.vita` preserve token spans and build an arena AST.
-- `checker.vita` resolves lexical bindings and function signatures and checks
-  scalar types, control flow, returns and call arguments in the arena.
-- `codegen.vita` lowers checked expressions and statements to LLVM IR with
-  left-to-right evaluation, short-circuit control flow, checked integer
-  arithmetic and a hosted Linux stack check. The build driver invokes Clang
-  to assemble/link the emitted IR and publishes output only after success.
-
-The supported stage-one subset includes `i32`, `i64`, `u32`, `u64`, `usize`,
-`bool`, `f32`, `f64`, immutable UTF-8 `str` literals and value descriptors,
-local bindings, direct calls, explicitly typed function signatures, recursion,
-conditional expressions with single-expression arms, statement branches,
-conditional/infinite loops, exclusive/inclusive integer ranges, loop control,
-explicit and trailing-expression returns, and scalar printing. Integer
-operations retain overflow and division checks. Ordinary scalar copies and
-rebinding have the same visible value behavior as Vita; the subset exposes
-no shared-cell identity or explicit shared mutation. Range induction values
-are read-only in this stage.
-
-The stage-one compiler targets hosted x86-64 GNU/Linux. It rejects general
-module imports except `#stdlib::io;`, shared writes, managed arrays, records,
-enums, classes, generics, closures, dynamic strings and other unimplemented
-syntax. A program must define `fn main()` with no parameters and a unit
-result; non-unit functions need an explicit return type. The stage-one
-compiler does not yet compile its own source. The production compiler remains
-responsible for that bootstrap until the subset grows to the compiler's full
-source requirements.
+The stage-one language subset includes `i32`, `i64`, `u32`, `u64`, `usize`,
+`bool`, `f32`, `f64`, immutable UTF-8 strings (including dynamic construction,
+formatting, slicing and byte access), local bindings, direct calls, typed
+function signatures, recursion, conditional expressions, statement branches,
+loops, ranges, loop control, returns, scalar output, file reads and process
+arguments. Str values have reference-counted backing; strings are immutable
+and ordinary rebinding retains scalar copy behavior. Stage one accepts the
+bundled `io`, `file` and `process` imports and rejects general module loading,
+managed arrays, records, enums, classes, generics, closures and explicit
+shared mutation. The production compiler builds the richer stage-one source;
+from there the bootstrap core can reproduce its own source independently.
 
 ## Formatter
 
