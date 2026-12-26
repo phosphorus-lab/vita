@@ -113,13 +113,15 @@ def stamp(name, new):
             if count != 1:
                 raise ValueError("Unexpected formatter version string")
             formatter_main.write_text(s)
-            stage1_main = Path("selfhost/src/compiler_main.vita")
-            if stage1_main.exists():
-                s, count = re.subn(r'"vitac-stage1 [0-9]+\.[0-9]+\.[0-9]+"', f'"vitac-stage1 {new}"',
-                                   stage1_main.read_text())
-                if count != 1:
-                    raise ValueError("Unexpected stage-one compiler version string")
-                stage1_main.write_text(s)
+            for stage, main_path in (("vitac-stage1", "selfhost/src/compiler_main.vita"),
+                                     ("vitac-stage2", "selfhost/core/main.vita")):
+                main = Path(main_path)
+                if main.exists():
+                    s, count = re.subn(rf'"{stage} [0-9]+\.[0-9]+\.[0-9]+"', f'"{stage} {new}"',
+                                       main.read_text())
+                    if count != 1:
+                        raise ValueError(f"Unexpected {stage} version string")
+                    main.write_text(s)
         if new != old:
             run("cargo", "generate-lockfile", "--offline")
     else:
@@ -249,9 +251,10 @@ def asset(name):
 
 FORMATTER = "vitafmt-x86_64-unknown-linux-gnu"
 STAGE1 = "vitac-stage1-x86_64-unknown-linux-gnu"
+STAGE2 = "vitac-stage2-x86_64-unknown-linux-gnu"
 REGISTRY = "venus-registry-x86_64-unknown-linux-gnu"
 COMPANIONS = {
-    "vita": {"formatter": FORMATTER, "stage1": STAGE1},
+    "vita": {"formatter": FORMATTER, "stage1": STAGE1, "stage2": STAGE2},
     "venus": {"registry": REGISTRY},
 }
 

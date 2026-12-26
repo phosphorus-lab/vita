@@ -78,17 +78,22 @@ class PackageAssets(unittest.TestCase):
             main.write_text('io::writeln("vitafmt 0.0.2");')
             stage1 = Path("selfhost/src/compiler_main.vita")
             stage1.write_text('io::writeln("vitac-stage1 0.0.2");')
+            Path("selfhost/core").mkdir(parents=True)
+            stage2 = Path("selfhost/core/main.vita")
+            stage2.write_text('io::writeln("vitac-stage2 0.0.2");')
             train.stamp("vita", "0.0.3")
             self.assertEqual(train.version("vita"), "0.0.3")
             self.assertIn('version = "0.0.3"', Path("selfhost/venus.toml").read_text())
             self.assertIn('"vitafmt 0.0.3"', main.read_text())
             self.assertIn('"vitac-stage1 0.0.3"', stage1.read_text())
+            self.assertIn('"vitac-stage2 0.0.3"', stage2.read_text())
             main.write_text('io::writeln("vitafmt 0.0.2");')
             train.stamp("vita", "0.0.3")
             self.assertIn('"vitafmt 0.0.3"', main.read_text())
 
     def test_promote_stage1_and_registry(self):
         for name, key, filename in (("vita", "stage1", train.STAGE1),
+                                    ("vita", "stage2", train.STAGE2),
                                     ("venus", "registry", train.REGISTRY)):
             with self.subTest(name=name), TemporaryDirectory() as directory:
                 directory = Path(directory)
