@@ -111,7 +111,7 @@ impl Parser {
             return inner;
         }
         ? token.text == "-" || token.text == "!" {
-            $value = .primary();
+            $value = .postfix();
             return .node("unary", token.text, token.start, value, 0, 0);
         }
         ? token.kind != "token.name" { .fail(str::format("unsupported expression '{}'", token.text)); return 0; }
@@ -131,8 +131,30 @@ impl Parser {
         .node("call", name, token.start, head, 0, 0)
     }
 
-    fn expression(minimum: i32) -> usize {
+    fn postfix() -> usize {
         $left = .primary();
+        * .error == "" && .accept(".") {
+            $member = .identifier();
+            ? member.text != "byte_len" && member.text != "byte_at" && member.text != "slice" {
+                .fail("unsupported text method");
+                return 0;
+            }
+            .expect("(");
+            $tail = left;
+            * !.eof() && .error == "" && .text() != ")" {
+                $item = .expression(1);
+                .append(tail, item);
+                tail = item;
+                ? !.accept(",") { break; }
+            }
+            .expect(")");
+            left = .node("call", str::format("str::{}", member.text), member.start, left, 0, 0);
+        }
+        left
+    }
+
+    fn expression(minimum: i32) -> usize {
+        $left = .postfix();
         * .error == "" && !.eof() {
             $operator = .peek();
             $priority = precedence(operator.text);
@@ -235,6 +257,7 @@ impl Parser {
 
     fn function() -> usize {
         $start = .peek().start;
+        .accept("@");
         .expect("fn");
         $name = .identifier().text;
         .expect("(");
@@ -260,10 +283,20 @@ impl Parser {
         function
     }
 
+    fn import_member() {
+        $name = .identifier().text;
+        ? name != "io" && name != "file" && name != "process" {
+            .fail("unsupported stdlib import");
+        }
+    }
     fn import_io() {
-        // The stage has only the hosted scalar output capability; other
-        // imports need the full module/type system.
-        .expect("#"); .expect("stdlib"); .expect("::"); .expect("io"); .expect(";");
+        .expect("#"); .expect("stdlib"); .expect("::");
+        ? .accept("{") {
+            .import_member();
+            * .accept(",") { ? .text() == "}" { break; } .import_member(); }
+            .expect("}");
+        } ! { .import_member(); }
+        .expect(";");
     }
 
     fn parse() -> usize {

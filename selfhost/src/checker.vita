@@ -62,6 +62,16 @@ fn equality(operation: str) -> bool { operation == "==" || operation == "!=" }
 fn comparison(operation: str) -> bool { equality(operation) || operation == "<" || operation == "<=" || operation == ">" || operation == ">=" }
 fn print_name(name: str) -> bool { name == "print" || name == "io::write" || name == "io::writeln" }
 
+fn builtin_result(name: str) -> str {
+    name => {
+        "str::format" | "str::slice" | "file::read" | "process::arg" => "str",
+        "str::byte_len" | "str::byte_at" => "usize",
+        "process::argc" => "i32",
+        "process::error" | "process::exit" => "()",
+        _ => "",
+    }
+}
+
 struct Checker {
     program: syntax::Program, bindings: Binding[], count: usize, slots: usize,
     result: str, loops: usize, error: str
@@ -123,6 +133,8 @@ impl Checker {
             "name" => .find(node.text).ty,
             "call" => {
                 ? print_name(node.text) { return "()"; }
+                $builtin = builtin_result(node.text);
+                ? builtin != "" { return builtin; }
                 $function = .function(node.text);
                 (function == 0) ? { "" }! { .node(function).ty }
             },
@@ -162,6 +174,56 @@ impl Checker {
         .program.nodes[id].slot = binding.slot;
         .typed(id, binding.ty, expected)
     }
+    fn format_call(id: usize) {
+        $node = .node(id);
+        $first = node.left;
+        ? first == 0 || .node(first).kind != "string" { .fail(id, "format requires literal template"); return; }
+        .expression(first, "str");
+        $template = .node(first).text;
+        $arg = .node(first).next;
+        $i: usize = 0;
+        * i < template.byte_len() && .error == "" {
+            $b = template.byte_at(i);
+            ? b == 123 || b == 125 {
+                ? i + 1 >= template.byte_len() { .fail(id, "unmatched format brace"); return; }
+                $next = template.byte_at(i + 1);
+                ? b == next { i += 2; continue; }
+                ? b != 123 || next != 125 { .fail(id, "format requires positional {}"); return; }
+                ? arg == 0 { .fail(id, "not enough format arguments"); return; }
+                $ty = .expression(arg, "");
+                ? ty != "str" && ty != "bool" && !integer(ty) { .fail(arg, "unsupported format argument"); }
+                arg = .node(arg).next;
+                i += 2;
+            } ! { i += 1; }
+        }
+        ? arg != 0 { .fail(id, "too many format arguments"); }
+    }
+    fn builtin_call(id: usize, expected: str, result: str) -> str {
+        $node = .node(id);
+        ? node.text == "str::format" {
+            .format_call(id);
+            return .typed(id, result, expected);
+        }
+        $arg = node.left;
+        ? node.text != "process::argc" {
+            ? arg == 0 { .fail(id, "missing builtin argument"); return result; }
+            $ty = (node.text == "process::arg" || node.text == "process::exit") ? { "i32" }! { "str" };
+            .expression(arg, ty);
+            arg = .node(arg).next;
+        }
+        ? node.text == "str::byte_at" || node.text == "str::slice" {
+            ? arg == 0 { .fail(id, "missing text index"); return result; }
+            .expression(arg, "usize");
+            arg = .node(arg).next;
+        }
+        ? node.text == "str::slice" {
+            ? arg == 0 { .fail(id, "missing text end index"); return result; }
+            .expression(arg, "usize");
+            arg = .node(arg).next;
+        }
+        ? arg != 0 { .fail(id, "argument count mismatch"); }
+        .typed(id, result, expected)
+    }
     fn call(id: usize, expected: str) -> str {
         $node = .node(id);
         ? print_name(node.text) {
@@ -174,6 +236,8 @@ impl Checker {
             }
             return .typed(id, "()", expected);
         }
+        $builtin = builtin_result(node.text);
+        ? builtin != "" { return .builtin_call(id, expected, builtin); }
         $function = .function(node.text);
         ? function == 0 { .fail(id, str::format("unknown function '{}'", node.text)); return "()"; }
         $param = .node(function).left;
@@ -353,7 +417,7 @@ impl Checker {
         $id = .program.root;
         * id != 0 && .error == "" {
             $node = .node(id);
-            ? .function(node.text) != id || print_name(node.text) { .fail(id, "duplicate or reserved function name"); }
+            ? .function(node.text) != id || print_name(node.text) || builtin_result(node.text) != "" { .fail(id, "duplicate or reserved function name"); }
             ? !valid_type(node.ty) { .fail(id, str::format("unsupported result type {}", node.ty)); }
             $param = node.left;
             * param != 0 && .error == "" {

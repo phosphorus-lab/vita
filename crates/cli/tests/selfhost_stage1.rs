@@ -93,6 +93,48 @@ fn main() {
         assert_eq!(success(&mut Command::new(executable)), expected);
     }
 
+    let text_input = scratch.0.join("text.txt");
+    fs::write(&text_input, "hello ก").unwrap();
+    fs::write(
+        &program,
+        r#"
+#stdlib::{io, file, process};
+@fn identity(value: str) -> str { return value; }
+fn main() {
+    $data = identity(file::read(process::arg(1)));
+    $alias = data;
+    $i = 0;
+    * i < 1000 {
+        data = str::format("{{}} {} {} {}", alias, i, true);
+        $prefix = data.slice(3, 8);
+        ? prefix != "hello" { process::exit(5); }
+        i += 1;
+    }
+    io::writeln(alias);
+    io::writeln(data);
+    print(alias.byte_len());
+    print(alias.byte_at(0));
+    print(process::argc());
+}
+"#,
+    )
+    .unwrap();
+    let executable = scratch.0.join("dynamic-text");
+    success(
+        Command::new(&compiler)
+            .args(["-O2"])
+            .arg(&program)
+            .arg("-o")
+            .arg(&executable),
+    );
+    assert_eq!(
+        success(Command::new(&executable).arg(&text_input)),
+        "hello ก\n{} hello ก 999 true\n9\n104\n2\n".as_bytes(),
+    );
+    fs::write(&text_input, [0xed, 0xa0, 0x80]).unwrap();
+    let invalid_text = Command::new(&executable).arg(&text_input).output().unwrap();
+    assert_eq!(invalid_text.status.code(), Some(70));
+
     let bad_output = scratch.0.join("existing");
     fs::write(&bad_output, b"keep this file").unwrap();
     for bad in [

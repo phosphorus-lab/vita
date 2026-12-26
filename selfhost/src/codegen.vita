@@ -2,6 +2,7 @@
 #stdlib::{bytes, string};
 #syntax;
 #checker;
+#stage_runtime;
 
 fn append(output: bytes::Buffer, text: str) { (&output).append(bytes::Bytes::from_utf8(text)); }
 fn llvm_type(ty: str) -> str {
@@ -24,7 +25,7 @@ fn escaped(text: str) -> str {
 struct Emitter {
     program: syntax::Program, filename: str, body: bytes::Buffer, globals: bytes::Buffer,
     counter: usize, global_count: usize, current: str, terminated: bool,
-    break_label: str, continue_label: str
+    break_label: str, continue_label: str, function_id: usize
 }
 
 impl Emitter {
@@ -105,6 +106,7 @@ impl Emitter {
     fn compare(operator: str, ty: str, left: str, right: str) -> str {
         ? ty == "str" {
             $equal = .value(str::format("call i1 @vita_str_eq({{ ptr, i64 }} {left}, {{ ptr, i64 }} {right})"));
+            .release(left); .release(right);
             ? operator == "!=" { return .value(str::format("xor i1 {equal}, true")); }
             return equal;
         }
@@ -175,10 +177,8 @@ impl Emitter {
                 $format = (argument.ty == "f32") ? { "@.fmt.f32" }! { "@.fmt.f64" };
                 .line(str::format("  call i32 (ptr, ...) @printf(ptr {format}, double {wide})"));
             } !? argument.ty == "str" {
-                $data = .value(str::format("extractvalue {{ ptr, i64 }} {value}, 0"));
-                $length = .value(str::format("extractvalue {{ ptr, i64 }} {value}, 1"));
-                $stream = .value("load ptr, ptr @stdout");
-                .line(str::format("  call i64 @fwrite(ptr {data}, i64 1, i64 {length}, ptr {stream})"));
+                .line(str::format("  call void @vita_write_text({{ ptr, i64 }} {value}, i1 false)"));
+                .release(value);
             } ! {
                 $wide = value;
                 ? llvm_type(argument.ty) == "i32" {
@@ -191,8 +191,90 @@ impl Emitter {
         }
         ? node.text != "io::write" { .line("  call i32 @putchar(i32 10)"); }
     }
+    fn retain(value: str) {
+        .line(str::format("  call void @vita_str_retain({{ ptr, i64 }} {value})"));
+    }
+    fn release(value: str) {
+        .line(str::format("  call void @vita_str_release({{ ptr, i64 }} {value})"));
+    }
+    fn discard(id: usize) {
+        $value = .expression(id);
+        ? .node(id).ty == "str" { .release(value); }
+    }
+    fn concat(left: str, right: str) -> str {
+        $value = .value(str::format("call {{ ptr, i64 }} @vita_str_concat({{ ptr, i64 }} {left}, {{ ptr, i64 }} {right})"));
+        .release(left); .release(right);
+        value
+    }
+    fn format_value(id: usize) -> str {
+        $arg = .node(id);
+        $value = .expression(id);
+        ? arg.ty == "str" { return value; }
+        ? arg.ty == "bool" { return .value(str::format("call {{ ptr, i64 }} @vita_str_bool(i1 {value})")); }
+        $wide = value;
+        ? llvm_type(arg.ty) == "i32" {
+            $ext = checker::signed(arg.ty) ? { "sext" }! { "zext" };
+            wide = .value(str::format("{ext} i32 {value} to i64"));
+        }
+        .value(str::format("call {{ ptr, i64 }} @vita_str_num(i64 {wide}, i1 {})", checker::signed(arg.ty)))
+    }
+    fn format_call(node: syntax::Node) -> str {
+        $first = .node(node.left);
+        $template = first.text;
+        $result = .string_value("");
+        $arg = first.next;
+        $begin: usize = 0;
+        $i: usize = 0;
+        * i < template.byte_len() {
+            $b = template.byte_at(i);
+            ? b == 123 || b == 125 {
+                ? begin < i {  $fragment = .string_value(template.slice(begin, i)); result = .concat(result, fragment); }
+                ? template.byte_at(i + 1) == b {
+                     $escaped = .string_value(template.slice(i, i + 1)); result = .concat(result, escaped);
+                } ! {
+                    $formatted = .format_value(arg);
+                    result = .concat(result, formatted);
+                    arg = .node(arg).next;
+                }
+                i += 2;
+                begin = i;
+            } ! { i += 1; }
+        }
+        ? begin < i {  $fragment = .string_value(template.slice(begin, i)); result = .concat(result, fragment); }
+        result
+    }
+    fn builtin_call(node: syntax::Node) -> str {
+        ? node.text == "str::format" { return .format_call(node); }
+        ? node.text == "process::argc" { return .value("call i32 @vita_process_argc()"); }
+        $first = .expression(node.left);
+        ? node.text == "process::exit" {
+            .line(str::format("  call void @vita_process_exit(i32 {first})"));
+            return "";
+        }
+        ? node.text == "process::arg" { return .value(str::format("call {{ ptr, i64 }} @vita_process_arg(i32 {first})")); }
+        $result = "";
+        ? node.text == "process::error" {
+            .line(str::format("  call void @vita_process_error({{ ptr, i64 }} {first})"));
+        } !? node.text == "file::read" {
+            result = .value(str::format("call {{ ptr, i64 }} @vita_file_read({{ ptr, i64 }} {first})"));
+        } !? node.text == "str::byte_len" {
+            result = .value(str::format("call i64 @vita_str_len({{ ptr, i64 }} {first})"));
+        } ! {
+            $second_id = .node(node.left).next;
+            $second = .expression(second_id);
+            ? node.text == "str::byte_at" {
+                result = .value(str::format("call i64 @vita_str_byte_at({{ ptr, i64 }} {first}, i64 {second})"));
+            } ! {
+                $third = .expression(.node(second_id).next);
+                result = .value(str::format("call {{ ptr, i64 }} @vita_str_slice({{ ptr, i64 }} {first}, i64 {second}, i64 {third})"));
+            }
+        }
+        .release(first);
+        result
+    }
     fn call(node: syntax::Node) -> str {
         ? node.text == "print" || node.text == "io::writeln" || node.text == "io::write" { .output(node); return ""; }
+        ? node.slot == 0 { return .builtin_call(node); }
         $arguments = "";
         $id = node.left;
         * id != 0 {
@@ -217,7 +299,11 @@ impl Emitter {
             },
             "string" => .string_value(node.text),
             "conditional" => .conditional_value(node),
-            "name" => .value(str::format("load {}, ptr {}", llvm_type(node.ty), slot(node.slot))),
+            "name" => {
+                $value = .value(str::format("load {}, ptr {}", llvm_type(node.ty), slot(node.slot)));
+                ? node.ty == "str" { .retain(value); }
+                value
+            },
             "call" => .call(node),
             "unary" => {
                 $value = .expression(node.left);
@@ -234,13 +320,18 @@ impl Emitter {
         }
     }
     fn store(node: syntax::Node, value: str) {
+        ? node.ty == "str" {
+            $old = .value(str::format("load {{ ptr, i64 }}, ptr {}", slot(node.slot)));
+            .release(old);
+        }
         .line(str::format("  store {} {value}, ptr {}", llvm_type(node.ty), slot(node.slot)));
     }
     fn ret(id: usize) {
-        ? id == 0 { .line("  ret void"); }
+        ? id == 0 { .release_frame(); .line("  ret void"); }
         ! {
             $value = .expression(id);
             $ty = .node(id).ty;
+            .release_frame();
             ? ty == "()" { .line("  ret void"); }
             ! { .line(str::format("  ret {} {value}", llvm_type(ty))); }
         }
@@ -342,8 +433,8 @@ impl Emitter {
                     .store(target, value);
                 }
             },
-            "evaluate" => { .expression(node.left); },
-            "tail" => { ? node.extra == 1 { .ret(node.left); }! { .expression(node.left); } },
+            "evaluate" => { .discard(node.left); },
+            "tail" => { ? node.extra == 1 { .ret(node.left); }! { .discard(node.left); } },
             "return" => .ret(node.left),
             "block" => .block(id),
             "if" => .branch_statement(node),
@@ -357,6 +448,7 @@ impl Emitter {
     fn allocate(id: usize) {
         $node = .node(id);
         .line(str::format("  {} = alloca {}", slot(node.slot), llvm_type(node.ty)));
+        ? node.ty == "str" { .line(str::format("  store {{ ptr, i64 }} zeroinitializer, ptr {}", slot(node.slot))); }
     }
     fn allocate_statement(id: usize) {
         $node = .node(id);
@@ -378,9 +470,43 @@ impl Emitter {
             _ => {},
         };
     }
+    fn release_slot(id: usize) {
+        $node = .node(id);
+        ? node.ty == "str" {
+            $value = .value(str::format("load {{ ptr, i64 }}, ptr {}", slot(node.slot)));
+            .release(value);
+        }
+    }
+    fn release_statement(id: usize) {
+        $node = .node(id);
+        node.kind => {
+            "bind" => .release_slot(id),
+            "block" => {
+                $child = node.left;
+                * child != 0 { .release_statement(child); child = .node(child).next; }
+            },
+            "if" => {
+                .release_statement(node.right);
+                ? node.extra != 0 { .release_statement(node.extra); }
+            },
+            "while" => .release_statement(node.right),
+            "for" | "for_inclusive" => .release_statement(node.extra),
+            _ => {},
+        };
+    }
+    fn release_frame() {
+        $function = .node(.function_id);
+        $param = function.left;
+        * param != 0 {
+            .release_slot(param);
+            param = .node(param).next;
+        }
+        .release_statement(function.right);
+    }
     fn function(id: usize) {
         $node = .node(id);
         .counter = 0;
+        .function_id = id;
         $signature = "";
         $param = node.left;
         * param != 0 {
@@ -413,33 +539,16 @@ impl Emitter {
             .function(id);
             id = .node(id).next;
         }
-        .line("define i32 @main() {");
+        .line("define i32 @main(i32 %argc, ptr %argv) {");
+        .line("  call void @vita_host_init(i32 %argc, ptr %argv)");
         .line(str::format("  call void {}()", symbol(entry)));
+        .line("  call void @vita_host_finish()");
         .line("  ret i32 0\n}");
-        str::format("{}{}{}", header(), .globals.to_utf8().unwrap(), .body.to_utf8().unwrap())
+        str::format("{}{}{}", stage_runtime::stage_runtime_ir(), .globals.to_utf8().unwrap(), .body.to_utf8().unwrap())
     }
-}
-
-fn header() -> str {
-    $out = bytes::Buffer::with_capacity(4096);
-    append(out, "target triple = \"x86_64-unknown-linux-gnu\"\n");
-    append(out, "declare i32 @printf(ptr, ...)\ndeclare i32 @putchar(i32)\ndeclare i32 @fflush(ptr)\ndeclare i64 @write(i32, ptr, i64)\ndeclare void @exit(i32) noreturn\n");
-    append(out, "@.fmt.signed = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n@.fmt.unsigned = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n@.fmt.text = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n@.true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n@.false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
-    append(out, "@.fmt.f32 = private unnamed_addr constant [5 x i8] c\"%.8e\\00\"\n@.fmt.f64 = private unnamed_addr constant [6 x i8] c\"%.16e\\00\"\n");
-    * ty: ["i32", "i64"] {
-        * op: ["sadd", "uadd", "ssub", "usub", "smul", "umul"] {
-            append(out, str::format("declare {{ {ty}, i1 }} @llvm.{op}.with.overflow.{ty}({ty}, {ty})\n"));
-        }
-    }
-    append(out, "@stdout = external global ptr\ndeclare i64 @fwrite(ptr, i64, i64, ptr)\ndeclare i32 @memcmp(ptr, ptr, i64)\n");
-    append(out, "define internal i1 @vita_str_eq({ ptr, i64 } %left, { ptr, i64 } %right) {\nentry:\n  %n = extractvalue { ptr, i64 } %left, 1\n  %m = extractvalue { ptr, i64 } %right, 1\n  %same = icmp eq i64 %n, %m\n  br i1 %same, label %compare, label %different\ncompare:\n  %a = extractvalue { ptr, i64 } %left, 0\n  %b = extractvalue { ptr, i64 } %right, 0\n  %order = call i32 @memcmp(ptr %a, ptr %b, i64 %n)\n  %equal = icmp eq i32 %order, 0\n  ret i1 %equal\ndifferent:\n  ret i1 false\n}\n");
-    append(out, "@.stack.limit = internal global i64 0\ndeclare ptr @llvm.stacksave.p0()\ndeclare i64 @pthread_self()\ndeclare i32 @pthread_getattr_np(i64, ptr)\ndeclare i32 @pthread_attr_getstack(ptr, ptr, ptr)\ndeclare i32 @pthread_attr_destroy(ptr)\n");
-    append(out, "define internal void @vita_check_stack(ptr %message, i64 %length) {\nentry:\n  %limit = load i64, ptr @.stack.limit\n  %known = icmp ne i64 %limit, 0\n  br i1 %known, label %check, label %initialize\ninitialize:\n  %attr = alloca [56 x i8], align 8\n  %base = alloca ptr, align 8\n  %size = alloca i64, align 8\n  %thread = call i64 @pthread_self()\n  %status = call i32 @pthread_getattr_np(i64 %thread, ptr %attr)\n  %valid_attr = icmp eq i32 %status, 0\n  br i1 %valid_attr, label %bounds, label %fail\nbounds:\n  %read = call i32 @pthread_attr_getstack(ptr %attr, ptr %base, ptr %size)\n  call i32 @pthread_attr_destroy(ptr %attr)\n  %valid_bounds = icmp eq i32 %read, 0\n  br i1 %valid_bounds, label %save, label %fail\nsave:\n  %capacity = load i64, ptr %size\n  %enough = icmp ugt i64 %capacity, 262144\n  br i1 %enough, label %commit, label %fail\ncommit:\n  %bottom = load ptr, ptr %base\n  %numeric = ptrtoint ptr %bottom to i64\n  %bound = add i64 %numeric, 262144\n  store i64 %bound, ptr @.stack.limit\n  br label %check\ncheck:\n  %boundary = phi i64 [ %limit, %entry ], [ %bound, %commit ]\n  %stack = call ptr @llvm.stacksave.p0()\n  %pointer = ptrtoint ptr %stack to i64\n  %valid = icmp uge i64 %pointer, %boundary\n  br i1 %valid, label %ok, label %fail\nfail:\n  call void @vita_fail(ptr %message, i64 %length)\n  unreachable\nok:\n  ret void\n}\n");
-    append(out, "define internal void @vita_fail(ptr %message, i64 %length) noreturn {\nentry:\n  call i32 @fflush(ptr null)\n  call i64 @write(i32 2, ptr %message, i64 %length)\n  call void @exit(i32 70)\n  unreachable\n}\n");
-    out.to_utf8().unwrap()
 }
 
 @fn emit(program: syntax::Program, filename: str) -> str {
-    $emitter: Emitter = .{ program = program, filename = filename, body = bytes::Buffer::with_capacity(4096), globals = bytes::Buffer::with_capacity(1024), counter = 0, global_count = 0, current = "", terminated = false, break_label = "", continue_label = "" };
+    $emitter: Emitter = .{ program = program, filename = filename, body = bytes::Buffer::with_capacity(4096), globals = bytes::Buffer::with_capacity(1024), counter = 0, global_count = 0, current = "", terminated = false, break_label = "", continue_label = "", function_id = 0 };
     emitter.generate()
 }
