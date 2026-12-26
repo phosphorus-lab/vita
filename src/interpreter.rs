@@ -1985,7 +1985,32 @@ fn arithmetic(
         Binary::Subtract => left.checked_sub(right),
         Binary::Multiply => left.checked_mul(right),
         Binary::BitOr => return Ok(left | right),
+        Binary::BitXor => return Ok(left ^ right),
         Binary::BitAnd => return Ok(left & right),
+        Binary::ShiftLeft | Binary::ShiftRight => {
+            let bits = scalar.bits();
+            if right < 0 || right >= i128::from(bits) {
+                return Err(RuntimeError::Failure {
+                    kind: FailureKind::ShiftCount,
+                    span,
+                });
+            }
+            let count = right as u32;
+            if operation == Binary::ShiftRight {
+                return Ok(left >> count);
+            }
+            let shifted = left.wrapping_shl(count);
+            if bits == 128 {
+                return Ok(shifted);
+            }
+            let modulus = 1i128 << bits;
+            let low = shifted & (modulus - 1);
+            return Ok(if scalar.signed() && low >= modulus / 2 {
+                low - modulus
+            } else {
+                low
+            });
+        }
         Binary::Divide | Binary::Remainder => {
             if right == 0 {
                 return Err(RuntimeError::Failure {

@@ -23,11 +23,14 @@ fn next(tokens: syntax::Token[], index: usize) -> usize {
     tokens.len() - 1
 }
 fn expects_value(text: str) -> bool {
-    text == "" || text == "(" || text == "[" || text == "{" || text == "," || text == ";" ||
-    text == "=" || text == "+=" || text == "-=" || text == "*=" || text == "/=" || text == "%=" ||
-    text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == "&" || text == "|" ||
-    text == "==" || text == "!=" || text == "<=" || text == ">=" || text == "&&" || text == "||" ||
-    text == "=>" || text == "return" || text == "?" || text == "!?" || text == "!"
+    text => {
+        "" | "(" | "[" | "{" | "," | ";" => true,
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" => true,
+        "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<" | ">" => true,
+        "==" | "!=" | "<=" | ">=" | "&&" | "||" => true,
+        "=>" | "return" | "?" | "!?" | "!" => true,
+        _ => false,
+    }
 }
 fn begins_statement(text: str) -> bool { text == "" || text == "{" || text == "}" || text == ";" }
 fn is_record_declaration(tokens: syntax::Token[], index: usize) -> bool {
@@ -114,7 +117,7 @@ fn token_at(tokens: syntax::Token[], offset: usize) -> usize {
             },
             "*" => { roles[index] = begins_statement(before) ? { "loop" }! { "infix" }; },
             "?" | "!?" => { roles[index] = "branch"; },
-            "<" | ">" => { roles[index] = "infix"; },
+            "<" | ">" | "^" => { roles[index] = "infix"; },
             "|" => {
                 ? closure { roles[index] = "closure-close"; closure = false; }
                 !? expects_value(before) { roles[index] = "closure-open"; closure = true; }
@@ -140,6 +143,21 @@ fn token_at(tokens: syntax::Token[], offset: usize) -> usize {
                     index = end;
                 }
             }
+        }
+        index += 1;
+    }
+
+    // Adjacent non-generic angle brackets form a shift. Preserve the
+    // operator's adjacency without treating nested generic closes as shifts.
+    index = 0;
+    * index + 1 < tokens.len() {
+        $left = tokens[index];
+        $right = tokens[index + 1];
+        ? (left.text == "<" || left.text == ">") && left.text == right.text &&
+            left.end == right.start && roles[index] == "infix" && roles[index + 1] == "infix" {
+            roles[index] = "shift-head";
+            roles[index + 1] = "shift-tail";
+            index += 1;
         }
         index += 1;
     }

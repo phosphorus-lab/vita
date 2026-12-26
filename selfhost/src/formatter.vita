@@ -16,6 +16,8 @@ fn space_before(left: str, right: str, left_kind: str, right_kind: str, left_rol
     ? left_role == "prefix" || left_role == "closure-open" || right_role == "closure-close" { return false; }
     ? right_role == "generic-open" || right_role == "generic-close" || left_role == "generic-open" { return false; }
     ? left_role == "closure-close" || left_role == "loop" || left_role == "branch" { return true; }
+    ? left_role == "shift-head" && right_role == "shift-tail" { return false; }
+    ? left_role == "shift-tail" || right_role == "shift-head" { return true; }
     ? left_role == "infix" || right_role == "infix" { return true; }
     ? right == "." && left_kind == "token.number" && had_space { return true; }
     ? right == ")" || right == "]" || right == "," || right == ";" || right == "::" || right == "." || right == "..." { return false; }

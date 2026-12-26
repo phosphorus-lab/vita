@@ -39,6 +39,17 @@ pub(super) fn evaluate(
     span: Span,
 ) -> Result<Value, RuntimeError> {
     use PrimitiveOp::*;
+    if op == FloatBitcast {
+        return Ok(match values[0] {
+            Value::F32(value) => Value::Integer(i128::from(value.to_bits())),
+            Value::F64(value) => Value::Integer(i128::from(value.to_bits())),
+            Value::Integer(value) if args[0].ty.scalar().unwrap().bits() == 32 => {
+                Value::F32(f32::from_bits(value as u32))
+            }
+            Value::Integer(value) => Value::F64(f64::from_bits(value as u64)),
+            _ => unreachable!("checked float bitcast"),
+        });
+    }
     if let FloatConvert(target) = op {
         if let Value::Integer(value) = values[0] {
             return Ok(match target {

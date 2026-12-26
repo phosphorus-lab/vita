@@ -187,6 +187,34 @@ impl Checker<'_, '_> {
         else {
             return Ok(None);
         };
+        if matches!(target_type, Scalar::Float(32 | 64))
+            && matches!(name.as_str(), "from_bits" | "to_bits")
+        {
+            let [argument] = arguments else {
+                return Err(Diagnostic::new(
+                    span,
+                    format!("`{target}::{name}` expects one argument"),
+                ));
+            };
+            let bits = Scalar::Integer {
+                bits: target_type.bits(),
+                signed: false,
+            };
+            let (source, result) = if name == "from_bits" {
+                (bits, target_type)
+            } else {
+                (target_type, bits)
+            };
+            let value = self.scalar(argument, Some(source))?;
+            return Ok(Some(expression(
+                Type::Scalar(result),
+                IrExpr::Primitive {
+                    op: PrimitiveOp::FloatBitcast,
+                    args: vec![value],
+                },
+                span,
+            )));
+        }
         if name == "from" && target_type.floating() && target_type != Scalar::Float(128) {
             let [argument] = arguments else {
                 return Err(Diagnostic::new(
@@ -342,6 +370,14 @@ impl Checker<'_, '_> {
     ) -> Result<Expression, Diagnostic> {
         use PrimitiveOp::*;
         let (op, parameters, result) = match (scalar, name) {
+            (Scalar::Float(bits @ (32 | 64)), "to_bits") => (
+                FloatBitcast,
+                vec![],
+                Scalar::Integer {
+                    bits,
+                    signed: false,
+                },
+            ),
             (ty, "abs") if ty.signed() || ty.floating() => (Abs, vec![], ty),
             (ty, "min") if ty.integer() => (Min, vec![ty], ty),
             (ty, "max") if ty.integer() => (Max, vec![ty], ty),

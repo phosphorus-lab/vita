@@ -14,7 +14,7 @@ const COMPOUND: &[&str] = &[
 ];
 const SINGLE: &[&str] = &[
     "@", "#", "(", ")", "{", "}", "[", "]", "?", "!", ":", ";", ",", ".", "=", "<", ">", "&", "|",
-    "+", "-", "*", "/", "%",
+    "+", "-", "*", "/", "%", "^",
 ];
 
 pub(crate) fn tokenize(source: &str) -> Result<Vec<(Token, Span)>, ParseError> {

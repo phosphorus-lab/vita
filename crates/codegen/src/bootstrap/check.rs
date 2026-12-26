@@ -822,7 +822,10 @@ fn op(b: ast::BinaryOp) -> Binary {
         And => Binary::And,
         Or => Binary::Or,
         BitOr => Binary::BitOr,
+        BitXor => Binary::BitXor,
         BitAnd => Binary::BitAnd,
+        ShiftLeft => Binary::ShiftLeft,
+        ShiftRight => Binary::ShiftRight,
     }
 }
 

@@ -591,6 +591,9 @@ impl Parser<'_> {
             chain += 1;
             self.check_limit(chain, "expression chain")?;
             self.bump();
+            if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight) {
+                self.bump();
+            }
             let right = self.expression(precedence + 1)?;
             expression = self.expr(
                 start,
@@ -637,6 +640,22 @@ impl Parser<'_> {
         let Token::Symbol(symbol) = self.peek()? else {
             return None;
         };
+        // Keep individual angle-bracket tokens for nested generic types.
+        // In an expression, an adjacent equal pair is a shift operator.
+        if matches!(*symbol, "<" | ">")
+            && let Some((Token::Symbol(next), span)) = self.tokens.get(self.cursor + 1)
+            && next == symbol
+            && self.tokens[self.cursor].1.end == span.start
+        {
+            return Some((
+                8,
+                if *symbol == "<" {
+                    BinaryOp::ShiftLeft
+                } else {
+                    BinaryOp::ShiftRight
+                },
+            ));
+        }
         Some(match *symbol {
             "||" => (1, BinaryOp::Or),
             "&&" => (2, BinaryOp::And),
@@ -647,12 +666,13 @@ impl Parser<'_> {
             ">" => (4, BinaryOp::Gt),
             ">=" => (4, BinaryOp::Ge),
             "|" => (5, BinaryOp::BitOr),
-            "&" => (6, BinaryOp::BitAnd),
-            "+" => (7, BinaryOp::Add),
-            "-" => (7, BinaryOp::Sub),
-            "*" => (8, BinaryOp::Mul),
-            "/" => (8, BinaryOp::Div),
-            "%" => (8, BinaryOp::Rem),
+            "^" => (6, BinaryOp::BitXor),
+            "&" => (7, BinaryOp::BitAnd),
+            "+" => (9, BinaryOp::Add),
+            "-" => (9, BinaryOp::Sub),
+            "*" => (10, BinaryOp::Mul),
+            "/" => (10, BinaryOp::Div),
+            "%" => (10, BinaryOp::Rem),
             _ => return None,
         })
     }

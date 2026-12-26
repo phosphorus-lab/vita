@@ -112,6 +112,22 @@ fn vita_formatter_preserves_tokens_and_is_idempotent() {
     assert!(tree.contains("record-open"));
     assert!(tree.contains("prefix"));
 
+    let shifts = "fn main(){print(1<<2);print(12>>1);print(3^1);}";
+    fs::write(&input, shifts).unwrap();
+    let formatted = String::from_utf8(success(Command::new(&binary).arg(&input))).unwrap();
+    assert!(formatted.contains("1 << 2"), "{formatted}");
+    assert!(formatted.contains("12 >> 1"), "{formatted}");
+    assert!(formatted.contains("3 ^ 1"), "{formatted}");
+    fs::write(&input, &formatted).unwrap();
+    assert_eq!(
+        success(Command::new(vitac).arg("run").arg(&input)),
+        b"4\n6\n2\n"
+    );
+    assert_eq!(
+        success(Command::new(&binary).arg(&input)),
+        formatted.as_bytes()
+    );
+
     for bad in [
         "fn main() {",
         "fn main(){ /* unterminated",

@@ -224,6 +224,7 @@ impl Emitter<'_, '_> {
                 let scalar = args[0].ty.scalar().unwrap();
                 self.fallible_arithmetic(operation, &values[0], &values[1], scalar)
             }
+            PrimitiveOp::FloatBitcast => values[0].clone(),
             PrimitiveOp::FloatConvert(target) => {
                 let source = args[0].ty.scalar().unwrap();
                 self.float_convert(&values[0], source, target)

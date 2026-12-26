@@ -3369,7 +3369,20 @@ impl<'program, 'globals> Emitter<'program, 'globals> {
         }
         match operation {
             Binary::BitOr => return self.value(format!("or i{bits} {left}, {right}")),
+            Binary::BitXor => return self.value(format!("xor i{bits} {left}, {right}")),
             Binary::BitAnd => return self.value(format!("and i{bits} {left}, {right}")),
+            Binary::ShiftLeft | Binary::ShiftRight => {
+                let valid = self.value(format!("icmp ult i{bits} {right}, {bits}"));
+                self.guard(&valid, FailureKind::ShiftCount, span);
+                let instruction = if operation == Binary::ShiftLeft {
+                    "shl"
+                } else if scalar.signed() {
+                    "ashr"
+                } else {
+                    "lshr"
+                };
+                return self.value(format!("{instruction} i{bits} {left}, {right}"));
+            }
             _ => {}
         }
         if matches!(operation, Binary::Divide | Binary::Remainder) {

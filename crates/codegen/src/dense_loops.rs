@@ -580,6 +580,7 @@ impl Analysis<'_, '_, '_> {
             Binary::BitAnd if a >= 0 && c >= 0 => ("and", (0, b.min(d))),
             Binary::BitAnd => ("and", scalar.bounds()),
             Binary::BitOr => ("or", scalar.bounds()),
+            Binary::BitXor => ("xor", scalar.bounds()),
             _ => return None,
         };
         (scalar.fits(range.0) && scalar.fits(range.1)).then_some((

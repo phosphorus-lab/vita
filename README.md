@@ -174,7 +174,7 @@ io::writeln(original); // 20
 
 Declare a local with `$name = value;` or supply a type with `$name: T = value;`. Struct fields use `field` or `field: T`. Function, method and closure parameters use bare names, as in `fn double(n: i32)` and `|n: i32| n * 2`. A variant pattern such as `Result::Ok(value)` binds `value` within its match arm.
 
-Binary `&` (AND) and `|` (OR) combine two integers of the same type and return that type. Both operands are evaluated left to right. From tightest to loosest, arithmetic binds before `&`, then `|`, comparisons, equality, `&&` and `||`. For example, `flags & 4 == 4` tests whether bit 2 is set.
+Binary `&` (AND), `^` (XOR), `|` (OR), `<<` (left shift) and `>>` (right shift) operate on two integers of the same type and return that type. Shifts check that the count is nonnegative and smaller than the bit width in every build mode. A left shift discards bits beyond the width, and a right shift sign-extends signed integers or zero-extends unsigned integers. Both operands are evaluated left to right. From tightest to loosest, arithmetic binds before shifts, then `&`, `^`, `|`, comparisons, equality, `&&` and `||`. For example, `flags & 4 == 4` tests whether bit 2 is set.
 
 An array binding declared as `$values: i32[]` takes its current length from the assigned value and can be rebound to another `i32` array of a different length. A binding declared as `$values: i32[3]` or inferred from a three-element array literal requires length three. When the source length is known only at runtime, Vita checks it before rebinding. A successful check preserves element sharing. Assigning to a struct field declared as `T[]` can similarly replace it with a different-length array. Assigning an array row or writing through a shared array reference still preserves the existing shape. A statically known length mismatch is a compile error.
 
@@ -214,12 +214,14 @@ Primitive functions are available without an import. Use a type name to construc
 | `i32`, `i64`, `i128` | `T::parse(text)`, `T::from(value)`, `n.abs()`, `n.min(other)`, `n.max(other)` |
 | `u32`, `u64`, `usize` | `T::parse(text)`, `T::from(value)`, `n.min(other)`, `n.max(other)` |
 | `f16`, `bf16` (hosted) | `T::parse(text)`, `T::from(value)`, `x.abs()`, `x.sqrt()`, `x.is_nan()`, `x.is_finite()` |
-| `f32`, `f64` | `T::parse(text)`, `T::from(value)`, `x.abs()`, `x.sqrt()`, `x.is_nan()`, `x.is_finite()` |
+| `f32`, `f64` | `T::parse(text)`, `T::from(value)`, `T::from_bits(bits)`, `x.to_bits()`, `x.abs()`, `x.sqrt()`, `x.is_nan()`, `x.is_finite()` |
 | `f128` | `T::parse(text)`, `x.abs()`, `x.sqrt()`, `x.is_nan()`, `x.is_finite()` |
 | `f16`, `bf16`, `f32`, `f64` (hosted) | `x.exp()`, `x.ln()`, `x.log2()`, `x.log10()`, `x.sin()`, `x.cos()`, `x.tan()`, `x.asin()`, `x.acos()`, `x.atan()`, `x.sinh()`, `x.cosh()`, `x.tanh()`, `x.floor()`, `x.ceil()`, `x.round()`, `x.trunc()`, `x.pow(y)`, `x.atan2(y)`, `x.hypot(y)` |
 | `bool` | `bool::parse(text)` accepts `"true"` and `"false"` |
 | `char` | `c.is_whitespace()` tests Unicode whitespace. `c.is_ascii_digit()` tests `'0'` through `'9'`. `char::from_ascii(value: usize)` accepts 0 through 127 and fails outside that range. `char::from_scalar(value: usize)` constructs a character from a Unicode scalar value and fails on surrogate code points or values above U+10FFFF. |
 | `str` | `str::format(literal, ...)`, `s.trim()`, `s.lower()`, `s.upper()`, `s.contains(text)`, `s.byte_len()`, `s.char_count()`. `s.byte_at(index: usize)` returns one UTF-8 byte as a `usize` from 0 through 255 and fails if the index is out of bounds. `text[i]` returns a `char` and `text[from..to]` returns a `str`. Brackets count Unicode scalars from zero. `text[from..to]` excludes `to`, and `text[from..=to]` includes it. Arrays support both range forms with the same endpoint rules. Use `text.char_count()` for the scalar length. Iterate in the same order with `* ch: text { ... }`. `text.slice(from, to)` and `str::slice(text, from, to)` take UTF-8 byte offsets. Native code can read the original bytes directly when a scalar consumer uses the slice immediately. `str::replace(text, pattern, replacement)` replaces nonoverlapping literal matches and leaves the source unchanged for an empty pattern. `s.check_offset(offset: usize)` returns the original offset if it is at most the byte length and fails otherwise. |
+
+`f32::from_bits(u32)` and `f64::from_bits(u64)` reinterpret IEEE encodings, preserving every bit including signed zero and NaN payloads. `x.to_bits()` returns the corresponding unsigned integer. The static forms `f32::to_bits(x)` and `f64::to_bits(x)` are equivalent.
 
 String casing uses locale-independent Unicode mappings, so `"Straße".upper()` yields `"STRASSE"` and `"ΟΣ".lower()` yields `"ος"`. Both methods return a string and preserve the receiver.
 

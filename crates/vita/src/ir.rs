@@ -275,7 +275,10 @@ pub enum Binary {
     Divide,
     Remainder,
     BitOr,
+    BitXor,
     BitAnd,
+    ShiftLeft,
+    ShiftRight,
     Equal,
     NotEqual,
     Less,
@@ -295,7 +298,10 @@ impl Binary {
     }
 
     pub fn bitwise(self) -> bool {
-        matches!(self, Self::BitOr | Self::BitAnd)
+        matches!(
+            self,
+            Self::BitOr | Self::BitXor | Self::BitAnd | Self::ShiftLeft | Self::ShiftRight
+        )
     }
 
     pub fn logical(self) -> bool {
@@ -591,6 +597,8 @@ pub enum PrimitiveOp {
     Parse(Scalar),
     IntegerConvert(Scalar),
     FloatConvert(Scalar),
+    /// Reinterpret a binary32/binary64 representation without numeric conversion.
+    FloatBitcast,
     CheckedArithmetic(Binary),
     Abs,
     Min,

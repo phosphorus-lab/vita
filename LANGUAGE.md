@@ -26,6 +26,8 @@ The first version of the redesign has this primitive type set.
 
 The two 16-bit floating types use IEEE binary16 (`f16`, 10 fraction bits) and bfloat16 (`bf16`, 7 fraction bits). Decimal literals, parsing, conversions and arithmetic round to nearest with ties to even. Their arithmetic rounds each result to the declared format. Conversions between `f16`, `bf16`, `f32` and `f64` are explicit through `T::from(value)`. See the implemented primitive table in the README for current operations.
 
+Binary `&`, `^`, `|`, `<<` and `>>` operate on same-type integers. Shift counts must be nonnegative and less than the type's width; a violation is a checked failure. Left shifts discard bits above the width, and right shifts are arithmetic for signed integers and logical for unsigned integers. `f32` and `f64` expose exact IEEE representations through `from_bits` and `to_bits` using `u32` and `u64` respectively.
+
 ### String storage
 
 The compiler chooses the backing storage for the text bytes of a `str`. A string literal uses stack storage when the compiler can establish that its bytes stay unchanged through all aliases and that the chosen stack frame covers the last use of every reference. Other strings use heap storage.

@@ -133,7 +133,7 @@ fn symbol(b: usize) -> bool {
     ? b == 123 || b == 125 || b == 91 || b == 93 || b == 63 { return true; }
     ? b == 33 || b == 58 || b == 59 || b == 44 || b == 46 { return true; }
     ? b == 61 || b == 60 || b == 62 || b == 38 || b == 124 { return true; }
-    ? b == 43 || b == 45 || b == 42 || b == 47 || b == 37 { return true; }
+    ? b == 43 || b == 45 || b == 42 || b == 47 || b == 37 || b == 94 { return true; }
     false
 }
 

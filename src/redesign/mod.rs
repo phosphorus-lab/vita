@@ -3124,7 +3124,10 @@ fn binary_op(op: BinaryOp) -> Binary {
         BinaryOp::Or => Binary::Or,
         BinaryOp::And => Binary::And,
         BinaryOp::BitOr => Binary::BitOr,
+        BinaryOp::BitXor => Binary::BitXor,
         BinaryOp::BitAnd => Binary::BitAnd,
+        BinaryOp::ShiftLeft => Binary::ShiftLeft,
+        BinaryOp::ShiftRight => Binary::ShiftRight,
         BinaryOp::Eq => Binary::Equal,
         BinaryOp::Ne => Binary::NotEqual,
         BinaryOp::Lt => Binary::Less,
@@ -3213,7 +3216,10 @@ fn constant_array_length(count: &Expr) -> Option<usize> {
                 BinaryOp::Div => left.checked_div(right),
                 BinaryOp::Rem => left.checked_rem(right),
                 BinaryOp::BitOr => Some(left | right),
+                BinaryOp::BitXor => Some(left ^ right),
                 BinaryOp::BitAnd => Some(left & right),
+                BinaryOp::ShiftLeft if right < usize::BITS as usize => Some(left << right),
+                BinaryOp::ShiftRight if right < usize::BITS as usize => Some(left >> right),
                 _ => None,
             }
         }
