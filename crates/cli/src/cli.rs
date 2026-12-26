@@ -33,7 +33,7 @@ Options:
 The default output is an executable named after the source in the current directory.
 
 Additional commands:
-  vitac run <file> [--fuel <steps>] [--stack-mib <size>] [--c-lib <path>] [-- <args>...]
+  vitac run <file> [--fuel <steps>] [--stack-mib <size>] [--c-lib <path>] [--experimental-auto-gpu <target:arch>] [-- <args>...]
                   Options may also precede the source file.
                                      Interpret a program, optionally loading a trusted C library.
   vitac check <file> [--lib]         Type-check a program or library.
@@ -42,6 +42,8 @@ Additional commands:
   vitac emit-llvm <file> [-o <file>] Emit LLVM IR.
   vitac gpu <file> <function> <nvidia|amd> <architecture> <output> [--emit-llvm]
                                      Compile a device-resident elementwise GPU kernel.
+  vitac gpu-tensor <matmul|sum-rows> <f16|bf16|f32|f64> <nvidia|amd> <arch> <shape> <output> [--emit-llvm|--emit-device|<input.bin>...]
+                                     Compile or run a tensor operation.
   vitac gpu-run <file> <function> <nvidia|amd> <architecture> <output.bin> <input.bin>...
                                      Compile and run a GPU kernel with binary float buffers.
   vitac proofs <file>                Show verified optimizations.
@@ -65,9 +67,11 @@ fn main() -> ExitCode {
             println!("vitac {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        [command, rest @ ..] if matches!(command.as_str(), "gpu" | "gpu-run") => {
+        [command, rest @ ..] if matches!(command.as_str(), "gpu" | "gpu-run" | "gpu-tensor") => {
             match if command == "gpu" {
                 vita::gpu::command(rest)
+            } else if command == "gpu-tensor" {
+                vita::gpu::tensor::command(rest)
             } else {
                 vita::gpu::run_command(rest)
             } {

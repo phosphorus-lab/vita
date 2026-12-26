@@ -71,6 +71,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
     let mut stack_size = 128 * 1024 * 1024;
     let mut proofs = true;
     let mut auto_parallel = false;
+    let mut auto_gpu = None;
     let mut c_library_path = None;
     let mut runpath = None;
     let mut cache_dir = None;
@@ -152,6 +153,16 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                 sysroot = Some(path);
             }
             "--lib" if matches!(command, "check" | "build") => library = true,
+            "--experimental-auto-gpu" if command == "run" => {
+                if auto_gpu.is_some() {
+                    return Err(problem("duplicate GPU offload configuration"));
+                }
+                index += 1;
+                let specification = arguments
+                    .get(index)
+                    .ok_or_else(|| problem("missing GPU offload target"))?;
+                auto_gpu = Some(crate::gpu::AutoGpu::parse(specification).map_err(problem)?);
+            }
             "--fuel" if command == "run" => {
                 index += 1;
                 fuel = arguments
@@ -554,6 +565,7 @@ pub fn execute_hosted_cli(arguments: &[String]) -> Result<(), (u8, String)> {
                         &mut write,
                         library.as_ref(),
                         Some(&host),
+                        auto_gpu.as_ref(),
                     );
                     match result {
                         Ok(interpreter::Value::Unit) => {}

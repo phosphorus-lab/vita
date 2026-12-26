@@ -1,6 +1,6 @@
 # GPU kernels (experimental)
 
-Vita can compile independent floating-point elementwise operations to NVIDIA PTX and AMDGPU HSA code objects. Device code is generated from Checked IR through the same scalar ABI and local promotion used by native CPU builds. GPU code generation is explicit because Vita's shared, checked managed values require a different runtime than device-resident buffers.
+Vita can compile independent floating-point elementwise operations and shaped tensor kernels to NVIDIA PTX and AMDGPU HSA code objects. Elementwise worker code is generated from Checked IR through the same scalar ABI and local promotion used by native CPU builds. Shaped tensor kernels are generated from validated dimensions and scalar formats. Explicit and automatic launches stage device buffers separately from Vita's shared managed values.
 
 Use a declarations-only `.vita` file with a scalar function, for example [gpu_affine.vita](../examples/gpu_affine.vita).
 
@@ -33,6 +33,54 @@ python3 -c 'import struct; print(struct.unpack("<3f", open("result.bin", "rb").r
 ```
 
 The expected result is `(5.0, 11.0, 19.0)`. The launcher requires a 64-bit little-endian Linux host and an installed compatible GPU driver. Nonempty inputs require the same LLVM tools as ordinary GPU artifact emission. Empty inputs produce an empty output without accessing a device. Compiler and driver failures return diagnostics before publishing an output file. For repeated dispatches with buffers already resident on the device, applications can load the previously compiled artifact directly as described below.
+
+## Tensor operations
+
+`gpu-tensor` accepts row-major raw buffers, a declared shape and a scalar format. `matmul` multiplies an `m × k` matrix by a `k × n` matrix and returns `m × n` elements. `sum-rows` sums each of the `rows` rows with `columns` elements and returns one element per row. Use `rows=1` for a complete one-dimensional sum.
+
+```sh
+# Build a 2x3 by 3x2 product using little-endian f32 buffers.
+python3 -c 'import struct; open("a.bin", "wb").write(struct.pack("<6f", 1, 2, 3, 4, 5, 6)); open("b.bin", "wb").write(struct.pack("<6f", 7, 8, 9, 10, 11, 12))'
+vitac gpu-tensor matmul f32 nvidia sm_80 2,3,2 result.bin a.bin b.bin
+python3 -c 'import struct; print(struct.unpack("<4f", open("result.bin", "rb").read()))'
+# (58.0, 64.0, 139.0, 154.0)
+
+# AMD row reduction and inspectable matrix-multiplication device artifacts.
+vitac gpu-tensor sum-rows f32 amd gfx1100 2,3 sums.bin a.bin
+vitac gpu-tensor matmul f16 nvidia sm_80 2,3,2 product.ptx --emit-device
+vitac gpu-tensor matmul bf16 amd gfx1100 2,3,2 product.hsaco --emit-device
+vitac gpu-tensor sum-rows f64 amd gfx1100 2,3 sums.ll --emit-llvm
+```
+
+The buffer widths are two bytes for binary16 `f16` and `bf16`, four for `f32`, and eight for `f64`. The binary files contain the appropriate IEEE bit patterns in little-endian order. Input sizes must match the specified shape exactly. Nonzero tensor operations use the same optional driver launcher as `gpu-run`; a zero output or empty reduction does not access a device. Shapes and byte sizes are checked before launch.
+
+Each output element is computed independently, with its reduction traversed in increasing index order. Matrix products round the multiplication before adding the product to the accumulator. The 16-bit formats use the same binary64 arithmetic followed by rounding to their declared format as Vita's CPU backend. Device support for these formats depends on the LLVM target and driver. The tensor kernel ABI has the output pointer first, output element count second, and input buffer pointers in order. Its shapes are compiled into the artifact. It additionally guards the compiled output extent. This implementation is an ordered baseline, without tensor-core instructions, reassociation, or a tiled algorithm.
+
+## Automatic offload of checked Vita loops
+
+Use the experimental interpreter option to automatically consider ordinary pointwise loops for GPU execution. No GPU-specific operations are required in the source loop.
+
+```vita
+$a = [2.0; 65536];
+$b = [3.0; 65536];
+$out = [0.0; 65536];
+$i: usize = 0;
+* i < a.len() {
+    out[i] = a[i] * b[i] + 1.0;
+    i += 1;
+}
+print(out[0]);
+```
+
+```sh
+vitac run main.vita --experimental-auto-gpu nvidia:sm_80
+# or
+vitac run main.vita --experimental-auto-gpu amd:gfx1100
+```
+
+A replayable `gpu-pointwise/v1` certificate is derived from Checked IR. It accepts an ordinary unit-step `usize` while loop with one indexed float assignment or compound update and an ordinary increment. The destination and any array reads must use the current index. The value expression may contain finite literals, scalar captures, array reads, negation, addition, subtraction, and multiplication of `f32` or `f64`. Each input buffer is snapshotted before the launch. The result is staged separately and committed through the interpreter's ordinary copy-on-write path only after the complete launch and readback succeed. The induction value and interpreter fuel are advanced by the same amounts as the original checked loop. Shared grants, unsupported expressions, short buffers, insufficient fuel/stack space, exceptional floating-point values, or driver/tool failures take the ordinary interpreter path, preserving effects and binding identity. Compiled worker artifacts are cached for the execution; after a driver/compiler failure, subsequent candidates remain on the CPU.
+
+The current dispatch threshold is 65,536 iterations. The option is experimental and applies to `vitac run`; ordinary native executables continue using their existing CPU code generation. Tensor shapes for the explicit tensor launcher are supplied separately rather than inferred from arbitrary nested Vita programs.
 
 ## Launch contract
 
@@ -78,6 +126,6 @@ In an application, check every driver return code and release the loaded module 
 
 ## Current subset
 
-The selected function must have at least one parameter, with each parameter and the result being a scalar `f32` or `f64`. The backend accepts straight-line local initialization and updates, numeric literals, local reads, negation, addition, subtraction, multiplication and division after scalar ABI lowering. It rejects managed cells, externally observable shared mutation, indirect or direct function calls, control flow, integer arithmetic that requires overflow diagnostics, arrays inside the worker, and other runtime operations. Rejected functions still work through the ordinary compiler where supported by Vita.
+The selected function must have at least one parameter, with each parameter and the result being a scalar `f16`, `bf16`, `f32`, or `f64`. The backend accepts straight-line local initialization and updates, numeric literals, local reads, negation, addition, subtraction, multiplication and division after scalar ABI lowering. It rejects managed cells, externally observable shared mutation, indirect or direct function calls, control flow, integer arithmetic that requires overflow diagnostics, arrays inside the worker, and other runtime operations. Rejected functions still work through the ordinary compiler where supported by Vita.
 
-The GPU paths currently produce loadable device artifacts and support explicit, synchronous execution using `gpu-run`. GPU device memory and synchronization are owned by that launcher. A general Vita language API for device-resident values, persistent buffers, asynchronous execution, and automatic offload is future work. GPU execution requires a compatible CUDA or ROCm driver and hardware.
+The GPU paths currently produce loadable device artifacts, support explicit synchronous elementwise/tensor execution, and provide guarded automatic pointwise offload during interpreter execution. GPU device memory and synchronization are owned by the launcher. A general Vita language API for persistent device-resident values, asynchronous execution, and automatic GPU dispatch from native executables is future work. GPU execution requires a compatible CUDA or ROCm driver and hardware.

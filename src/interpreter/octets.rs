@@ -219,6 +219,8 @@ mod tests {
             observations: None,
             c_library: None,
             cli_host: None,
+            auto_gpu: None,
+            gpu_failed: false,
             current: program.entry,
             stack: StackBudget::current(),
             last_span: Span::new(1, 1),

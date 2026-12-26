@@ -11,6 +11,7 @@ use std::io::{self, BufRead};
 use std::rc::Rc;
 
 mod c_buffer;
+mod gpu;
 mod host_cli;
 mod octets;
 mod primitives;
@@ -317,7 +318,7 @@ pub fn execute_with_io(
     input: &mut dyn BufRead,
     output: &mut dyn FnMut(&str),
 ) -> Result<Value, RuntimeError> {
-    execute_with_callbacks(program, fuel, input, output, None, None)
+    execute_with_callbacks(program, fuel, input, output, None, None, None)
 }
 
 /// Runs with explicit input and output and resolves C buffer calls in the supplied library.
@@ -328,7 +329,7 @@ pub fn execute_with_c_library(
     output: &mut dyn FnMut(&str),
     library: &CBufferLibrary,
 ) -> Result<Value, RuntimeError> {
-    execute_with_callbacks(program, fuel, input, output, Some(library), None)
+    execute_with_callbacks(program, fuel, input, output, Some(library), None, None)
 }
 
 pub(crate) fn execute_with_callbacks(
@@ -338,6 +339,7 @@ pub(crate) fn execute_with_callbacks(
     output: &mut dyn FnMut(&str),
     c_library: Option<&CBufferLibrary>,
     cli_host: Option<&CliHost>,
+    auto_gpu: Option<&crate::gpu::AutoGpu>,
 ) -> Result<Value, RuntimeError> {
     let mut interpreter = Interpreter {
         program,
@@ -348,6 +350,8 @@ pub(crate) fn execute_with_callbacks(
         observations: None,
         c_library,
         cli_host,
+        auto_gpu,
+        gpu_failed: false,
         current: program.entry,
         stack: StackBudget::current(),
         last_span: Span::new(1, 1),
@@ -395,6 +399,8 @@ pub fn observe(program: &Program, fuel: u64) -> (Result<Value, RuntimeError>, St
         observations: Some(Trace::default()),
         c_library: None,
         cli_host: None,
+        auto_gpu: None,
+        gpu_failed: false,
         current: program.entry,
         stack: StackBudget::current(),
         last_span: Span::new(1, 1),
@@ -431,6 +437,8 @@ struct Interpreter<'program, 'io> {
     observations: Option<Trace>,
     c_library: Option<&'io CBufferLibrary>,
     cli_host: Option<&'io CliHost>,
+    auto_gpu: Option<&'io crate::gpu::AutoGpu>,
+    gpu_failed: bool,
     current: usize,
     stack: StackBudget,
     last_span: Span,
@@ -861,6 +869,9 @@ impl Interpreter<'_, '_> {
                     body,
                     span,
                 } => {
+                    if self.try_gpu_while(condition, body, locals) {
+                        continue;
+                    }
                     while self.expression(condition, locals)?.boolean() {
                         self.tick(*span)?;
                         match self.block(body, locals)? {

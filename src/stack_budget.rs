@@ -26,6 +26,12 @@ impl StackBudget {
         Self { origin, available }
     }
 
+    pub(crate) fn has_margin(&self, margin: usize) -> bool {
+        let marker = 0u8;
+        let used = self.origin.abs_diff(std::ptr::from_ref(&marker).addr());
+        self.available.saturating_sub(used) >= margin
+    }
+
     pub(crate) fn exhausted(&self) -> bool {
         let marker = 0u8;
         self.origin.abs_diff(std::ptr::from_ref(&marker).addr()) >= self.available

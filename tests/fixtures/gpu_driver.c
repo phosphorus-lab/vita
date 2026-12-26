@@ -1,12 +1,18 @@
 /* A host-memory CUDA/HIP ABI stand-in for launcher argument and cleanup tests. */
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static int allocations, modules, contexts, pending, fail_upload;
+static int tensor_operation;
+static uint64_t rows, inner, columns;
 static int token;
 int mock_resources(void) { return allocations + modules + contexts + pending; }
 void mock_fail_upload(int fail) { fail_upload = fail; }
+void mock_tensor(int operation, uint64_t m, uint64_t k, uint64_t n) {
+    tensor_operation = operation; rows = m; inner = k; columns = n;
+}
 
 static int allocate(void **pointer, size_t size) {
     if (size == 0 || !(*pointer = malloc(size))) return 2;
@@ -44,12 +50,36 @@ static int launch(void *kernel, unsigned gx, unsigned gy, unsigned gz,
     if (kernel != &token || bx != 256 || gy != 1 || gz != 1 || by != 1 || bz != 1 || shared || stream || extra)
         return 7;
     uint64_t count = *(uint64_t *)args[1];
-    if (gx != count / 256 + (count % 256 != 0) || allocations != 3) return 8;
+    if (gx != count / 256 + (count % 256 != 0)) return 8;
     float *out = device_address(args[0], cuda);
     const float *a = device_address(args[2], cuda);
-    const float *b = device_address(args[3], cuda);
-    for (uint64_t i = 0; i < count; ++i) out[i] = a[i] * b[i] + 1.0f;
+    if (tensor_operation == 2) {
+        if (allocations != 2 || count != rows) return 8;
+        for (uint64_t i = 0; i < rows; ++i) {
+            float sum = 0;
+            for (uint64_t k = 0; k < columns; ++k) sum += a[i * columns + k];
+            out[i] = sum;
+        }
+    } else {
+        if (allocations != 3) return 8;
+        const float *b = device_address(args[3], cuda);
+        if (tensor_operation == 1) {
+            if (count != rows * columns) return 8;
+            for (uint64_t i = 0; i < rows; ++i) for (uint64_t j = 0; j < columns; ++j) {
+                float sum = 0;
+                for (uint64_t k = 0; k < inner; ++k) sum += a[i * inner + k] * b[k * columns + j];
+                out[i * columns + j] = sum;
+            }
+        } else {
+            for (uint64_t i = 0; i < count; ++i) out[i] = a[i] * b[i] + 1.0f;
+        }
+    }
     pending = 1;
+    const char *log = getenv("VITA_MOCK_GPU_LAUNCH_LOG");
+    if (log) {
+        FILE *file = fopen(log, "a");
+        if (file) { fprintf(file, "%s %llu\n", cuda ? "cuda" : "hip", (unsigned long long)count); fclose(file); }
+    }
     return 0;
 }
 static int synchronize(void) { pending = 0; return 0; }

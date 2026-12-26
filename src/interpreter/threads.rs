@@ -196,6 +196,8 @@ impl Interpreter<'_, '_> {
                 observations: None,
                 c_library: None,
                 cli_host: host,
+                auto_gpu: None,
+                gpu_failed: false,
                 current: function,
                 stack: StackBudget::current(),
                 last_span: span,

@@ -5,12 +5,15 @@
 use crate::ir::{Binary, Expression, ExpressionKind, Function, Program, Scalar, Statement, Type};
 use std::fmt::Write;
 use std::path::Path;
+pub(crate) mod auto;
 #[cfg(all(
     target_os = "linux",
     target_pointer_width = "64",
     target_endian = "little"
 ))]
 mod runtime;
+pub mod tensor;
+pub(crate) use auto::AutoGpu;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
@@ -31,10 +34,12 @@ impl Target {
 
 fn scalar_type(ty: &Type) -> Result<&'static str, String> {
     match ty {
+        Type::Scalar(Scalar::Float(16)) => Ok("half"),
+        Type::Scalar(Scalar::BFloat16) => Ok("bfloat"),
         Type::Scalar(Scalar::Float(32)) => Ok("float"),
         Type::Scalar(Scalar::Float(64)) => Ok("double"),
         _ => Err(format!(
-            "GPU kernels support only independent f32/f64 values, found {ty}"
+            "GPU kernels support only independent f16/bf16/f32/f64 values, found {ty}"
         )),
     }
 }
@@ -61,7 +66,7 @@ impl Kernel<'_> {
                 .clone()
                 .ok_or_else(|| "GPU read of uninitialized local".to_string())?,
             ExpressionKind::Integer(bits) => {
-                let width = if ty == "float" { 32 } else { 64 };
+                let width = expression.ty.scalar().expect("checked GPU scalar").bits();
                 self.value(&format!("bitcast i{width} {bits} to {ty}"))
             }
             ExpressionKind::CheckedNegate(value) => {
@@ -82,7 +87,21 @@ impl Kernel<'_> {
                 };
                 let left = self.expression(left)?;
                 let right = self.expression(right)?;
-                self.value(&format!("{op} {ty} {left}, {right}"))
+                if expression
+                    .ty
+                    .scalar()
+                    .expect("checked GPU scalar")
+                    .narrow_float()
+                {
+                    // Match the native checked ABI: round each narrow operation
+                    // after evaluating it in binary64.
+                    let left = self.value(&format!("fpext {ty} {left} to double"));
+                    let right = self.value(&format!("fpext {ty} {right} to double"));
+                    let wide = self.value(&format!("{op} double {left}, {right}"));
+                    self.value(&format!("fptrunc double {wide} to {ty}"))
+                } else {
+                    self.value(&format!("{op} {ty} {left}, {right}"))
+                }
             }
             _ => {
                 return Err(format!(
@@ -186,7 +205,10 @@ fn emit_kernel(program: &Program, name: &str, target: Target) -> Result<KernelCo
         .find(|proof| proof.source == source)
         .map_or(source, |proof| proof.variant);
     let (lowered, _) = crate::scalar_locals::optimize(&lowered);
-    let function = &lowered.functions[id];
+    emit_worker(&lowered.functions[id], target)
+}
+
+fn emit_worker(function: &Function, target: Target) -> Result<KernelCode, String> {
     if function.parameters.is_empty() {
         return Err("GPU kernel requires at least one input buffer".into());
     }
@@ -196,54 +218,11 @@ fn emit_kernel(program: &Program, name: &str, target: Target) -> Result<KernelCo
         next: 0,
         locals: vec![None; function.locals.len()],
     };
-    writeln!(kernel.ir, "target triple = \"{}\"\n", target.triple()).unwrap();
-    let (convention, group, thread, block_size, attrs) = match target {
-        Target::Nvidia => {
-            kernel.ir.push_str("declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\ndeclare i32 @llvm.nvvm.read.ptx.sreg.tid.x()\ndeclare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n");
-            (
-                "ptx_kernel",
-                "llvm.nvvm.read.ptx.sreg.ctaid.x",
-                "llvm.nvvm.read.ptx.sreg.tid.x",
-                "%width",
-                " #0",
-            )
-        }
-        Target::Amd => {
-            kernel.ir.push_str("declare i32 @llvm.amdgcn.workgroup.id.x()\ndeclare i32 @llvm.amdgcn.workitem.id.x()\n");
-            (
-                "amdgpu_kernel",
-                "llvm.amdgcn.workgroup.id.x",
-                "llvm.amdgcn.workitem.id.x",
-                "256",
-                " #0 !reqd_work_group_size !0",
-            )
-        }
-    };
-    write!(
-        kernel.ir,
-        "\ndefine {convention} void @vita_kernel(ptr addrspace(1) %output, i64 %count"
-    )
-    .unwrap();
-    for index in 0..function.parameters.len() {
-        write!(kernel.ir, ", ptr addrspace(1) %input{index}").unwrap();
-    }
-    writeln!(kernel.ir, "){attrs} {{\nentry:\n  %group32 = call i32 @{group}()\n  %thread32 = call i32 @{thread}()\n  %group = zext i32 %group32 to i64\n  %thread = zext i32 %thread32 to i64").unwrap();
-    if target == Target::Nvidia {
-        kernel.ir.push_str("  %width32 = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n  %width = zext i32 %width32 to i64\n");
-    }
-    writeln!(kernel.ir, "  %base = mul i64 %group, {block_size}\n  %index = add i64 %base, %thread\n  %valid = icmp ult i64 %index, %count\n  br i1 %valid, label %body, label %exit\nbody:").unwrap();
+    kernel.ir = device_header(target, function.parameters.len());
     kernel.body()?;
-    kernel.ir.push_str("exit:\n  ret void\n}\n");
-    kernel.ir.push_str("\nattributes #0 = { \"denormal-fp-math\"=\"ieee,ieee\" \"denormal-fp-math-f32\"=\"ieee,ieee\"");
-    if target == Target::Amd {
-        kernel.ir.push_str(
-            " \"amdgpu-flat-work-group-size\"=\"256,256\" }\n!0 = !{i32 256, i32 1, i32 1}\n",
-        );
-    } else {
-        kernel.ir.push_str(" }\n");
-    }
+    device_footer(&mut kernel.ir, target);
     let width = |ty: &Type| match ty {
-        Type::Scalar(Scalar::Float(bits)) => (*bits / 8) as usize,
+        Type::Scalar(scalar) if scalar.floating() => (scalar.bits() / 8) as usize,
         _ => unreachable!("checked GPU float buffer signature"),
     };
     Ok(KernelCode {
@@ -255,6 +234,59 @@ fn emit_kernel(program: &Program, name: &str, target: Target) -> Result<KernelCo
             .collect(),
         output_width: width(&function.result),
     })
+}
+
+fn device_header(target: Target, input_count: usize) -> String {
+    let mut ir = String::new();
+    writeln!(ir, "target triple = \"{}\"\n", target.triple()).unwrap();
+    let (convention, group, thread, block_size, attrs) = match target {
+        Target::Nvidia => {
+            ir.push_str("declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\ndeclare i32 @llvm.nvvm.read.ptx.sreg.tid.x()\ndeclare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n");
+            (
+                "ptx_kernel",
+                "llvm.nvvm.read.ptx.sreg.ctaid.x",
+                "llvm.nvvm.read.ptx.sreg.tid.x",
+                "%width",
+                " #0",
+            )
+        }
+        Target::Amd => {
+            ir.push_str("declare i32 @llvm.amdgcn.workgroup.id.x()\ndeclare i32 @llvm.amdgcn.workitem.id.x()\n");
+            (
+                "amdgpu_kernel",
+                "llvm.amdgcn.workgroup.id.x",
+                "llvm.amdgcn.workitem.id.x",
+                "256",
+                " #0 !reqd_work_group_size !0",
+            )
+        }
+    };
+    write!(
+        ir,
+        "\ndefine {convention} void @vita_kernel(ptr addrspace(1) %output, i64 %count"
+    )
+    .unwrap();
+    for index in 0..input_count {
+        write!(ir, ", ptr addrspace(1) %input{index}").unwrap();
+    }
+    writeln!(ir, "){attrs} {{\nentry:\n  %group32 = call i32 @{group}()\n  %thread32 = call i32 @{thread}()\n  %group = zext i32 %group32 to i64\n  %thread = zext i32 %thread32 to i64").unwrap();
+    if target == Target::Nvidia {
+        ir.push_str("  %width32 = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n  %width = zext i32 %width32 to i64\n");
+    }
+    writeln!(ir, "  %base = mul i64 %group, {block_size}\n  %index = add i64 %base, %thread\n  %valid = icmp ult i64 %index, %count\n  br i1 %valid, label %body, label %exit\nbody:").unwrap();
+    ir
+}
+
+fn device_footer(ir: &mut String, target: Target) {
+    ir.push_str("exit:\n  ret void\n}\n");
+    ir.push_str("\nattributes #0 = { \"denormal-fp-math\"=\"ieee,ieee\" \"denormal-fp-math-f32\"=\"ieee,ieee\"");
+    if target == Target::Amd {
+        ir.push_str(
+            " \"amdgpu-flat-work-group-size\"=\"256,256\" }\n!0 = !{i32 256, i32 1, i32 1}\n",
+        );
+    } else {
+        ir.push_str(" }\n");
+    }
 }
 
 /// Compile a declarations-only Vita module into a PTX or HSA code object.
@@ -366,30 +398,81 @@ pub fn run_command(args: &[String]) -> Result<(), String> {
     // The checked compiler requires at least one argument. The launcher uses
     // a fixed 256-wide block and the grid dimension is 32-bit on both drivers.
     let count = count.expect("nonempty checked GPU signature");
-    let blocks = u32::try_from(count.div_ceil(256))
-        .map_err(|_| "GPU launch exceeds 32-bit grid size".to_string())?;
-    let output_size = count
-        .checked_mul(code.output_width)
+    let mut result = output_bytes(count, code.output_width)?;
+    if count != 0 {
+        launch_ir(target, arch, &code.ir, &input, count, &mut result)?;
+    }
+    publish_output(output, &result)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+fn output_bytes(count: usize, width: usize) -> Result<Vec<u8>, String> {
+    let size = count
+        .checked_mul(width)
         .ok_or_else(|| "GPU output byte length overflows".to_string())?;
     let mut result = Vec::new();
     result
-        .try_reserve_exact(output_size)
+        .try_reserve_exact(size)
         .map_err(|error| format!("cannot allocate GPU result: {error}"))?;
-    result.resize(output_size, 0);
+    result.resize(size, 0);
+    Ok(result)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+fn launch_ir(
+    target: Target,
+    arch: &str,
+    ir: &str,
+    input: &[Vec<u8>],
+    count: usize,
+    result: &mut [u8],
+) -> Result<(), String> {
+    let temp = crate::incremental::TempDir::new(&std::env::temp_dir())?;
+    let artifact = temp.0.join(if target == Target::Nvidia {
+        "kernel.ptx"
+    } else {
+        "kernel.hsaco"
+    });
+    compile_device(ir, target, arch, &artifact)?;
+    launch_artifact(target, &artifact, input, count, result)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+fn launch_artifact(
+    target: Target,
+    artifact: &Path,
+    input: &[Vec<u8>],
+    count: usize,
+    result: &mut [u8],
+) -> Result<(), String> {
+    let blocks = u32::try_from(count.div_ceil(256))
+        .map_err(|_| "GPU launch exceeds 32-bit grid size".to_string())?;
+    runtime::launch(target, artifact, input, count as u64, blocks, result)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+fn publish_output(output: &Path, result: &[u8]) -> Result<(), String> {
     let parent = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let temp = crate::incremental::TempDir::new(parent)?;
-    if count != 0 {
-        let artifact = temp.0.join(if target == Target::Nvidia {
-            "kernel.ptx"
-        } else {
-            "kernel.hsaco"
-        });
-        compile_device(&code.ir, target, arch, &artifact)?;
-        runtime::launch(target, &artifact, &input, count as u64, blocks, &mut result)?;
-    }
     let result_path = temp.0.join("result.bin");
     std::fs::write(&result_path, result).map_err(|error| error.to_string())?;
     std::fs::rename(&result_path, output).map_err(|error| error.to_string())

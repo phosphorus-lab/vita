@@ -542,6 +542,50 @@ mod tests {
         Ok(())
     }
 
+    fn verify_tensor<D: Driver>(
+        driver: &D,
+        artifact: &Path,
+        library: &Library,
+        context_count: c_int,
+    ) -> Result<(), String> {
+        type Configure = unsafe extern "C" fn(c_int, u64, u64, u64);
+        let configure = symbol!(library, c"mock_tensor", Configure);
+        let resources = symbol!(library, c"mock_resources", Inspect);
+        let bytes = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        // SAFETY: Configure the fixture's typed argument checks for the shaped
+        // matmul ABI. The kernel artifact is still validated separately by LLVM.
+        unsafe {
+            configure(1, 2, 3, 2);
+        }
+        let input = vec![
+            bytes(&[1., 2., 3., 4., 5., 6.]),
+            bytes(&[7., 8., 9., 10., 11., 12.]),
+        ];
+        let mut output = vec![0; 4 * 4];
+        execute(driver, artifact, &input, 4, 1, &mut output)?;
+        assert_eq!(output, bytes(&[58., 64., 139., 154.]));
+        // SAFETY: Inspect the fixture's outstanding resources and switch to its
+        // row-sum ABI, which has one input buffer and a different output size.
+        unsafe {
+            assert_eq!(resources(), context_count);
+            configure(2, 2, 0, 3);
+        }
+        let mut reduction = vec![0; 2 * 4];
+        execute(driver, artifact, &input[..1], 2, 1, &mut reduction)?;
+        assert_eq!(reduction, bytes(&[6., 15.]));
+        // SAFETY: Restore the ordinary pointwise mock before subsequent tests.
+        unsafe {
+            assert_eq!(resources(), context_count);
+            configure(0, 0, 0, 0);
+        }
+        Ok(())
+    }
+
     #[test]
     fn mock_cuda_and_hip_launch_and_release_resources() -> Result<(), String> {
         let temporary = crate::incremental::TempDir::new(&std::env::temp_dir())?;
@@ -561,11 +605,13 @@ mod tests {
         let inspect = symbol!(mock, c"mock_resources", Inspect);
         let mut cuda = Cuda::open(&[&name])?;
         verify_driver(&cuda, &artifact, &mock, 1)?;
+        verify_tensor(&cuda, &artifact, &mock, 1)?;
         cuda.close()?;
         // SAFETY: The fixture reports resources from the mock driver.
         assert_eq!(unsafe { inspect() }, 0);
         let hip = Hip::open(&[&name])?;
         verify_driver(&hip, &artifact, &mock, 0)?;
+        verify_tensor(&hip, &artifact, &mock, 0)?;
         assert_eq!(unsafe { inspect() }, 0);
         Ok(())
     }
